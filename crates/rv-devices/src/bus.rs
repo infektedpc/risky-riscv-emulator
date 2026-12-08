@@ -246,6 +246,37 @@ impl Ram {
         Some(out)
     }
 
+    /// Copy `out.len()` bytes out of RAM starting at `addr` into
+    /// the caller's buffer — the non-allocating form of
+    /// `read_slice`, for the translating bus's RAM fast path.
+    /// False if any part falls outside RAM (nothing is copied).
+    pub fn copy_out(&self, addr: u64, out: &mut [u8]) -> bool {
+        let off = match self.offset_len(addr, out.len()) {
+            Some(o) => o,
+            None => return false,
+        };
+        for (i, b) in out.iter_mut().enumerate() {
+            *b = self.data[off + i].load(Ordering::Relaxed);
+        }
+        true
+    }
+
+    /// Copy `data` into RAM at `addr` — the non-allocating form
+    /// of `write_slice`, for the translating bus's RAM fast path.
+    /// False if any part falls outside RAM (nothing is written).
+    /// Callers that need LR/SC invalidation must do it
+    /// themselves (see `SharedBus::write_ram`).
+    pub fn copy_in(&self, addr: u64, data: &[u8]) -> bool {
+        let off = match self.offset_len(addr, data.len()) {
+            Some(o) => o,
+            None => return false,
+        };
+        for (i, b) in data.iter().enumerate() {
+            self.data[off + i].store(*b, Ordering::Relaxed);
+        }
+        true
+    }
+
     /// Copy `data` into RAM at `addr`; false if any part falls
     /// outside RAM (nothing is written then).
     pub fn write_slice(&self, addr: u64, data: &[u8]) -> bool {
@@ -432,8 +463,18 @@ impl SharedBus {
     /// Record one retired step for `hart` (called once per
     /// `Cpu::step`, by the stepping thread).
     pub fn note_step(&self, hart: usize) {
+        self.note_steps(hart, 1);
+    }
+
+    /// Record `n` retired steps for `hart` (called once per
+    /// `Cpu::step`, by the stepping thread, with the block count
+    /// from [`rv_core::Cpu::retired_this_step`]). `mtime` derives
+    /// from the busiest hart's step count, so a block of N
+    /// instructions advances the clock by N, exactly as N
+    /// single steps would.
+    pub fn note_steps(&self, hart: usize, n: u64) {
         if let Some(c) = self.0.hart_steps.get(hart) {
-            c.0.fetch_add(1, Ordering::Relaxed);
+            c.0.fetch_add(n, Ordering::Relaxed);
         }
     }
 
@@ -1304,6 +1345,23 @@ impl MemoryBus for SharedBus {
         })
     }
 
+    /// RAM fast path: straight into/out of the RAM array, no
+    /// MMIO dispatch. A write still invalidates LR/SC
+    /// reservations for the range, exactly like the ordinary
+    /// write path — a fast write is still a store.
+    fn read_ram(&mut self, addr: u64, out: &mut [u8]) -> bool {
+        self.0.ram.copy_out(addr, out)
+    }
+
+    fn write_ram(&mut self, addr: u64, data: &[u8]) -> bool {
+        if self.0.ram.copy_in(addr, data) {
+            self.invalidate_for_store(addr, data.len() as u64);
+            true
+        } else {
+            false
+        }
+    }
+
     fn register_reservation(&mut self, hart: usize, addr: u64) {
         SharedBus::register_reservation(self, hart, addr);
     }
@@ -1466,6 +1524,29 @@ mod tests {
         let top = RAM_BASE + 128 * 1024 * 1024 - 1;
         assert_eq!(b.write_u8(top, 0x5a), Ok(()));
         assert_eq!(b.read_u8(top), Ok(0x5a));
+    }
+
+    #[test]
+    fn ram_fast_path_round_trip() {
+        // The translating bus's direct RAM access: true inside
+        // RAM (and visible through the ordinary path), false
+        // outside it (MMIO and unmapped addresses fall back).
+        let mut b = bus();
+        let mut buf = [0u8; 8];
+        assert!(b.read_ram(RAM_BASE + 0x1000, &mut buf));
+        assert_eq!(buf, [0u8; 8]);
+        assert!(b.write_ram(RAM_BASE + 0x1000, &0x1122_3344_5566_7788u64.to_le_bytes()));
+        assert_eq!(b.read_u64(RAM_BASE + 0x1000), Ok(0x1122_3344_5566_7788));
+        assert!(b.read_ram(RAM_BASE + 0x1000, &mut buf));
+        assert_eq!(u64::from_le_bytes(buf), 0x1122_3344_5566_7788);
+        // A partial range past the top of RAM fails as a whole.
+        let top = RAM_BASE + 128 * 1024 * 1024 - 4;
+        assert!(!b.read_ram(top, &mut buf));
+        assert!(!b.write_ram(top, &[1, 2, 3, 4, 5, 6, 7, 8]));
+        // MMIO is not RAM.
+        assert!(!b.read_ram(UART_BASE, &mut buf));
+        assert!(!b.write_ram(UART_BASE, &[0x5a]));
+        assert!(!b.read_ram(0x0, &mut buf));
     }
 
     #[test]

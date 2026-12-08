@@ -376,7 +376,10 @@ fn apply_start(cpu: &mut SystemCpu, hart: usize, start_addr: u64, opaque: u64, m
 /// [`crate::bus::SharedBus`]).
 fn step_one(cpu: &mut SystemCpu, bus: &SharedBus) -> StepOutcome {
     let outcome = cpu.step();
-    bus.note_step(cpu.hart_id);
+    // The step may have retired a whole block (up to BLOCK_MAX
+    // instructions); advance the shared clock by the block count,
+    // not by 1, so `mtime` stays exact.
+    bus.note_steps(cpu.hart_id, cpu.retired_this_step);
     outcome
 }
 
@@ -738,7 +741,10 @@ fn hart_thread_loop(
             continue;
         }
         let outcome = step_one(cpu, &shared.bus);
-        my_budget -= 1;
+        // A step may have retired a whole block; spend the block
+        // count from this hart's claimed budget (saturating — a
+        // trap on the last claimed instruction must not underflow).
+        my_budget = my_budget.saturating_sub(cpu.retired_this_step);
         if let Some(run_outcome) = handle_step_outcome(cpu, outcome, hart, shared) {
             let mut slot = result.lock().unwrap();
             if slot.is_none() {
@@ -1175,6 +1181,9 @@ impl SystemEmulator {
     /// `apply_hart_start_requests` at the top of the next round —
     /// stepping it in between would fetch at pc 0.
     pub fn step_hart(&mut self, hart: usize) -> StepOutcome {
+        // Single-stepping means exactly one instruction: blocks
+        // stay off even if a bulk `run()` enabled them before.
+        self.cpu_for(hart).block_enabled = false;
         let bus = self.shared.bus.clone();
         self.step_hart_with_bus(hart, &bus)
     }
@@ -1201,6 +1210,15 @@ impl SystemEmulator {
     /// runner by the `parallel` flag (see
     /// [`SystemEmulator::set_parallel`]).
     pub fn run(&mut self, opts: SystemRunOptions) -> SystemRunResult {
+        // Blocks (the inline straight-line loop in `Cpu::step`) are
+        // on for bulk runs and off for tracing — a trace must show
+        // every instruction, and a block retires up to 32 per step.
+        // Single-stepping (`step_hart`) clears the flag itself.
+        let blocks = !opts.trace;
+        self.cpu.block_enabled = blocks;
+        for c in &mut self.extra_cpus {
+            c.block_enabled = blocks;
+        }
         if self.parallel {
             self.run_parallel(opts)
         } else {
@@ -1250,7 +1268,11 @@ impl SystemEmulator {
                     forward_machine_interrupt(cpu, &shared);
                 }
                 let outcome = self.step_hart_with_bus(hart, &bus);
-                let is_halted = outcome == StepOutcome::Halted;
+                // A step may have retired a whole block; the run's
+                // step count advances by the block count (0 for a
+                // halted step, which executed nothing — the
+                // `is_halted` special case below is subsumed).
+                let retired = self.cpu_for(hart).retired_this_step;
                 let is_waiting = outcome == StepOutcome::Waiting;
                 if !is_waiting {
                     all_waiting = false;
@@ -1264,14 +1286,15 @@ impl SystemEmulator {
                 };
                 if let Some(run_outcome) = run_outcome {
                     // The faulting step counts, except a halted
-                    // CPU, which executed nothing.
-                    let steps = if is_halted { steps } else { steps + 1 };
+                    // CPU, which executed nothing (`retired` is 0
+                    // there, so adding it changes nothing).
+                    let steps = steps + retired;
                     return SystemRunResult {
                         outcome: run_outcome,
                         steps,
                     };
                 }
-                steps += 1;
+                steps += retired;
                 if steps >= opts.max_steps {
                     break;
                 }

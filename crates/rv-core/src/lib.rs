@@ -36,4 +36,7 @@ pub use csr::{
 pub use decode::{
     decode, expand_compressed, extract_fields, sext, sext32, CsrOp, CsrSrc, Fields, Instruction,
 };
-pub use mmu::{amo_apply32, amo_apply64, AmoOp, FlatMemory, MemoryBus, Perms, Sv39Memory, Trap, TrapKind};
+pub use mmu::{
+    amo_apply32, amo_apply64, AmoOp, Decoded, FlatMemory, MemoryBus, Perms, Sv39Memory, Trap,
+    TrapKind,
+};

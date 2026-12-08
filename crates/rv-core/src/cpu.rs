@@ -34,7 +34,7 @@ use crate::csr::{
     MSTATUS_MIE, MSTATUS_MPIE, MSTATUS_MPP_MASK, MSTATUS_MPP_SHIFT, MSTATUS_MXR, MSTATUS_SIE,
     MSTATUS_SPIE, MSTATUS_SPP_SHIFT, MSTATUS_SUM,
 };
-use crate::decode::{decode, expand_compressed, CsrOp, CsrSrc, Instruction};
+use crate::decode::{CsrOp, CsrSrc, Instruction};
 use crate::mmu::{AmoOp, MemoryBus, Trap, TrapKind};
 
 /// Privilege modes (WARL encoding: U=0, S=1, M=3).
@@ -130,6 +130,54 @@ pub struct Cpu<B: MemoryBus> {
     /// Set by WFI: the CPU is asleep until an enabled pending
     /// interrupt arrives (see [`Cpu::step`]).
     pub wfi: bool,
+    /// Inline block loop (Tier 1b Stage B): when true, `step_inner`
+    /// retires up to [`BLOCK_MAX`] fall-through instructions in one
+    /// `step()` call. Default false — the system runner's `run()`
+    /// enables it for bulk runs; single-stepping (`step_hart`) and
+    /// `--trace` leave it off so one step still means one
+    /// instruction.
+    pub block_enabled: bool,
+    /// Instructions attempted by the last `step()` call (retired
+    /// ones plus, at most, one trapped/ecall/ebreak one): 0 for a
+    /// halted step, 1 for a single instruction / trap / wait /
+    /// interrupt, N for a block that retired N, K+1 for a block
+    /// that retired K then trapped. The runner's step accounting
+    /// (`note_steps`, `run_sequential`, `run_parallel`) advances
+    /// by this, not by 1, so `mtime` (derived from hart steps)
+    /// stays exact across blocks.
+    pub retired_this_step: u64,
+}
+
+/// Max instructions retired by one `step()` call when blocks are
+/// enabled (see [`Cpu::block_enabled`]). 32 keeps the interrupt
+/// latency of a block tiny (a pending interrupt is taken at the
+/// next step, at most 32 instructions later) while skipping the
+/// `step()` wrapper + runner overhead for 31 of 32 instructions.
+const BLOCK_MAX: u64 = 32;
+
+/// Whether executing `instr` must end a block after it retires:
+/// it changes machine state the loop cannot see (a CSR write, a
+/// fence, a privilege change, sleep). A CSR op writes iff it is
+/// CSRRW, or CSRRS/CSRRC with a nonzero source (rs1 != x0 /
+/// zimm != 0) — the read-only forms are plain reads and the block
+/// continues past them.
+fn block_terminates(instr: &Instruction) -> bool {
+    match instr {
+        Instruction::Csr { op, src, .. } => match op {
+            CsrOp::Write => true,
+            CsrOp::Set | CsrOp::Clear => match src {
+                CsrSrc::Reg(r) => *r != 0,
+                CsrSrc::Imm(i) => *i != 0,
+            },
+        },
+        Instruction::Fence
+        | Instruction::FenceI
+        | Instruction::SfenceVma { .. }
+        | Instruction::Wfi
+        | Instruction::Mret
+        | Instruction::Sret => true,
+        _ => false,
+    }
 }
 
 impl<B: MemoryBus> Cpu<B> {
@@ -160,6 +208,8 @@ impl<B: MemoryBus> Cpu<B> {
             halted: false,
             wfi: false,
             decode_calls: 0,
+            block_enabled: false,
+            retired_this_step: 0,
         }
     }
 
@@ -236,6 +286,7 @@ impl<B: MemoryBus> Cpu<B> {
     /// enabled pending interrupt arrives.
     pub fn step(&mut self) -> StepOutcome {
         if self.halted {
+            self.retired_this_step = 0;
             return StepOutcome::Halted;
         }
         self.cycles = self.cycles.wrapping_add(1);
@@ -249,11 +300,13 @@ impl<B: MemoryBus> Cpu<B> {
             if self.pending_enabled_interrupt() {
                 self.wfi = false;
             } else {
+                self.retired_this_step = 1;
                 return StepOutcome::Waiting;
             }
         }
         if let Some(cause) = self.check_interrupts() {
             self.clear_reservation();
+            self.retired_this_step = 1;
             return StepOutcome::Interrupt(cause);
         }
         let pc = self.pc;
@@ -263,6 +316,7 @@ impl<B: MemoryBus> Cpu<B> {
             self.clear_reservation();
             let trap = Trap::new(TrapKind::InstructionAddressMisaligned, pc);
             self.take_trap(trap, pc);
+            self.retired_this_step = 1;
             return StepOutcome::Trapped(trap);
         }
         let outcome = self.step_inner(pc);
@@ -273,69 +327,88 @@ impl<B: MemoryBus> Cpu<B> {
     }
 
     fn step_inner(&mut self, pc: u64) -> StepOutcome {
-        let lo = match self.bus.fetch_u16(pc) {
-            Ok(half) => half,
-            Err(trap) => {
-                // The bus reports the right kind (an Sv39 fetch page
-                // fault survives; see FlatMemory::fetch_u16).
-                self.take_trap(trap, pc);
-                return StepOutcome::Trapped(trap);
+        // Block loop (Tier 1b Stage B): when `block_enabled`,
+        // retire up to BLOCK_MAX fall-through instructions in one
+        // `step()` call, skipping the wrapper + runner overhead
+        // for all but the first. A block ends at the cap, at a
+        // control transfer whose target is not the fall-through,
+        // at a block-terminating instruction (CSR write, fence,
+        // WFI, MRET/SRET), or at a trap/ecall/ebreak. One cycle
+        // per attempted instruction (`step()` added the first);
+        // `retired_this_step` counts attempted instructions for
+        // the runner's step accounting.
+        let mut retired: u64 = 0;
+        let mut cur_pc = pc;
+        loop {
+            // Second and later instructions in the block: `step()`
+            // added one cycle for the first only.
+            if retired > 0 {
+                self.cycles = self.cycles.wrapping_add(1);
             }
-        };
-        let (instr, raw, len) = if lo & 0x3 != 0x3 {
-            // Compressed instruction: expand to its 32-bit equivalent.
-            // A reserved expansion traps with the halfword as tval.
-            let Some(expanded) = expand_compressed(lo) else {
-                let trap = Trap::new(TrapKind::IllegalInstruction, lo as u64);
-                self.take_trap(trap, pc);
-                return StepOutcome::Trapped(trap);
-            };
-            let instr = decode(expanded);
-            self.decode_calls += 1;
-            if let Instruction::Illegal(_) = instr {
-                let trap = Trap::new(TrapKind::IllegalInstruction, lo as u64);
-                self.take_trap(trap, pc);
-                return StepOutcome::Trapped(trap);
-            }
-            (instr, expanded, 2)
-        } else {
-            let hi = match self.bus.fetch_u16(pc.wrapping_add(2)) {
-                Ok(half) => half,
+            // Fetch + decode in one bus call (a translating bus
+            // serves this from its decode cache; a plain bus
+            // fetches and decodes inline). `cached` reports
+            // whether `decode()` ran, so the profiling counter
+            // counts real decodes only.
+            let decoded = match self.bus.fetch_decoded(cur_pc) {
+                Ok(d) => d,
                 Err(trap) => {
-                    self.take_trap(trap, pc);
+                    // The bus reports the right kind (an Sv39 fetch
+                    // page fault survives; see FlatMemory::fetch_u16).
+                    self.take_trap(trap, cur_pc);
+                    self.retired_this_step = retired + 1;
                     return StepOutcome::Trapped(trap);
                 }
             };
-            let raw = (lo as u32) | ((hi as u32) << 16);
-            self.decode_calls += 1;
-            (decode(raw), raw, 4)
-        };
-        match self.execute(instr, pc, raw, len) {
-            Ok(ExecResult::Next(next_pc)) => {
-                self.pc = next_pc;
-                self.instret = self.instret.wrapping_add(1);
-                StepOutcome::Ran
+            if !decoded.cached {
+                self.decode_calls += 1;
             }
-            Ok(ExecResult::Ecall(kind)) => {
-                // ECALL is a taken trap like any other: *epc is the
-                // ECALL's own address (the handler advances it past
-                // the instruction before returning), *tval is 0.
-                self.instret = self.instret.wrapping_add(1);
-                let trap = Trap::new(kind, 0);
-                self.take_trap(trap, pc);
-                StepOutcome::Ecall(kind)
-            }
-            Ok(ExecResult::Ebreak) => {
-                self.instret = self.instret.wrapping_add(1);
-                let trap = Trap::new(TrapKind::Breakpoint, pc);
-                self.take_trap(trap, pc);
-                StepOutcome::Ebreak
-            }
-            Err(trap) => {
-                self.take_trap(trap, pc);
-                StepOutcome::Trapped(trap)
+            let (instr, raw, len) = (decoded.instr, decoded.raw, decoded.len);
+            match self.execute(instr, cur_pc, raw, len) {
+                Ok(ExecResult::Next(next_pc)) => {
+                    self.pc = next_pc;
+                    self.instret = self.instret.wrapping_add(1);
+                    retired += 1;
+                    // Continue the block only while enabled, under
+                    // the cap, past a block-safe instruction, to
+                    // the fall-through address (a branch/jump whose
+                    // target is the fall-through is safe to pass).
+                    if !self.block_enabled
+                        || retired >= BLOCK_MAX
+                        || block_terminates(&instr)
+                        || next_pc != cur_pc.wrapping_add(len)
+                    {
+                        break;
+                    }
+                    cur_pc = next_pc;
+                }
+                Ok(ExecResult::Ecall(kind)) => {
+                    // ECALL is a taken trap like any other: *epc is
+                    // the ECALL's own address (the handler advances
+                    // it past the instruction before returning),
+                    // *tval is 0.
+                    self.instret = self.instret.wrapping_add(1);
+                    let trap = Trap::new(kind, 0);
+                    self.take_trap(trap, cur_pc);
+                    self.retired_this_step = retired + 1;
+                    return StepOutcome::Ecall(kind);
+                }
+                Ok(ExecResult::Ebreak) => {
+                    self.instret = self.instret.wrapping_add(1);
+                    let trap = Trap::new(TrapKind::Breakpoint, cur_pc);
+                    self.take_trap(trap, cur_pc);
+                    self.retired_this_step = retired + 1;
+                    return StepOutcome::Ebreak;
+                }
+                Err(trap) => {
+                    self.take_trap(trap, cur_pc);
+                    self.retired_this_step = retired + 1;
+                    return StepOutcome::Trapped(trap);
+                }
             }
         }
+        self.retired_this_step = retired;
+        StepOutcome::Ran
     }
 
     /// Run up to `max_steps` instructions, stopping early on any
@@ -953,8 +1026,14 @@ impl<B: MemoryBus> Cpu<B> {
                 self.set_reg(rd, value);
                 Ok(ExecResult::Next(next))
             }
-            Instruction::Fence | Instruction::FenceI => {
+            Instruction::Fence => {
                 // No-op on a single-core interpreter.
+                Ok(ExecResult::Next(next))
+            }
+            Instruction::FenceI => {
+                // Drop cached decodes: the guest may have modified
+                // code it is about to execute.
+                self.bus.fence_i();
                 Ok(ExecResult::Next(next))
             }
             Instruction::Ecall => {
@@ -989,12 +1068,16 @@ impl<B: MemoryBus> Cpu<B> {
                 self.wfi = true;
                 Ok(ExecResult::Next(next))
             }
-            Instruction::SfenceVma { .. } => {
-                // SFENCE.VMA needs S-mode or M-mode. No TLB is
-                // cached, so it is a no-op; rs1/rs2 are ignored.
+            Instruction::SfenceVma { rs1, rs2 } => {
+                // SFENCE.VMA needs S-mode or M-mode. It flushes
+                // the TLB (see MemoryBus::sfence_vma); rs1/rs2 name
+                // the address/ASID registers (x0 = all).
                 if self.privilege == PrivilegeMode::User {
                     return Err(self.illegal(raw));
                 }
+                let va = if rs1 == 0 { None } else { Some(self.regs[rs1]) };
+                let asid = if rs2 == 0 { None } else { Some(self.regs[rs2]) };
+                self.bus.sfence_vma(va, asid);
                 Ok(ExecResult::Next(next))
             }
             Instruction::Csr { op, csr, rd, src } => {
@@ -2560,6 +2643,119 @@ mod tests {
         let mut cpu = cpu_with(&[enc_i(-42, 0, 0, 1, 0x13)]);
         assert_eq!(cpu.step(), StepOutcome::Ran);
         assert_eq!(cpu.reg(1), (-42i64) as u64);
+    }
+
+    // ------------------------------------------------------------------
+    // Tier 1b Stage B: inline block loop. `addi x1, x1, 1` is
+    // 0x00108093; `csrrw x0, mscratch, x0` is 0x34001073;
+    // `beq x0, x0, 8` is 0x00000463; WFI is 0x10500073.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn block_retires_up_to_32_in_one_step() {
+        // 40 addi then a `jal x0, 0` (self-loop, 0x0000006f): the
+        // jal's target is itself, not the fall-through, so it ends
+        // a block after retiring — the loop never runs off the end
+        // of the loaded code into zero-filled memory.
+        let mut code = vec![0x0010_8093u32; 40];
+        code.push(0x0000_006f);
+        let mut cpu = cpu_with(&code);
+        cpu.block_enabled = true;
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.retired_this_step, 32);
+        assert_eq!(cpu.pc, 0x1000 + 32 * 4);
+        assert_eq!(cpu.instret, 32);
+        assert_eq!(cpu.cycles, 32);
+        assert_eq!(cpu.reg(1), 32);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.retired_this_step, 9);
+        assert_eq!(cpu.pc, 0x1000 + 40 * 4);
+        assert_eq!(cpu.instret, 41);
+        assert_eq!(cpu.cycles, 41);
+        assert_eq!(cpu.reg(1), 40);
+    }
+
+    #[test]
+    fn block_disabled_retires_one() {
+        let mut cpu = cpu_with(&[0x0010_8093u32; 3]);
+        assert!(!cpu.block_enabled);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.retired_this_step, 1);
+        assert_eq!(cpu.pc, 0x1004);
+        assert_eq!(cpu.reg(1), 1);
+    }
+
+    #[test]
+    fn block_stops_at_csr_write() {
+        // addi, addi, csrrw x0, mscratch, x0, addi: the CSR write
+        // ends the block after it retires (3), the last addi waits
+        // for the next step.
+        let mut cpu = cpu_with(&[
+            0x0010_8093,
+            0x0010_8093,
+            0x3400_1073,
+            0x0010_8093,
+            0x0000_006f,
+        ]);
+        cpu.block_enabled = true;
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.retired_this_step, 3);
+        assert_eq!(cpu.pc, 0x1000 + 12);
+        assert_eq!(cpu.reg(1), 2);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.retired_this_step, 2);
+        assert_eq!(cpu.reg(1), 3);
+    }
+
+    #[test]
+    fn block_stops_at_branch_not_fall_through() {
+        // addi at 0x1000, beq +8 at 0x1004 (taken, target 0x100c),
+        // addi at 0x1008 (skipped), addi at 0x100c. The branch
+        // retires but its target is not the fall-through, so the
+        // block ends after 2.
+        let mut cpu = cpu_with(&[
+            0x0010_8093,
+            0x0000_0463,
+            0x0010_8093,
+            0x0010_8093,
+            0x0000_006f,
+        ]);
+        cpu.block_enabled = true;
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.retired_this_step, 2);
+        assert_eq!(cpu.pc, 0x100c);
+        assert_eq!(cpu.reg(1), 1);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.retired_this_step, 2);
+        assert_eq!(cpu.reg(1), 2);
+        assert_eq!(cpu.pc, 0x1010);
+    }
+
+    #[test]
+    fn block_stops_at_wfi() {
+        // addi, wfi, addi: WFI ends the block after it retires,
+        // and the next step waits (no interrupt pending).
+        let mut cpu = cpu_with(&[0x0010_8093, 0x1050_0073, 0x0010_8093]);
+        cpu.block_enabled = true;
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.retired_this_step, 2);
+        assert!(cpu.wfi);
+        assert_eq!(cpu.step(), StepOutcome::Waiting);
+        assert_eq!(cpu.retired_this_step, 1);
+    }
+
+    #[test]
+    fn block_trapped_instruction_counts_as_one_more() {
+        // 2 addi then a zero word (Illegal): the block retires 2
+        // and the trapped instruction counts as one more step.
+        let mut cpu = cpu_with(&[0x0010_8093, 0x0010_8093, 0x0000_0000]);
+        cpu.block_enabled = true;
+        assert_eq!(
+            cpu.step(),
+            StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, 0))
+        );
+        assert_eq!(cpu.retired_this_step, 3);
+        assert_eq!(cpu.instret, 2);
     }
 
     #[test]
@@ -4536,6 +4732,24 @@ mod tests {
             cpu.step(),
             StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, SFENCE_VMA as u64))
         );
+    }
+
+    #[test]
+    fn sfence_vma_flushes_tlb() {
+        // lui x10, 0x40000; ld x1, 0(x10); sfence.vma; ld x1, 0(x10).
+        // Walks: code page (instr 1 fetch lo), data page (instr 2
+        // load), then the fence drops both entries, so the second
+        // load re-walks both pages: 4 walks in 10 translates (4
+        // fetches x 2 halves + 2 loads).
+        let mut cpu = cpu_sv39(&[
+            enc_u(0x40000, 10, 0x37),
+            enc_i(0, 10, 3, 1, 0x03),
+            SFENCE_VMA,
+            enc_i(0, 10, 3, 1, 0x03),
+        ]);
+        assert_eq!(cpu.run(4), RunOutcome::Completed);
+        assert_eq!(cpu.reg(1), 0x1234_5678_9abc_def0);
+        assert_eq!(cpu.bus.translate_stats(), (10, 4));
     }
 
     #[test]

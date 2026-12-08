@@ -195,9 +195,9 @@ pub enum Instruction {
     /// WFI (0x105): wait for an interrupt. Legal in any mode here
     /// (mstatus.TW is 0).
     Wfi,
-    /// SFENCE.VMA (funct7 0x09): flush the TLB. No TLB is cached, so
-    /// this is a no-op; rs1/rs2 (the address/ASID operands) are
-    /// accepted and ignored. Requires S-mode or M-mode.
+    /// SFENCE.VMA (funct7 0x09): flush the TLB (see
+    /// `MemoryBus::sfence_vma`). rs1/rs2 are the address/ASID
+    /// operands (x0 = all). Requires S-mode or M-mode.
     SfenceVma {
         rs1: usize,
         rs2: usize,
