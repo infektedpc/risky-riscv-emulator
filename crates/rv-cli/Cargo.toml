@@ -1,0 +1,15 @@
+[package]
+name = "rv-cli"
+version = "0.1.0"
+edition = "2021"
+description = "Command-line runner for rv64-emu (Round 2)"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+rv-core = { path = "../rv-core" }
+rv-devices = { path = "../rv-devices" }
+rv-linux-user = { path = "../rv-linux-user" }
+
+[[bin]]
+name = "rv64-emu"
+path = "src/main.rs"

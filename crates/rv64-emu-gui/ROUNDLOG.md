@@ -1,0 +1,611 @@
+# rv64-emu-gui ROUNDLOG
+
+One entry per step: what landed, what was verified (exact commands and
+results), known limits.
+
+**Verification limits (apply to every step):** the sandbox has NO
+display and NO Wayland compositor, so the GUI cannot be run or
+screenshotted here. Verification is `cargo build` / `cargo test` /
+`cargo clippy` / `cargo fmt --check` plus headless smoke tests of the
+emulator wiring behind the UI. Joel's on-box run is the real visual
+verification.
+
+**Push note (applies to every step):** pushes go to
+`infektedpc/rv64-emu-gui` via the GitHub snapshot-push route
+(UTF-8 files only). `assets/hello.elf` is a binary and is NEVER in a
+push manifest; it is regenerable from
+`riscv-emulator-android/sample/hello/hello.elf`. `target/` is never
+pushed.
+
+## Stop button — halt + clean slate (2026-12-07)
+
+Joel asked: "can we add a stop button to the gui and it stops the
+emulation but also clears all the fields in memory so i can try
+another one?" — yes. **Stop** sits next to Run / Pause / Step /
+Reset and does both halves:
+
+- `src/emu_thread.rs`: new `Command::Stop` / `Event::Stopped`.
+  Stop halts the guest (`running = false`), drops the loaded
+  emulator — which frees the guest's RAM, so the next load starts
+  from fresh/zeroed memory — and forgets the last load spec, so
+  Reset has nothing to reload afterwards; the thread is back to
+  its startup state. It always replies with `Event::Stopped`,
+  even with nothing loaded, so Stop twice (or Stop with nothing
+  loaded) is a safe no-op and never errors. The reply is sent
+  after any output already queued, so in FIFO order it wipes
+  stale output that was in flight when Stop was pressed.
+- `src/app.rs`: new `Message::Stop` + `stop_cleanup()`. Clicking
+  Stop sends the command, then clears the UI to the startup
+  slate immediately: loaded program forgotten, status back to
+  unloaded, terminal + terminal input + display frame wiped, and
+  every program path field emptied — ELF, kernel, initrd, disk —
+  so no stale disk attaches to the next load; bootargs resets to
+  the startup default (`console=ttyS0`) and the display keyboard
+  disarms. The thread's `Event::Stopped` reply clears the
+  terminal / frame / loaded state again on arrival. It does NOT
+  clear the path fields on arrival — the user may have typed a
+  new path while the reply was in flight, and wiping it would be
+  wrong (pinned by a test). Speed / budget (settings) and the
+  load-kind selection survive a Stop. Run / Pause / Step / Reset,
+  the Browse dialogs, the disk picker's boot-time-only behavior,
+  Enter-to-load, and demo hello are all unchanged.
+- Tests (headless): 9 new, 33 total. Thread level — Stop with
+  nothing loaded replies and stays unloaded; Stop twice is safe;
+  Stop after a finished run unloads, makes Reset report "nothing
+  to reset", and a fresh load prints the same three demo-hello
+  lines and exits 0; a disk loaded, then Stop, then a fresh load
+  without a disk sees an empty block device (no stale attach).
+  App level — Stop clears fields, terminal, terminal input,
+  frame, registers/pc, and loaded state and reports stopped;
+  Stop with nothing loaded and Stop twice are safe; a fresh load
+  after Stop does not trip on a cleared-away stale disk; the
+  `Stopped` event wipes in-flight stale output but leaves a
+  newly typed path alone. (Count note: the Load→Browse entry
+  said 25 tests; the suite actually held 24 before this round —
+  33 now, 24 existing + 9 new.)
+
+**Verification:** `cargo build --offline` — OK.
+`cargo test --offline` — **33 passed, 0 failed**.
+`cargo clippy --all-targets --offline` — 0 warnings.
+`cargo fmt --check` — clean (after one `cargo fmt` reformat
+pass on the new tests). The button itself cannot be clicked in
+the sandbox (no display/compositor) — the on-box check is
+Joel's: load a program, Run it, hit Stop, confirm everything
+clears, then load another program fresh.
+
+Push (staged, not pushed): `src/app.rs`, `src/emu_thread.rs`,
+`README.md`, `ROUNDLOG.md` to `infektedpc/rv64-emu-gui` (main).
+
+## Load button → Browse button in every mode (2026-12-07)
+
+Joel clicked Load and nothing visibly happened: Load only stages
+the program (Run starts it) and the only feedback is the small
+note line — and the kernel picker only showed in Linux-kernel
+mode, so in the ELF modes there was no picker at all. Now every
+load section has a **Browse...** button instead of Load.
+
+- `src/app.rs`: the "Load" button is gone from the ELF row
+  (user + bare-metal) and from the kernel bootargs row. In its
+  place, the ELF row has a **Browse...** button (`Message::BrowseElf`,
+  new) that opens the same async libcosmic xdg-portal chooser
+  (title "Choose an ELF program", filters "ELF files" (`*.elf`,
+  `*.bin`, the default) and "All files" (`*`)). Picking fills
+  the ELF field and loads immediately via the new
+  `apply_elf_path` — same validation, same error note, same load
+  `Command` as a typed path — and never switches modes (the kind
+  row's User/System selection stands). The kernel mode keeps its
+  existing Browse... button (fill + load, unchanged). Cancelling
+  changes nothing; a dialog failure reports in the note.
+- The typed path fields stay editable, and pressing **Enter** in
+  any of them now loads the typed path (`Message::Load`, new —
+  `on_submit` on the ELF, kernel, initrd, bootargs, and disk
+  fields), so a typed path still has a way to load with no Load
+  button. The old `Message::LoadFromPaths` variant is removed
+  (nothing else used it); the one test that drove it directly
+  now drives `Message::Load`.
+- Unchanged: **Load demo hello** stays as-is; the disk picker
+  stays fill-only (boot-time attach — its note now says
+  "attaches when the program is loaded" instead of "on the next
+  Load", since there is no Load button anymore); Browse+pick
+  still only stages the program halted — Run still starts it.
+- Tests (headless): 6 new, 25 total. ELF pick fills the field
+  and loads (readable temp file, no error note); picked missing
+  file fills the field and reports `Error: cannot read …`;
+  cancel changes neither field nor note; picking in user mode
+  keeps the user kind; `Message::Load` with a readable ELF loads
+  with no error and with a missing ELF reports the read error.
+  The disk-note wording test was updated to the new text.
+
+**Verification:** `cargo build --offline` — OK.
+`cargo test --offline` — **25 passed, 0 failed** (19 existing + 6
+new). `cargo clippy --all-targets --offline` — 0 warnings.
+`cargo fmt --check` — clean. The dialog itself cannot be clicked
+in the sandbox (no display/compositor) — the on-box check is
+Joel's: Browse in each mode, pick a file, confirm it loads and
+Run starts it.
+
+Push (staged, not pushed): `src/app.rs`, `README.md`,
+`ROUNDLOG.md` to `infektedpc/rv64-emu-gui` (main).
+
+## Browse button — kernel file dialog (2026-12-07)
+
+Joel asked for an open-file dialog to pick a kernel instead of
+typing its path.
+
+- Mechanism: libcosmic's **own** file chooser, not a new crate.
+  The pinned libcosmic (`ecc5fe4`) already ships
+  `cosmic::dialog::file_chooser::open::Dialog`; enabling the
+  `xdg-portal` feature in `Cargo.toml` turns on its ashpd portal
+  backend — the native KDE file dialog on Plasma/Wayland, which is
+  what Joel runs. No `rfd` dependency was added, no second toolkit,
+  still libcosmic only. The `ashpd`/`zbus` deps were already in
+  `Cargo.lock`, so the build resolved fully offline.
+- `src/app.rs`: a **Browse...** button next to the kernel path
+  field (kernel mode only). Clicking it runs
+  `cosmic::task::future` with the async portal dialog
+  (`Dialog::new().title("Choose a Linux kernel")`, filters
+  "Kernel files" (`*vmlinux*`, `*.elf`, `*.bin`, `Image*`, the
+  default) and "All files" (`*`), so a deliberate non-ELF pick is
+  never blocked) — the UI and the emulator thread keep running
+  while the dialog is open. Picking a file sends
+  `Message::KernelFilePicked(Some(path))`, which calls the new
+  `apply_kernel_path`: fills the kernel field and loads exactly as
+  if the path had been typed and Load pressed (same read, same
+  error note, same `Command::LoadKernel`). Cancelling sends
+  `KernelFilePicked(None)` and changes nothing; a dialog failure
+  reports `Error: file dialog failed: …` in the note. The typed
+  path field is untouched.
+- Tests (headless, real `App` via `Core::default()` +
+  `spawn_emulator()`): picked file fills the field and loads
+  (readable temp file, no error note); picked missing file fills
+  the field and reports `Error: cannot read …`; cancel changes
+  neither field nor note.
+- `README.md`: Browse button noted in the intro and the Use
+  section (also corrected the stale "GUI has not been run anywhere
+  yet" — Joel confirmed on-box 2026-12-07 that the GUI builds and
+  runs).
+
+**Verification:** `cargo build --offline` — OK (Finished dev
+profile in 8m 22s; the `xdg-portal` feature pulls in ashpd/zbus).
+`cargo test --offline` — **13 passed, 0 failed** (10 existing + 3
+new). `cargo clippy --all-targets --offline` — 0 warnings.
+`cargo fmt --check` — clean. The dialog itself cannot be clicked
+in the sandbox (no display/compositor) — the on-box click is
+Joel's check: Browse, pick a kernel, confirm it loads.
+
+Push: landed on `main`, head `acf51808` ("Add Browse button:
+kernel file dialog via libcosmic xdg-portal chooser"), verified on
+GitHub: `Cargo.toml`, `Cargo.lock`, `src/app.rs`, `README.md`,
+`ROUNDLOG.md`.
+
+## Step 1 — Skeleton (2026-12-04)
+
+- Package `rv64-emu-gui` 0.1.0, edition 2021, own `[workspace]`.
+- `src/main.rs`: `cosmic::app::run::<App>` with client decorations.
+- `src/app.rs`: libcosmic `Application` shell — `APP_ID`
+  `org.rv64emu.Rv64EmuGui`, header title "RV64 Emulator", dark theme
+  forced via `core.set_theme(Theme::dark())`, placeholder body.
+- `libcosmic` pinned exactly like Pluto
+  (`rev ecc5fe4164e1c9024b932382d24ea41f24147e75`,
+  `default-features = false`, features `wgpu`, `tokio`, `wayland`)
+  — **no `"x11"`** (Wayland only, per Joel).
+- Path deps on the sibling workspace: `rv-core`, `rv-devices`,
+  `rv-linux-user` from `../rv64-emu/<crate>`.
+- `assets/hello.elf` copied in from
+  `riscv-emulator-android/sample/hello/hello.elf`
+  (sha256 `c6aa5f0d304c3a661df10028b4006b4dc4cbadcffede2ab945a7078aa671082f`)
+  for later steps; excluded from pushes (binary).
+- `README.md` written.
+
+Verification:
+- `cargo build --offline` — OK (Finished dev profile in 50.18s).
+  **Offline path worked**, but only after seeding `Cargo.lock` from
+  Pluto's lock: a fresh offline resolve failed because every cached
+  `pin-project-lite` (0.2.13/0.2.17/0.2.18) is yanked in the index,
+  and tokio 1.54.1 requires `^0.2.11`. Pluto's lock pins 0.2.18, so
+  the seeded lock resolves offline. No online fallback was needed.
+  libcosmic itself compiled fine in the sandbox (Wayland dev libs,
+  xkbcommon, udev, fontconfig, freetype all present).
+- `cargo clippy --offline --all-targets` — no errors, 1 warning only
+  (dead-code `Message::None` placeholder, replaced in step 2).
+- `cargo fmt --check` — clean (after one `cargo fmt` import-order fix).
+- `cargo test --offline` — 0 tests, ok.
+- Two API fixes vs the plan, both from reading the pinned sources:
+  `Core::set_theme` does not exist — theme is applied with
+  `cosmic::command::set_theme(cosmic::Theme::dark())` returned from
+  `init` (as Pluto does in `apply_theme_pref`); `widget::column()`
+  takes its children as an argument in this iced rev.
+- GUI NOT run: no display / Wayland compositor in the sandbox.
+  Joel's on-box run is the real visual verification.
+
+Push: landed on `main`, head `1dca35f473c79a3150312fbd7eb73df94f2dc5a4`
+(verified via `list_commits`; README.md confirmed readable on GitHub).
+Note: the provider also created its own "Initial commit"
+`a346197c4e1b2f17aa7c70b56fcab56868c65aa6` just before the snapshot, as
+the snapshot-push doc warns. Pushed paths: Cargo.toml, Cargo.lock,
+README.md, ROUNDLOG.md, src/main.rs, src/app.rs. `assets/hello.elf`
+excluded (binary); sync record saved at
+`~/workspace/rv64-emu-gui.muse-github-snapshot-sync.json`.
+
+Next: step 2 — emulator thread + Run/Pause/Step/Reset + status line.
+
+## Step 2 — Emulator thread + Run/Pause/Step/Reset + status line (2026-12-04)
+
+- New `src/emu_thread.rs`: `spawn_emulator()` starts a background
+  thread owning the emulator. UI → thread `Command`s
+  (LoadUser / LoadSystem / LoadKernel / Run / Pause / Step / Reset /
+  SetSpeed / SetBudget / InputBytes / InputEvent / RequestStatus /
+  RequestFrame); thread → UI `Event`s (Loaded / Status / Output /
+  Frame / Error / Note / Finished) over `std::sync::mpsc`
+  channels. The UI polls the channel on a 50 ms timer subscription.
+- Run loop: one chunk per ~50 ms tick, chunk = speed/20
+  instructions (min 1,000; speed 0 = unpaced 1M/tick), sleeps the
+  remainder so the pace approximates the speed target. Step runs
+  exactly 1 instruction. Reset reloads the last load spec.
+- Status snapshot: pc, privilege, cycles, instret, halted, exit
+  code, x0–x31; the status line shows
+  `pc=… mode=… cycles=… instret=… running/paused/halted [exit=…]`.
+- Instruction budget auto-pauses at the limit with a Note.
+- UI: Run / Pause / Step / Reset buttons, speed + budget text
+  fields with Apply, status line.
+
+Verification:
+- `cargo build --offline` — OK, 0 warnings.
+- `cargo test --offline` — 8 passed (see steps 3–5 for the
+  per-step tests; the protocol tests here:
+  `user_hello_runs_to_exit_zero_via_thread`,
+  `step_advances_one_instruction_and_reports_status` (pc +4,
+  instret 1, a1 = entry after the auipc),
+  `pause_stops_progress` (instret frozen across two polls after
+  Pause), `reset_reloads_the_program`,
+  `bad_elf_reports_error_and_keeps_idle_state`).
+- `cargo clippy --offline --all-targets` — 0 warnings (large
+  enum variants boxed: `Event::Status`, `Message::IcedEvent`).
+- `cargo fmt --check` — clean.
+
+## Step 3 — UART terminal + input (2026-12-04)
+
+- Thread drains output deltas each tick: user mode from the
+  syscall bridge capture (`captured_stdout` / `captured_stderr`,
+  `enable_capture` at load); system mode from `uart_output()`.
+  Deltas arrive as `Event::Output`.
+- UI: monospace scrollable terminal (tail-capped at 8,000 chars,
+  snaps to the bottom on new output), text input + Send (appends
+  `\n`), on-screen Enter (`\r`), Esc, Tab, and arrow keys (ANSI
+  `ESC [ A/B/C/D`). Input goes to the guest UART in system mode
+  (`SystemEmulator::push_input`).
+- **Known limit — user-mode stdin is NOT wired:** the syscall
+  bridge reads host stdin directly and `rv-linux-user` has no
+  input-injection API, so terminal input in user mode is dropped
+  with an `Event::Note` (and a hint under the terminal). The demo
+  hello does not read stdin, so this does not affect it.
+
+Verification:
+- Headless test `system_demo_hello_prints_three_lines_via_thread`:
+  demo hello via the thread, all three lines arrive via the
+  channel exactly —
+  `hello from rv64emu\r\nsbi: hello\r\ndbcn: hello\r\n` — and the
+  run finishes with exit code 0.
+- Headless test `user_hello_runs_to_exit_zero_via_thread`: the
+  synthetic user-mode hello prints `hello from rv64-emu\n` via
+  the channel and exits 0.
+
+## Step 4 — Display view + input (2026-12-04)
+
+- Thread snapshots the guest display: virtio-gpu scanout
+  (`virtio[1].gpu.scanout_pixels`, when `has_scanout`) preferred,
+  else the memory-mapped framebuffer (`SystemBus.fb.pixels`,
+  both XRGB8888), converted to RGBA (`[B,G,R,X]` → `[R,G,B,255]`)
+  and sent as `Event::Frame` (throttled to ~200 ms while running,
+  plus on load / step / request). User mode has no framebuffer —
+  no frames are sent.
+- UI: `widget::image` with an `iced` RGBA `Handle::from_rgba`
+  (verified in the pinned iced 0.14 sources), `ContentFit::Contain`
+  (aspect-fit), in a fixed-height container. Click sends
+  virtio-input touch press/release + SYN; drag sends relative
+  mouse motion (`rel_x` / `rel_y` + SYN) — relative deltas, since
+  the widget's on-screen size is not known to the message handler.
+  Host keyboard → virtio-input (evdev codes for letters, digits,
+  Enter 28, Esc 1, Tab 15, Backspace 14, arrows 103–108, Space 57)
+  only while armed: clicking the display or the
+  "Keyboard → guest" toggle arms it, so typing in text fields
+  never leaks keys into the guest.
+
+Verification:
+- Headless test `system_frame_arrives_with_sane_dimensions`:
+  `RequestFrame` after loading the demo hello returns a frame of
+  1024×768 with `1024*768*4` RGBA bytes (the default framebuffer,
+  all zeroes — the hello draws nothing).
+- Headless test `xrgb_to_rgba_converts_channels`: `[0x11, 0x22,
+  0x33, 0x44]` → `[0x33, 0x22, 0x11, 255]`.
+- `cargo build --offline` — OK, 0 warnings.
+
+## Step 5 — Registers view + demo hello + file loading (2026-12-04)
+
+- Registers panel: pc + privilege + cycles + instret + halted +
+  exit code, then x0–x31 in rows of 4 with ABI names, from the
+  `StatusSnapshot` the thread streams (20/s while running).
+- **Load demo hello** button: the embedded `assets/hello.elf`
+  via `include_bytes!` (no runtime reference to the Android
+  emulator's path), loaded as a bare-metal system ELF.
+- File loading via path text fields + Load button (no chooser:
+  `xdg-portal` / `rfd` features are not in this libcosmic pin):
+  User ELF and Bare-metal ELF take an ELF path; Linux kernel takes
+  kernel path + optional initrd path + bootargs (default
+  `console=ttyS0`), wired to `load_elf` /
+  `load_linux_kernel` through the thread's `LoadUser` /
+  `LoadSystem` / `LoadKernel` commands. Load failures surface as
+  `Event::Error` in the note line; the previous state is kept.
+
+Verification:
+- `cargo test --offline` — 8 passed, 0 failed (full suite:
+  user hello exit 0, system demo hello three lines + exit 0,
+  step/status, pause freeze, reset re-run exit 0, bad-ELF error,
+  frame dimensions, XRGB→RGBA).
+- `cargo build --offline` — OK, 0 warnings.
+- `cargo clippy --offline --all-targets` — 0 warnings.
+- `cargo fmt --check` — clean.
+- Headless end-to-end for this step: the embedded demo hello
+  loads via the thread and runs to halt with exit 0
+  (`system_demo_hello_prints_three_lines_via_thread`).
+
+Push: steps 2–5 landed in a single snapshot (they were built and
+verified as one unit — the thread, terminal, display, registers,
+and loader share `emu_thread.rs` / `app.rs` and cannot be split
+into per-step snapshots retroactively). **Push NOT landed yet:**
+the snapshot-push attempt 2026-12-04 ~22:05 MST hit
+`approval_expired` — the approval card timed out before Joel
+tapped it, so nothing was written and the sync record is
+unchanged (head still `1dca35f4…`). Coordinator retry 2026-12-04
+~23:00 MST: first attempt died in a service restart mid-flight
+(head re-checked afterwards, still `1dca35f4…` — nothing was
+written); the `/tmp` manifest was wiped by the restart, so the
+manifest was recreated at
+`~/workspace/rv64-emu-gui-manifest.nul` (same 7 UTF-8 paths,
+verified UTF-8, binary `assets/hello.elf` excluded); second
+attempt also hit `approval_expired`. Exact retry command (head
+still `1dca35f4…`):
+
+```
+/opt/hatch/bin/github push-files --owner infektedpc --repo rv64-emu-gui --branch main --message "Steps 2-5: emulator thread + Run/Pause/Step/Reset, UART terminal, display, registers + demo hello + file loading" --source-dir /home/hatch/workspace/rv64-emu-gui --paths-file /home/hatch/workspace/rv64-emu-gui-manifest.nul
+```
+
+Re-verify the head still matches `1dca35f4…` before retrying;
+on success append the confirmed SHA to
+`~/workspace/rv64-emu-gui.muse-github-snapshot-sync.json` and
+update this entry. The push needs Joel's tap on the approval
+card — it expires if not tapped in time, so retry only while
+he is around to tap it.
+
+Next: Joel's on-box run — the real visual verification (window,
+terminal, display, registers, demo hello, file loading).
+
+**Push update 2026-12-04 ~16:35 MST:** Steps 2–5 push LANDED after two earlier approval timeouts — head `788536f9` ("Steps 2-5: emulator thread + Run/Pause/Step/Reset, UART terminal, display, registers + demo hello + file loading"), verified on GitHub; sync record updated (2 entries).
+
+## Fix round — sibling-clone layout (2026-12-04)
+
+Joel hit this on his box: `cargo build --release` failed with
+`failed to read /home/infektedpc/rv64-emu/rv-core/Cargo.toml — No
+such file or directory`, because every crate still assumed the old
+local combined layout where `rv-core`/`rv-devices` lived INSIDE
+`rv64-emu/` — but on GitHub they are separate repos.
+
+- `Cargo.toml`: deps are now `rv-core = { path = "../rv-core" }`,
+  `rv-devices = { path = "../rv-devices" }`,
+  `rv-linux-user = { path = "../rv64-emu/rv-linux-user" }`.
+  The canonical layout is four siblings: `rv-core/`,
+  `rv-devices/`, `rv64-emu/`, `rv64-emu-gui/` under one parent.
+- The same fix landed in `rv64-emu` (workspace members now only
+  `rv-linux-user` + `rv-cli`; their core/devices deps are
+  `../../rv-core` / `../../rv-devices`).
+- Found by verifying the sibling layout: `rv-devices`
+  `system.rs` test helper read the hello ELF via
+  `../../riscv-emulator-android/...`, which only worked from the
+  nested layout. Fixed to `../riscv-emulator-android/...` in the
+  sibling `rv-devices` copy (2 tests were failing on that path
+  alone). The nested `rv64-emu/rv-core` + `rv64-emu/rv-devices`
+  copies are now stale duplicates — remove them once the sibling
+  layout is confirmed on Joel's box.
+- `README.md` now documents the sibling layout with the four
+  `git clone` commands.
+
+Verification:
+- `cargo build --offline` in `rv64-emu-gui` — OK, 0 warnings.
+- `cargo test --offline` in `rv64-emu-gui` — 8 passed, 0 failed.
+- `cargo test --workspace --offline` in `rv64-emu` — 55 passed,
+  0 failed; `cargo test --offline` in sibling `rv-core` — 122
+  passed; in sibling `rv-devices` — 47 passed (after the path
+  fix above). `cargo clippy` 0 warnings and `cargo fmt --check`
+  clean in all four checkouts.
+
+Push: `Cargo.toml`, `README.md`, `ROUNDLOG.md` to
+`infektedpc/rv64-emu-gui` (main) via snapshot-push; the matching
+`rv64-emu` files (`Cargo.toml`, `rv-linux-user/Cargo.toml`,
+`rv-cli/Cargo.toml`, `README.md`) and the `rv-devices`
+`src/system.rs` path fix go to their repos in the same round.
+
+## Fix round — demo hello as base64 text (2026-12-04)
+
+Joel's fresh clone failed to compile: `couldn't read
+src/../assets/hello.elf` — the snapshot-push route is UTF-8 only, so
+the binary never reached GitHub and `include_bytes!` broke the build.
+
+- `assets/hello.elf.b64` (8,300 B, single line): base64 of the demo
+  hello ELF (6,224 B, md5 `f79572efca651c57ea1c4c061bd84713`, verified
+  before encoding). The text file goes to GitHub; the binary stays
+  local-only.
+- `src/app.rs`: `include_bytes!("../assets/hello.elf")` replaced with
+  `include_str!("../assets/hello.elf.b64")` + a hand-written strict
+  base64 decoder (~30 lines, no new dependencies); a decode failure
+  is reported in the UI note instead of crashing. The second
+  `include_bytes!` in the `emu_thread.rs` test helper was fixed the
+  same way (it now calls the shared `demo_hello()`).
+- New tests: the decoded bytes are the original ELF (6,224 B, ELF64
+  LE, EM_RISCV) and the decoder rejects bad length/characters/
+  padding.
+
+**Verification:** with `assets/hello.elf` moved away to /tmp,
+`cargo build --offline` passes and `cargo test --offline` passes
+(10 tests, including the headless demo-hello three-lines test) —
+the exact failure Joel hit is gone. Binary restored afterwards
+(md5 re-checked) and tests re-run: 10 passed, 0 failed; `cargo
+clippy --all-targets` 0 warnings; `cargo fmt --check` clean.
+
+Push: `src/app.rs`, `src/emu_thread.rs`, `assets/hello.elf.b64`,
+`README.md`, `ROUNDLOG.md` to `infektedpc/rv64-emu-gui` (main) via
+snapshot-push; the binary `assets/hello.elf` is never pushed.
+
+## Disk picker (2026-12-07)
+
+Joel asked: "can i choose a disk?" — yes now. Same Browse-button
+pattern as the kernel file dialog, unblocked by Round 8's `--disk`
+API (pushed: rv-core `deaa675a`, rv-devices `f07587f6`, rv64-emu
+`f23bae40`).
+
+- `src/emu_thread.rs`: `Command::LoadSystem` / `LoadKernel` and
+  the `LoadSpec` they carry gained `disk: Option<Vec<u8>>`;
+  `do_load` calls `SystemEmulator::load_disk` before loading the
+  program — the CLI `--disk` order, so the guest probes the disk
+  at boot. `Reset` reloads the spec, so a disk set at load time
+  is re-attached on reset. No disk (`None`) behaves exactly as
+  before.
+- `src/app.rs`: a Disk field + **Browse...** button in both
+  system-mode load sections (bare-metal ELF and Linux kernel;
+  user mode has no bus, so the field is hidden there). The dialog
+  is the same async libcosmic xdg-portal chooser (title "Choose
+  a disk image", filters "Disk images" (`*.img`, `*.raw`, `*.bin`,
+  the default) and "All files" (`*`)). Picking fills the field
+  only and notes "attaches on the next Load (boot-time only)" —
+  it does NOT reload, because the disk cannot be hot-swapped into
+  a running guest and reloading unprompted would destroy guest
+  state. Cancelling changes nothing; a dialog failure reports in
+  the note. A missing disk path at Load reports `Error: cannot
+  read …` through the same validation as the other path fields.
+  The typed field stays, and the demo hello loads with no disk.
+- Tests (headless): 6 new, 19 total. Thread level — a 2 KiB image
+  lands on virtio-blk slot 0 with capacity 4 sectors; no disk
+  leaves capacity 0; the demo hello still prints its three lines
+  and exits 0 with a disk attached. App level — picked file fills
+  the field and notes the boot-time attach without loading or
+  switching modes; cancel changes nothing; a missing disk at Load
+  reports the read error.
+
+**Verification:** `cargo build --offline` — OK.
+`cargo test --offline` — **19 passed, 0 failed** (13 existing + 6
+new). `cargo clippy --all-targets --offline` — 0 warnings.
+`cargo fmt --check` — clean. The dialog itself cannot be clicked
+in the sandbox (no display/compositor) — the on-box check is
+Joel's: Browse, pick a disk image (e.g. RustOS `disk-riscv.img`),
+Load a kernel, confirm the guest sees the disk.
+
+Push (staged, not pushed): `src/app.rs`, `src/emu_thread.rs`,
+`README.md`, `ROUNDLOG.md` to `infektedpc/rv64-emu-gui` (main).
+
+## Display window (2026-12-07)
+
+Joel asked: "can we make the display part its own window?" — yes
+now, as a real second window, not a fake. libcosmic at this pin
+does support true multi-window (`Application::view_window`,
+`window::open` / `window::close`, `close_events` — the pattern
+from libcosmic's own `examples/multi-window`); it just needs the
+`"multi-window"` feature, which the GUI now enables
+(`default-features = false` had left it off).
+
+- `Cargo.toml`: libcosmic features gained `"multi-window"`.
+- `src/app.rs`: the display moved out of the main window into its
+  own server-decorated window (`window::Settings` 1024×768,
+  min 320×240, resizable, KWin draws the frame on Plasma/Wayland,
+  so it moves, resizes and closes like QEMU's GTK display
+  window). It opens automatically at startup (`init`); the main
+  window keeps the controls, speed/budget, load sections,
+  terminal + input, and registers, and shows a Display row with
+  the resolution and a **Show / Hide display** button. The
+  display window renders the LIVE framebuffer (same frames the
+  embedded panel showed, filling the window, `ContentFit::Contain`)
+  with the same click/drag touch and **Keyboard → guest** toggle,
+  in all three modes — including the no-frame placeholder text
+  with nothing loaded or in user mode. Closing it (button or WM
+  close) never touches the emulator: the guest keeps running, the
+  keyboard disarms, and the button flips back to "Show display"
+  for a fresh reopen (tracked via the `close_events`
+  subscription; a close for any other window is ignored). The
+  title is set on open ("RV64 Emulator — Display"). Stop still
+  wipes the frame but leaves the window open. No fake controls:
+  the button really opens/closes a window, and the window really
+  shows the guest's frames.
+- Tests (headless): 7 new, 40 total. Toggle opens then closes
+  then reopens with a fresh id; the opened/closed messages set /
+  clear state; a close for another window is ignored; closing
+  (either path) disarms the keyboard and releases the press; Stop
+  keeps the window open while clearing the frame; both views
+  build headless in the frame and no-frame branches.
+
+**Verification:** `cargo build --offline` — OK.
+`cargo test --offline` — **40 passed, 0 failed** (33 existing + 7
+new). `cargo clippy --all-targets --offline` — 0 warnings.
+`cargo fmt --check` — clean (after one `cargo fmt` reformat
+pass on the new tests). The window itself cannot be seen in
+the sandbox (no display/compositor) — the on-box check is Joel's:
+launch the GUI, confirm a second Display window appears, move /
+resize / close it, reopen it with Show display, confirm the
+guest's frames keep updating in it.
+
+Push (staged, not pushed): `Cargo.toml`, `src/app.rs`,
+`README.md`, `ROUNDLOG.md` to `infektedpc/rv64-emu-gui` (main).
+
+## Display window background — same as the emulator (2026-12-07)
+
+Joel's screenshot: the separate "RV64 Emulator — Display" window
+showed his bright-blue desktop wallpaper through it, while the main
+window was dark. Root cause, traced in libcosmic at this pin
+(`ecc5fe4`): the main window gets its dark background from the
+template (`view_main`, `content_container: true` by default), which
+wraps the app view in a container painted with
+`theme.cosmic().background(theme.transparent).base`. The display
+window bypasses the template — `Cosmic::view` returns
+`app.view_window(id)` directly — and `display_view()` was a bare
+column, so nothing painted a background there. (iced does clear
+every window with the style background color, but on Joel's box
+that evidently does not make the display window opaque — the
+screenshot proves it; the template container is the difference
+between the two windows, so matching it is the fix.)
+
+- `src/app.rs`: `display_view()` now wraps its column in a
+  full-window (`Length::Fill` × `Length::Fill`) container styled
+  with the new `display_background_style()`, which paints exactly
+  the template's color — `theme.cosmic().background(theme.transparent).base`
+  — so it follows the theme in light and dark, never a hardcoded
+  color. Square and borderless, unlike the template's rounded
+  window container: the display window is server-decorated, so a
+  rounded container would leave transparent slivers in the
+  corners. The column itself is now explicitly Fill × Fill so the
+  frame area still stretches to the window exactly as before. The
+  background covers the whole window, so it also shows around a
+  frame smaller than the window (letterboxed image) and behind the
+  "No frame yet" placeholder.
+- Tests (headless): 1 new, 41 total.
+  `display_background_style_uses_theme_window_background` pins the
+  style function against the theme in both dark and light: the
+  background must equal the theme's window background, and the
+  border must be default (square, borderless). No headless
+  assertion on the rendered window is possible — the element tree
+  is opaque to tests and the sandbox has no display — so the
+  visual proof is Joel's on-box check.
+
+**Verification:** `cargo test --offline` — **41 passed, 0 failed**
+(40 existing + 1 new). `cargo build --offline` — OK.
+`cargo fmt --check` — clean. `cargo clippy --all-targets
+--offline` — 1 warning, NOT from this round:
+`clippy::large_enum_variant` on `Loaded` in `src/emu_thread.rs`
+(a file this round did not touch). It appeared with the in-flight
+multi-hart work in `rv-devices` — `SystemEmulator` grew an
+`extra_cpus` field, pushing the enum variants past the lint
+threshold — and `emu_thread.rs` currently carries that agent's
+uncommitted `.borrow()` changes (3 lines differ from pushed head
+`dc0f75ce`), so it was left alone. On-box check is Joel's:
+launch the GUI, confirm the Display window's background is the
+same dark as the main window (no wallpaper showing through),
+with no frame loaded and with a frame running.
+
+Push (staged, not pushed): `src/app.rs`, `ROUNDLOG.md` to
+`infektedpc/rv64-emu-gui` (main).

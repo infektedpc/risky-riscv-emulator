@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/rv-core",
+    "crates/rv-devices",
+    "crates/rv-linux-user",
+    "crates/rv-cli",
+    "crates/rv64-emu-gui",
+]
+
+[profile.dev]
+# Keep debug builds usable; libcosmic is heavy, no special tuning yet.

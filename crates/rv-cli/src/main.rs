@@ -1,0 +1,651 @@
+//! `rv64-emu` — command-line runner for the rv64-emu RISC-V emulator.
+//!
+//! Usage:
+//!
+//! ```text
+//! rv64-emu [--max-instructions N] [--trace] [--dump-regs]
+//!          [--env KEY=VAL ...]
+//!          [--expect-stdout FILE] [--expect-stderr FILE]
+//!          [--expect-exit CODE]
+//!          [--] <program> [args...]
+//! ```
+//!
+//! Loads a static riscv64 ELF and runs it in user mode. The
+//! process exit code is the guest's exit code; a guest trap,
+//! `EBREAK`, or an exhausted step budget exits non-zero with a
+//! message on stderr.
+//!
+//! System mode (`--system` / `--kernel`): instead of user mode,
+//! boot a bare-metal ELF (`--system`) or a Linux kernel
+//! (`--kernel`, ELF vmlinux or flat Image) on the full machine
+//! (RAM + UART + CLINT + PLIC + virtio). Guest UART output goes to
+//! this process's stdout, and host stdin is forwarded to the guest
+//! UART (type at the guest's prompt; the run stays headless when
+//! stdin is empty or ends). A bare-metal guest halts with the EBREAK
+//! convention (a0 = 0xdead, exit code in a1); a kernel runs until
+//! the step budget runs out (exit 124) or fails.
+//!
+//! Differential mode (`--expect-*`): instead of passing the guest's
+//! stdout/stderr through, the runner captures them and compares
+//! them (and the exit code) against the given files/code. A mismatch
+//! prints a diff (first differing byte/line) and exits 3; a match
+//! exits 0. A guest that traps, hits `EBREAK`, or exhausts its step
+//! budget never satisfies an expectation. This is the harness later
+//! rounds and Joel use to regression-test guest programs; the
+//! corpus in `rv-linux-user/tests/corpus.rs` drives the same checks
+//! in-process. There is no QEMU/oracle comparison anywhere —
+//! expectations are recorded files, not a second emulator.
+
+use std::process::ExitCode;
+
+use rv_devices::{SystemEmulator, SystemOutcome, SystemRunOptions};
+use rv_linux_user::{RunOptions, RunOutcome, UserEmulator};
+
+const USAGE: &str = "rv64-emu — RISC-V (RV64) emulator for Linux
+
+usage: rv64-emu [options] <program> [args...]
+
+options:
+  --max-instructions N   stop after N instructions (default 10000000)
+  --trace                log pc + decoded instruction to stderr
+  --dump-regs            dump registers to stderr on halt/trap
+  --stats                print profiling counters to stderr when the
+                         run ends (retired instructions, decodes,
+                         translations requested, page-table walks)
+  --env KEY=VAL          set a guest environment variable (repeatable)
+  --expect-stdout FILE   differential mode: guest stdout must equal
+                         the file's bytes
+  --expect-stderr FILE   differential mode: guest stderr must equal
+                         the file's bytes
+  --expect-exit CODE     differential mode: guest exit code must be
+                         CODE (0..255)
+  --system               system mode: boot <program> as a bare-metal
+                         ELF (M-mode entry, no delegation, UART to
+                         stdout)
+  --kernel               system mode: boot <program> as a Linux kernel
+                         (ELF or flat Image, OpenSBI-style S-mode
+                         handoff with a DTB)
+  --smp N                system mode: boot with N harts (default 1,
+                         max 16). The harts share one bus and step
+                         round-robin, one step per hart per round;
+                         the DTB lists all N harts and secondaries
+                         start via SBI HSM hart-start.
+  --parallel           system mode: run one OS thread per hart
+                         instead of stepping round-robin on one
+                         thread. Single-threaded stays the default
+                         until the threaded path proves itself faster
+                         AND correct; the threaded interleaving is
+                         nondeterministic, but no single-hart-visible
+                         state may differ.
+  --initrd FILE          initrd image for --kernel
+  --disk FILE            disk image for virtio-blk in --system /
+                         --kernel runs (e.g. the RustOS disk)
+  --bootargs ARGS        kernel command line for --kernel
+                         (default: console=ttyS0)
+  --                     end of options
+  -h, --help             show this help
+
+The guest's exit code becomes this process's exit code. A guest
+trap, EBREAK, or exhausted step budget exits non-zero.
+
+In differential mode (--expect-*), the guest's output is captured
+and compared instead of passed through: a match exits 0, a mismatch
+prints a diff to stderr and exits 3. A guest that traps, hits
+EBREAK, or exhausts its step budget never satisfies an expectation.";
+
+struct Args {
+    program: String,
+    guest_args: Vec<String>,
+    env: Vec<String>,
+    max_instructions: u64,
+    trace: bool,
+    dump_regs: bool,
+    stats: bool,
+    expect_stdout: Option<String>,
+    expect_stderr: Option<String>,
+    expect_exit: Option<i32>,
+    system: bool,
+    kernel: bool,
+    smp: usize,
+    parallel: bool,
+    initrd: Option<String>,
+    disk: Option<String>,
+    bootargs: Option<String>,
+}
+
+fn parse_args(argv: &[String]) -> Result<Args, String> {
+    let mut args = Args {
+        program: String::new(),
+        guest_args: Vec::new(),
+        env: Vec::new(),
+        max_instructions: 10_000_000,
+        trace: false,
+        dump_regs: false,
+        stats: false,
+        expect_stdout: None,
+        expect_stderr: None,
+        expect_exit: None,
+        system: false,
+        kernel: false,
+        smp: 1,
+        parallel: false,
+        initrd: None,
+        disk: None,
+        bootargs: None,
+    };
+    let mut i = 0;
+    let mut seen_dashdash = false;
+    while i < argv.len() {
+        let a = &argv[i];
+        if !seen_dashdash && a == "--" {
+            seen_dashdash = true;
+            i += 1;
+            continue;
+        }
+        if args.program.is_empty() && !seen_dashdash && a.starts_with("--") {
+            match a.as_str() {
+                "--trace" => args.trace = true,
+                "--dump-regs" => args.dump_regs = true,
+                "--stats" => args.stats = true,
+                "--system" => args.system = true,
+                "--kernel" => args.kernel = true,
+                "--parallel" => args.parallel = true,
+                "--smp" => {
+                    i += 1;
+                    let n = argv.get(i).ok_or("--smp needs a hart count")?;
+                    let n = n
+                        .parse::<usize>()
+                        .map_err(|_| format!("--smp: '{n}' is not a number"))?;
+                    if !(1..=16).contains(&n) {
+                        return Err("--smp: hart count must be 1..=16".to_string());
+                    }
+                    args.smp = n;
+                }
+                "--initrd" => {
+                    i += 1;
+                    let f = argv.get(i).ok_or("--initrd needs a file")?;
+                    args.initrd = Some(f.clone());
+                }
+                "--disk" => {
+                    i += 1;
+                    let f = argv.get(i).ok_or("--disk needs a file")?;
+                    args.disk = Some(f.clone());
+                }
+                "--bootargs" => {
+                    i += 1;
+                    let b = argv.get(i).ok_or("--bootargs needs arguments")?;
+                    args.bootargs = Some(b.clone());
+                }
+                "--help" => {
+                    println!("{USAGE}");
+                    std::process::exit(0);
+                }
+                "--max-instructions" => {
+                    i += 1;
+                    let n = argv.get(i).ok_or("--max-instructions needs a number")?;
+                    args.max_instructions = n
+                        .parse::<u64>()
+                        .map_err(|_| format!("--max-instructions: '{n}' is not a number"))?;
+                }
+                "--env" => {
+                    i += 1;
+                    let kv = argv.get(i).ok_or("--env needs KEY=VAL")?;
+                    if !kv.contains('=') {
+                        return Err(format!("--env: '{kv}' is not KEY=VAL"));
+                    }
+                    args.env.push(kv.clone());
+                }
+                "--expect-stdout" => {
+                    i += 1;
+                    let f = argv.get(i).ok_or("--expect-stdout needs a file")?;
+                    args.expect_stdout = Some(f.clone());
+                }
+                "--expect-stderr" => {
+                    i += 1;
+                    let f = argv.get(i).ok_or("--expect-stderr needs a file")?;
+                    args.expect_stderr = Some(f.clone());
+                }
+                "--expect-exit" => {
+                    i += 1;
+                    let n = argv.get(i).ok_or("--expect-exit needs a code")?;
+                    let code: i32 = n
+                        .parse()
+                        .map_err(|_| format!("--expect-exit: '{n}' is not a number"))?;
+                    if !(0..=255).contains(&code) {
+                        return Err("--expect-exit needs a code in 0..=255".into());
+                    }
+                    args.expect_exit = Some(code);
+                }
+                other => return Err(format!("unknown option: {other}")),
+            }
+            i += 1;
+            continue;
+        }
+        if args.program.is_empty() && !seen_dashdash && a == "-h" {
+            println!("{USAGE}");
+            std::process::exit(0);
+        }
+        if args.program.is_empty() {
+            args.program = a.clone();
+        } else {
+            args.guest_args.push(a.clone());
+        }
+        i += 1;
+    }
+    if args.program.is_empty() {
+        return Err("no program given".to_string());
+    }
+    if args.system && args.kernel {
+        return Err("--system and --kernel are mutually exclusive".to_string());
+    }
+    Ok(args)
+}
+
+fn read_expect(path: &str) -> Result<Vec<u8>, ExitCode> {
+    match std::fs::read(path) {
+        Ok(b) => Ok(b),
+        Err(e) => {
+            eprintln!("rv64-emu: cannot read expectation file {path}: {e}");
+            Err(ExitCode::from(2))
+        }
+    }
+}
+
+/// Print a clear diff for one stream: first differing byte, the
+/// line it is on, and the expected vs actual line text (lossy,
+/// truncated).
+fn print_stream_diff(label: &str, expected: &[u8], actual: &[u8]) {
+    eprintln!(
+        "rv64-emu: {label} mismatch: expected {} bytes, got {} bytes",
+        expected.len(),
+        actual.len()
+    );
+    let common = expected.len().min(actual.len());
+    match expected.iter().zip(actual.iter()).position(|(a, b)| a != b) {
+        Some(i) => {
+            let line = expected[..i].iter().filter(|&&b| b == b'\n').count() + 1;
+            eprintln!(
+                "rv64-emu: first difference at byte {i} (line {line}): expected {:#04x}, got {:#04x}",
+                expected[i], actual[i]
+            );
+            let line_start = expected[..i]
+                .iter()
+                .rposition(|&b| b == b'\n')
+                .map_or(0, |p| p + 1);
+            let line_end = |buf: &[u8]| -> usize {
+                buf[line_start..]
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .map_or(buf.len(), |p| line_start + p)
+            };
+            let trunc = |s: &str| -> String {
+                if s.len() > 120 {
+                    format!("{}...", &s[..120])
+                } else {
+                    s.to_string()
+                }
+            };
+            eprintln!(
+                "rv64-emu:   expected line {line}: {:?}",
+                trunc(&String::from_utf8_lossy(
+                    &expected[line_start..line_end(expected)]
+                ))
+            );
+            eprintln!(
+                "rv64-emu:   actual   line {line}: {:?}",
+                trunc(&String::from_utf8_lossy(
+                    &actual[line_start..line_end(actual)]
+                ))
+            );
+        }
+        None => {
+            if expected.len() != actual.len() {
+                eprintln!(
+                    "rv64-emu: one side is a prefix of the other (common prefix {common} bytes)"
+                );
+            }
+        }
+    }
+}
+
+/// Differential mode verdict: 0 when every expectation matches,
+/// 3 when any mismatches. A guest that did not exit normally can
+/// never satisfy an expectation.
+fn differential_exit(
+    args: &Args,
+    emu: &UserEmulator,
+    result: &rv_linux_user::RunResult,
+    expected_out: Option<&[u8]>,
+    expected_err: Option<&[u8]>,
+) -> ExitCode {
+    let mut ok = true;
+    match result.outcome {
+        RunOutcome::Exited(code) => {
+            if let Some(exp) = args.expect_exit {
+                if code != exp {
+                    eprintln!("rv64-emu: exit code mismatch: expected {exp}, got {code}");
+                    ok = false;
+                }
+            }
+        }
+        RunOutcome::Trapped(ref trap) => {
+            eprintln!(
+                "rv64-emu: guest trapped: {:?} (tval {:#x}) at pc {:#x} after {} steps; expectations cannot be satisfied",
+                trap.kind, trap.tval, emu.cpu.pc, result.steps
+            );
+            ok = false;
+        }
+        RunOutcome::Ebreak => {
+            eprintln!(
+                "rv64-emu: guest hit EBREAK at pc {:#x} after {} steps; expectations cannot be satisfied",
+                emu.cpu.pc, result.steps
+            );
+            ok = false;
+        }
+        RunOutcome::MaxSteps => {
+            eprintln!(
+                "rv64-emu: step budget exhausted ({} instructions) at pc {:#x}; expectations cannot be satisfied",
+                result.steps, emu.cpu.pc
+            );
+            ok = false;
+        }
+    }
+    if let Some(exp) = expected_out {
+        if emu.captured_stdout() != exp {
+            print_stream_diff("stdout", exp, emu.captured_stdout());
+            ok = false;
+        }
+    }
+    if let Some(exp) = expected_err {
+        if emu.captured_stderr() != exp {
+            print_stream_diff("stderr", exp, emu.captured_stderr());
+            ok = false;
+        }
+    }
+    if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(3)
+    }
+}
+
+/// System mode: boot a bare-metal ELF (`--system`) or a Linux
+/// kernel (`--kernel`) on the full machine. Guest UART output goes
+/// to this process's stdout. Exit code: the guest's halt code
+/// (EBREAK convention), 124 on an exhausted step budget, 1 on a
+/// guest failure or load error.
+fn run_system(args: &Args, bytes: &[u8]) -> ExitCode {
+    let mut emu = SystemEmulator::with_default_ram_harts(args.smp);
+    // Disk image for virtio-blk (slot 0), if one was given.
+    if let Some(path) = &args.disk {
+        match std::fs::read(path) {
+            Ok(image) => emu.load_disk(image),
+            Err(e) => {
+                eprintln!("rv64-emu: cannot read disk {path}: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+    // Host stdin -> guest UART, without blocking the run loop: a
+    // reader thread blocks on stdin and forwards bytes over a
+    // channel; a detached drain thread in the emulator forwards
+    // each byte to the UART as it arrives. When stdin is a pipe
+    // that ends (or /dev/null), the thread exits at EOF and the
+    // guest runs headless exactly as before.
+    let (stdin_tx, stdin_rx) = std::sync::mpsc::channel::<u8>();
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let mut stdin = std::io::stdin().lock();
+        let mut buf = [0u8; 256];
+        loop {
+            match stdin.read(&mut buf) {
+                Ok(0) => break, // EOF
+                Ok(n) => {
+                    for &b in &buf[..n] {
+                        if stdin_tx.send(b).is_err() {
+                            return;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    emu.set_stdin_receiver(stdin_rx);
+    if args.system {
+        if let Err(e) = emu.load_elf(bytes) {
+            eprintln!("rv64-emu: cannot load {}: {e}", args.program);
+            return ExitCode::from(1);
+        }
+    } else {
+        let initrd = match &args.initrd {
+            Some(path) => match std::fs::read(path) {
+                Ok(b) => Some(b),
+                Err(e) => {
+                    eprintln!("rv64-emu: cannot read initrd {path}: {e}");
+                    return ExitCode::from(1);
+                }
+            },
+            None => None,
+        };
+        let bootargs = args.bootargs.as_deref().unwrap_or("console=ttyS0");
+        if let Err(e) = emu.load_linux_kernel(bytes, initrd.as_deref(), bootargs) {
+            eprintln!("rv64-emu: cannot load kernel {}: {e}", args.program);
+            return ExitCode::from(1);
+        }
+    }
+    emu.set_uart_echo(true);
+    if args.parallel {
+        emu.set_parallel(true);
+    }
+    let result = emu.run(SystemRunOptions {
+        max_steps: args.max_instructions,
+        trace: args.trace,
+    });
+    if args.stats {
+        let s = emu.perf_stats();
+        eprintln!(
+            "rv64-emu: stats instret={} decode_calls={} translate_calls={} translate_walks={} (translate/instr {:.2}, decode/instr {:.2}, walk/instr {:.2})",
+            s.instret,
+            s.decode_calls,
+            s.translate_calls,
+            s.translate_walks,
+            s.translate_calls as f64 / s.instret.max(1) as f64,
+            s.decode_calls as f64 / s.instret.max(1) as f64,
+            s.translate_walks as f64 / s.instret.max(1) as f64,
+        );
+    }
+    // Multi-hart runs report every hart's pc (a single pc hides
+    // which hart failed); single-hart runs keep the old format.
+    let pcs = if args.smp > 1 {
+        format!("hart pcs {:?}", emu.hart_pcs())
+    } else {
+        format!("pc {:#x}", emu.cpu.pc)
+    };
+    let dump = |emu: &SystemEmulator| {
+        if args.smp > 1 {
+            emu.dump_all_regs();
+        } else {
+            emu.dump_regs();
+        }
+    };
+    match result.outcome {
+        SystemOutcome::Halted(code) => {
+            if args.dump_regs {
+                dump(&emu);
+            }
+            ExitCode::from(code as u8)
+        }
+        SystemOutcome::MaxSteps => {
+            eprintln!(
+                "rv64-emu: step budget exhausted ({} instructions) at {pcs}",
+                result.steps
+            );
+            if args.dump_regs {
+                dump(&emu);
+            }
+            ExitCode::from(124)
+        }
+        SystemOutcome::Failed(msg) => {
+            eprintln!(
+                "rv64-emu: guest failed: {msg} at {pcs} after {} steps",
+                result.steps
+            );
+            if args.dump_regs {
+                dump(&emu);
+            }
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let args = match parse_args(&argv) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("rv64-emu: {e}");
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let bytes = match std::fs::read(&args.program) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("rv64-emu: cannot read {}: {e}", args.program);
+            return ExitCode::from(1);
+        }
+    };
+
+    // Differential mode: read the expected outputs up front so a
+    // missing file is a usage error (exit 2), not a guest failure.
+    let differential =
+        args.expect_stdout.is_some() || args.expect_stderr.is_some() || args.expect_exit.is_some();
+    let expected_out = match &args.expect_stdout {
+        Some(f) => match read_expect(f) {
+            Ok(b) => Some(b),
+            Err(code) => return code,
+        },
+        None => None,
+    };
+    let expected_err = match &args.expect_stderr {
+        Some(f) => match read_expect(f) {
+            Ok(b) => Some(b),
+            Err(code) => return code,
+        },
+        None => None,
+    };
+
+    // System mode branches off here: no user-mode emulator, no
+    // differential comparison (the guest's UART is its stdout).
+    if args.system || args.kernel {
+        if differential {
+            eprintln!("rv64-emu: --expect-* (differential mode) is user-mode only");
+            return ExitCode::from(2);
+        }
+        return run_system(&args, &bytes);
+    }
+
+    let mut emu = UserEmulator::new();
+    if differential {
+        emu.enable_capture();
+    }
+    let mut guest_argv = vec![args.program.clone()];
+    guest_argv.extend(args.guest_args.iter().cloned());
+    if let Err(e) = emu.load_elf(&bytes, &guest_argv, &args.env) {
+        eprintln!("rv64-emu: cannot load {}: {e}", args.program);
+        return ExitCode::from(1);
+    }
+
+    let opts = RunOptions {
+        max_steps: args.max_instructions,
+        trace: args.trace,
+    };
+    let result = emu.run(opts);
+    if differential {
+        return differential_exit(
+            &args,
+            &emu,
+            &result,
+            expected_out.as_deref(),
+            expected_err.as_deref(),
+        );
+    }
+    match result.outcome {
+        RunOutcome::Exited(code) => {
+            if args.dump_regs {
+                emu.dump_regs();
+            }
+            ExitCode::from(code as u8)
+        }
+        RunOutcome::Trapped(trap) => {
+            eprintln!(
+                "rv64-emu: guest trapped: {:?} (tval {:#x}) at pc {:#x} after {} steps",
+                trap.kind, trap.tval, emu.cpu.pc, result.steps
+            );
+            if args.dump_regs {
+                emu.dump_regs();
+            }
+            ExitCode::from(1)
+        }
+        RunOutcome::Ebreak => {
+            eprintln!(
+                "rv64-emu: guest hit EBREAK at pc {:#x} after {} steps",
+                emu.cpu.pc, result.steps
+            );
+            if args.dump_regs {
+                emu.dump_regs();
+            }
+            ExitCode::from(1)
+        }
+        RunOutcome::MaxSteps => {
+            eprintln!(
+                "rv64-emu: step budget exhausted ({} instructions) at pc {:#x}",
+                result.steps, emu.cpu.pc
+            );
+            if args.dump_regs {
+                emu.dump_regs();
+            }
+            ExitCode::from(124)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(argv: &[&str]) -> Result<Args, String> {
+        parse_args(&argv.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn disk_option_parses() {
+        let args = parse(&["--kernel", "--disk", "disk.img", "kernel"]).unwrap();
+        assert!(args.kernel);
+        assert_eq!(args.disk.as_deref(), Some("disk.img"));
+        assert_eq!(args.program, "kernel");
+        let args = parse(&["kernel"]).unwrap();
+        assert_eq!(args.disk, None);
+        assert!(parse(&["--disk"]).is_err());
+        assert!(parse(&["--kernel", "--disk", "disk.img"]).is_err());
+    }
+
+    #[test]
+    fn smp_option_parses() {
+        let args = parse(&["--kernel", "--smp", "4", "kernel"]).unwrap();
+        assert_eq!(args.smp, 4);
+        assert_eq!(args.program, "kernel");
+        // Default is 1 (every existing behaviour unchanged).
+        let args = parse(&["kernel"]).unwrap();
+        assert_eq!(args.smp, 1);
+        // Out of range and non-numeric are usage errors.
+        assert!(parse(&["--smp", "0", "kernel"]).is_err());
+        assert!(parse(&["--smp", "17", "kernel"]).is_err());
+        assert!(parse(&["--smp", "four", "kernel"]).is_err());
+        assert!(parse(&["--smp"]).is_err());
+        // 16 is the max.
+        assert_eq!(parse(&["--smp", "16", "kernel"]).unwrap().smp, 16);
+    }
+}
