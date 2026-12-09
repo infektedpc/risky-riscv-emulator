@@ -59,6 +59,7 @@
 //! A trap or interrupt taken to address 0 (no handler installed) is
 //! a guest failure, not a hang: the run stops with `Failed`.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
@@ -66,11 +67,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rv_core::{
-    Cpu, CsrFile, MemoryBus, PrivilegeMode, StepOutcome, Sv39Memory, TrapKind, CSR_MIP, CSR_MISA,
-    CSR_MTVEC, MIP_MEIP, MIP_MSIP, MIP_MTIP, MIP_SEIP, MIP_SSIP, MIP_STIP,
+    Cpu, CsrFile, MemoryBus, PrivilegeMode, PteWalk, StepOutcome, Sv39Memory, TrapKind, CSR_FCSR,
+    CSR_MIP, CSR_MISA, CSR_MSTATUS, CSR_MTVEC, CSR_SATP, MIP_MEIP, MIP_MSIP, MIP_MTIP, MIP_SEIP,
+    MIP_SSIP, MIP_STIP, MSTATUS_MXR, MSTATUS_SUM,
 };
 
 use crate::bus::{HartState, SharedBus};
+use crate::gdb::{GdbServer, GdbTarget, GDB_REG_COUNT, GDB_REG_FCSR, GDB_REG_PC};
 use crate::sbi::SystemCpu;
 use crate::{DTB_OFFSET_FROM_TOP, RAM_BASE, RAM_SIZE_DEFAULT};
 
@@ -1462,6 +1465,324 @@ impl SystemEmulator {
             eprintln!("x{i:<2} {name:<4} = {:#018x}", cpu.reg(i));
         }
     }
+
+    // ---- GDB stub surface (Tier 2, Stage 1) ----
+    //
+    // These are the [`GdbTarget`] operations, exposed as `pub`
+    // methods so the stub (and tests) can inspect and drive the
+    // machine while it is stopped. All memory access here is
+    // byte-wise through the translating bus (`read_va`) or the
+    // physical bus (`read_pa`); see `crate::gdb` for the
+    // protocol side.
+
+    /// Push this hart's satp / privilege / SUM / MXR into its
+    /// translating bus (the same sync `Cpu::step` does at the
+    /// top of every step), so a GDB read/walk after a register
+    /// write sees the current translation state.
+    fn sync_vm_hart(&mut self, hart: usize) {
+        let cpu = self.cpu_for(hart);
+        let mstatus = cpu.csrs.raw(CSR_MSTATUS);
+        cpu.bus.set_vm_state(
+            cpu.csrs.raw(CSR_SATP),
+            cpu.privilege as u64,
+            mstatus & MSTATUS_SUM != 0,
+            mstatus & MSTATUS_MXR != 0,
+        );
+    }
+
+    /// All 66 GDB registers of `hart` (x0-x31, pc, f0-f31,
+    /// fcsr), or `None` when the hart does not exist.
+    pub fn gdb_regs(&self, hart: usize) -> Option<Vec<u64>> {
+        let cpu = if hart == 0 {
+            &self.cpu
+        } else {
+            self.extra_cpus.get(hart - 1)?
+        };
+        let mut regs = Vec::with_capacity(GDB_REG_COUNT);
+        for i in 0..32 {
+            regs.push(cpu.reg(i));
+        }
+        regs.push(cpu.pc);
+        regs.extend_from_slice(&cpu.fregs);
+        regs.push(cpu.fcsr());
+        debug_assert_eq!(regs.len(), GDB_REG_COUNT);
+        Some(regs)
+    }
+
+    /// Write one GDB register on `hart`; false when the hart or
+    /// the register number is out of range (x0 writes are
+    /// ignored, as in hardware).
+    pub fn gdb_set_reg(&mut self, hart: usize, n: usize, value: u64) -> bool {
+        if hart >= self.hart_count() || n >= GDB_REG_COUNT {
+            return false;
+        }
+        let cpu = self.cpu_for(hart);
+        match n {
+            0..=31 => cpu.set_reg(n, value),
+            GDB_REG_PC => cpu.pc = value,
+            33..=64 => cpu.fregs[n - 33] = value,
+            GDB_REG_FCSR => cpu.csrs.write(CSR_FCSR, value),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Read `len` bytes at virtual `addr` on `hart`, through
+    /// Sv39 translation (byte-wise, so a read may cross a page).
+    pub fn gdb_read_va(&mut self, hart: usize, addr: u64, len: usize) -> Result<Vec<u8>, String> {
+        if hart >= self.hart_count() {
+            return Err(format!("no hart {hart}"));
+        }
+        self.sync_vm_hart(hart);
+        let cpu = self.cpu_for(hart);
+        let mut out = Vec::with_capacity(len);
+        for i in 0..len as u64 {
+            match cpu.bus.read_u8(addr.wrapping_add(i)) {
+                Ok(b) => out.push(b),
+                Err(e) => return Err(format!("VA read fault at {:#x}: {:?}", addr + i, e.kind)),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Write bytes at virtual `addr` on `hart`, through Sv39
+    /// translation (stores invalidate the decode cache, exactly
+    /// like a guest store).
+    pub fn gdb_write_va(&mut self, hart: usize, addr: u64, data: &[u8]) -> Result<(), String> {
+        if hart >= self.hart_count() {
+            return Err(format!("no hart {hart}"));
+        }
+        self.sync_vm_hart(hart);
+        let cpu = self.cpu_for(hart);
+        for (i, &b) in data.iter().enumerate() {
+            cpu.bus
+                .write_u8(addr.wrapping_add(i as u64), b)
+                .map_err(|e| format!("VA write fault at {:#x}: {:?}", addr + i as u64, e.kind))?;
+        }
+        Ok(())
+    }
+
+    /// Read `len` bytes at physical `addr` (no translation).
+    /// RAM fast path first; MMIO / unmapped addresses fall back
+    /// to per-byte physical reads (which may have device side
+    /// effects, e.g. popping a UART byte — the caller's choice).
+    pub fn gdb_read_pa(&mut self, hart: usize, addr: u64, len: usize) -> Result<Vec<u8>, String> {
+        if hart >= self.hart_count() {
+            return Err(format!("no hart {hart}"));
+        }
+        let cpu = self.cpu_for(hart);
+        let inner = cpu.bus.inner();
+        let mut out = vec![0u8; len];
+        if inner.read_ram(addr, &mut out) {
+            return Ok(out);
+        }
+        out.clear();
+        for i in 0..len as u64 {
+            match inner.read_u8(addr.wrapping_add(i)) {
+                Ok(b) => out.push(b),
+                Err(e) => return Err(format!("PA read fault at {:#x}: {:?}", addr + i, e.kind)),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Write bytes at physical `addr` (no translation).
+    pub fn gdb_write_pa(&mut self, hart: usize, addr: u64, data: &[u8]) -> Result<(), String> {
+        if hart >= self.hart_count() {
+            return Err(format!("no hart {hart}"));
+        }
+        let cpu = self.cpu_for(hart);
+        let inner = cpu.bus.inner();
+        if inner.write_ram(addr, data) {
+            return Ok(());
+        }
+        for (i, &b) in data.iter().enumerate() {
+            inner
+                .write_u8(addr.wrapping_add(i as u64), b)
+                .map_err(|e| format!("PA write fault at {:#x}: {:?}", addr + i as u64, e.kind))?;
+        }
+        Ok(())
+    }
+
+    /// Read-only Sv39 walk for `va` on `hart` (no A/D writes,
+    /// no TLB traffic — see `Sv39Memory::walk_pte_chain`).
+    pub fn gdb_walk(&mut self, hart: usize, va: u64) -> PteWalk {
+        self.sync_vm_hart(hart);
+        self.cpu_for(hart).bus.walk_pte_chain(va)
+    }
+
+    /// Current `satp` of `hart`.
+    pub fn gdb_satp(&self, hart: usize) -> u64 {
+        if hart == 0 {
+            self.cpu.csrs.raw(CSR_SATP)
+        } else {
+            self.extra_cpus
+                .get(hart - 1)
+                .map(|c| c.csrs.raw(CSR_SATP))
+                .unwrap_or(0)
+        }
+    }
+
+    /// `Some(hart)` when a hart's pc is in `breakpoints`.
+    pub fn gdb_breakpoint_hit(&self, breakpoints: &HashSet<u64>) -> Option<usize> {
+        for (i, pc) in self.hart_pcs().iter().enumerate() {
+            if breakpoints.contains(pc) {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// One round-robin round over all started harts, exactly
+    /// as [`SystemEmulator::run_sequential`] does one round
+    /// (hart-start requests, interrupt pump, one step per hart,
+    /// outcome handling, all-waiting time advance). Returns
+    /// (`Some(outcome)`, retired) when the run ended.
+    pub fn gdb_step_round(&mut self) -> (Option<SystemOutcome>, u64) {
+        self.apply_hart_start_requests();
+        self.pump();
+        let harts = self.hart_count();
+        let shared = self.shared.clone();
+        let bus = shared.bus.clone();
+        let mut all_waiting = true;
+        let mut retired_total = 0u64;
+        for hart in 0..harts {
+            if self.hart_state(hart) == HartState::Stopped {
+                continue;
+            }
+            let wfi = self.cpu_for(hart).wfi;
+            if wfi {
+                let mtime = bus.mtime();
+                self.cpu_for(hart).cycles = mtime;
+            }
+            {
+                let cpu = self.cpu_for(hart);
+                forward_machine_interrupt(cpu, &shared);
+            }
+            let outcome = self.step_hart_with_bus(hart, &bus);
+            let retired = self.cpu_for(hart).retired_this_step;
+            if outcome != StepOutcome::Waiting {
+                all_waiting = false;
+            }
+            let run_outcome = {
+                let cpu = self.cpu_for(hart);
+                handle_step_outcome(cpu, outcome, hart, &shared)
+            };
+            retired_total += retired;
+            if let Some(run_outcome) = run_outcome {
+                return (Some(run_outcome), retired_total);
+            }
+        }
+        if all_waiting {
+            bus.advance_time(10_000);
+        }
+        (None, retired_total)
+    }
+
+    /// Step `hart` once with blocks off (exactly one
+    /// instruction), with the same hart-start / pump / forward
+    /// prologue as a round. `blocks` is the bulk-run setting
+    /// restored afterwards. Returns (`Some(outcome)`, retired)
+    /// when the run ended.
+    pub fn gdb_step_single(&mut self, hart: usize, blocks: bool) -> (Option<SystemOutcome>, u64) {
+        if hart >= self.hart_count() || self.hart_state(hart) == HartState::Stopped {
+            return (None, 0);
+        }
+        self.apply_hart_start_requests();
+        self.pump();
+        let shared = self.shared.clone();
+        let bus = shared.bus.clone();
+        let wfi = self.cpu_for(hart).wfi;
+        if wfi {
+            let mtime = bus.mtime();
+            self.cpu_for(hart).cycles = mtime;
+        }
+        {
+            let cpu = self.cpu_for(hart);
+            forward_machine_interrupt(cpu, &shared);
+        }
+        self.cpu_for(hart).block_enabled = false;
+        let outcome = self.step_hart_with_bus(hart, &bus);
+        let retired = self.cpu_for(hart).retired_this_step;
+        let run_outcome = {
+            let cpu = self.cpu_for(hart);
+            handle_step_outcome(cpu, outcome, hart, &shared)
+        };
+        self.cpu_for(hart).block_enabled = blocks;
+        (run_outcome, retired)
+    }
+
+    /// Run under the GDB stub: listen on `127.0.0.1:port`,
+    /// accept one client, and serve it until the run ends.
+    /// Single-threaded only: `--parallel` is ignored here (the
+    /// stub steps the harts round-robin itself), with a warning.
+    pub fn run_gdb(&mut self, opts: SystemRunOptions, port: u16) -> SystemRunResult {
+        if self.parallel {
+            eprintln!(
+                "rv64-emu: --parallel is ignored with --gdb-port (the GDB stub steps harts round-robin)"
+            );
+            self.parallel = false;
+        }
+        let blocks = !opts.trace;
+        self.cpu.block_enabled = blocks;
+        for c in &mut self.extra_cpus {
+            c.block_enabled = blocks;
+        }
+        let mut server = match GdbServer::listen(port) {
+            Ok(s) => s,
+            Err(e) => {
+                return SystemRunResult {
+                    outcome: SystemOutcome::Failed(format!(
+                        "GDB listen on 127.0.0.1:{port} failed: {e}"
+                    )),
+                    steps: 0,
+                };
+            }
+        };
+        server.serve(self, opts.max_steps, blocks)
+    }
+}
+
+impl GdbTarget for SystemEmulator {
+    fn hart_count(&self) -> usize {
+        self.hart_count()
+    }
+    fn regs(&self, hart: usize) -> Option<Vec<u64>> {
+        self.gdb_regs(hart)
+    }
+    fn set_reg(&mut self, hart: usize, n: usize, value: u64) -> bool {
+        self.gdb_set_reg(hart, n, value)
+    }
+    fn read_va(&mut self, hart: usize, addr: u64, len: usize) -> Result<Vec<u8>, String> {
+        self.gdb_read_va(hart, addr, len)
+    }
+    fn write_va(&mut self, hart: usize, addr: u64, data: &[u8]) -> Result<(), String> {
+        self.gdb_write_va(hart, addr, data)
+    }
+    fn read_pa(&mut self, hart: usize, addr: u64, len: usize) -> Result<Vec<u8>, String> {
+        self.gdb_read_pa(hart, addr, len)
+    }
+    fn write_pa(&mut self, hart: usize, addr: u64, data: &[u8]) -> Result<(), String> {
+        self.gdb_write_pa(hart, addr, data)
+    }
+    fn walk_pte(&mut self, hart: usize, va: u64) -> PteWalk {
+        self.gdb_walk(hart, va)
+    }
+    fn satp(&self, hart: usize) -> u64 {
+        self.gdb_satp(hart)
+    }
+    fn pc(&self, hart: usize) -> u64 {
+        self.hart_pcs().get(hart).copied().unwrap_or(0)
+    }
+    fn step_round(&mut self) -> (Option<SystemOutcome>, u64) {
+        self.gdb_step_round()
+    }
+    fn step_single(&mut self, hart: usize, blocks: bool) -> (Option<SystemOutcome>, u64) {
+        self.gdb_step_single(hart, blocks)
+    }
+    fn breakpoint_hit(&self, breakpoints: &HashSet<u64>) -> Option<usize> {
+        self.gdb_breakpoint_hit(breakpoints)
+    }
 }
 
 #[cfg(test)]
@@ -2452,5 +2773,42 @@ mod tests {
         assert_eq!(bus.ram_snapshot(data, 1).unwrap()[0], 0xAA);
         assert_ne!(bus.with_devices(|d| d.virtio[0].interrupt_status) & 1, 0);
         assert_ne!(bus.plic_pending_bits() & (1 << 1), 0);
+    }
+
+    #[test]
+    fn gdb_accessors_read_write_regs_and_memory() {
+        // One NOP at the RAM base, M-mode (Bare): VA == PA.
+        let mut emu = SystemEmulator::new(1024 * 1024);
+        assert!(emu.load_binary(&[0x13, 0x00, 0x00, 0x00], RAM_BASE));
+        let regs = emu.gdb_regs(0).unwrap();
+        assert_eq!(regs.len(), crate::gdb::GDB_REG_COUNT);
+        assert_eq!(regs[crate::gdb::GDB_REG_PC], RAM_BASE);
+        // Physical read sees the loaded bytes; physical write
+        // changes them; virtual read (Bare) sees the same bytes.
+        assert_eq!(emu.gdb_read_pa(0, RAM_BASE, 4).unwrap(), vec![0x13, 0, 0, 0]);
+        emu.gdb_write_pa(0, RAM_BASE, &[0xaa, 0xbb]).unwrap();
+        assert_eq!(emu.gdb_read_pa(0, RAM_BASE, 2).unwrap(), vec![0xaa, 0xbb]);
+        assert_eq!(emu.gdb_read_va(0, RAM_BASE, 2).unwrap(), vec![0xaa, 0xbb]);
+        emu.gdb_write_va(0, RAM_BASE, &[0x01, 0x02, 0x03, 0x04]).unwrap();
+        assert_eq!(emu.gdb_read_pa(0, RAM_BASE, 4).unwrap(), vec![1, 2, 3, 4]);
+        // Register write: pc moves, x0 stays 0, out-of-range fails.
+        assert!(emu.gdb_set_reg(0, crate::gdb::GDB_REG_PC, RAM_BASE + 4));
+        assert_eq!(emu.gdb_regs(0).unwrap()[crate::gdb::GDB_REG_PC], RAM_BASE + 4);
+        assert!(emu.gdb_set_reg(0, 0, 0xdead));
+        assert_eq!(emu.gdb_regs(0).unwrap()[0], 0);
+        assert!(!emu.gdb_set_reg(0, 66, 1));
+        assert!(emu.gdb_regs(9).is_none());
+        // Walk in Bare mode: VA is physical, no steps.
+        let walk = emu.gdb_walk(0, RAM_BASE + 0x100);
+        assert!(walk.bare);
+        assert_eq!(walk.pa, Some(RAM_BASE + 0x100));
+        // Breakpoint hit detection on the (moved) pc.
+        let mut bps = std::collections::HashSet::new();
+        assert_eq!(emu.gdb_breakpoint_hit(&bps), None);
+        bps.insert(RAM_BASE + 4);
+        assert_eq!(emu.gdb_breakpoint_hit(&bps), Some(0));
+        // Out-of-RAM physical / virtual reads fault, not panic.
+        assert!(emu.gdb_read_pa(0, 0x1000_0000_0000, 4).is_err());
+        assert!(emu.gdb_read_va(0, 0x1000_0000_0000, 4).is_err());
     }
 }

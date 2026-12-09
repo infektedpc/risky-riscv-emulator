@@ -82,6 +82,12 @@ options:
                          --kernel runs (e.g. the RustOS disk)
   --bootargs ARGS        kernel command line for --kernel
                          (default: console=ttyS0)
+  --gdb-port PORT        system mode only: listen on
+                         127.0.0.1:PORT for a GDB remote-protocol
+                         client (see crates/rv-devices/src/gdb.rs).
+                         The run starts stopped; the client drives
+                         continue / step / breakpoints. Single-
+                         threaded even with --parallel.
   --                     end of options
   -h, --help             show this help
 
@@ -111,6 +117,7 @@ struct Args {
     initrd: Option<String>,
     disk: Option<String>,
     bootargs: Option<String>,
+    gdb_port: Option<u16>,
 }
 
 fn parse_args(argv: &[String]) -> Result<Args, String> {
@@ -132,6 +139,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         initrd: None,
         disk: None,
         bootargs: None,
+        gdb_port: None,
     };
     let mut i = 0;
     let mut seen_dashdash = false;
@@ -175,6 +183,14 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                     i += 1;
                     let b = argv.get(i).ok_or("--bootargs needs arguments")?;
                     args.bootargs = Some(b.clone());
+                }
+                "--gdb-port" => {
+                    i += 1;
+                    let p = argv.get(i).ok_or("--gdb-port needs a port number")?;
+                    let p = p
+                        .parse::<u16>()
+                        .map_err(|_| format!("--gdb-port: '{p}' is not a port number"))?;
+                    args.gdb_port = Some(p);
                 }
                 "--help" => {
                     println!("{USAGE}");
@@ -237,6 +253,9 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     }
     if args.system && args.kernel {
         return Err("--system and --kernel are mutually exclusive".to_string());
+    }
+    if args.gdb_port.is_some() && !args.system && !args.kernel {
+        return Err("--gdb-port needs --system or --kernel".to_string());
     }
     Ok(args)
 }
@@ -438,10 +457,14 @@ fn run_system(args: &Args, bytes: &[u8]) -> ExitCode {
     if args.parallel {
         emu.set_parallel(true);
     }
-    let result = emu.run(SystemRunOptions {
+    let opts = SystemRunOptions {
         max_steps: args.max_instructions,
         trace: args.trace,
-    });
+    };
+    let result = match args.gdb_port {
+        Some(port) => emu.run_gdb(opts, port),
+        None => emu.run(opts),
+    };
     if args.stats {
         let s = emu.perf_stats();
         eprintln!(
@@ -630,6 +653,20 @@ mod tests {
         assert_eq!(args.disk, None);
         assert!(parse(&["--disk"]).is_err());
         assert!(parse(&["--kernel", "--disk", "disk.img"]).is_err());
+    }
+
+    #[test]
+    fn gdb_port_option_parses() {
+        let args = parse(&["--kernel", "--gdb-port", "1234", "kernel"]).unwrap();
+        assert_eq!(args.gdb_port, Some(1234));
+        assert_eq!(args.program, "kernel");
+        let args = parse(&["kernel"]).unwrap();
+        assert_eq!(args.gdb_port, None);
+        // Needs --system/--kernel, and a real port number.
+        assert!(parse(&["--gdb-port", "1234", "prog"]).is_err());
+        assert!(parse(&["--kernel", "--gdb-port", "abc", "kernel"]).is_err());
+        assert!(parse(&["--kernel", "--gdb-port", "70000", "kernel"]).is_err());
+        assert!(parse(&["--kernel", "--gdb-port"]).is_err());
     }
 
     #[test]

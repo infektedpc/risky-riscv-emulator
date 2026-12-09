@@ -777,6 +777,37 @@ pub struct Sv39Memory<B: MemoryBus> {
     pub translate_walks: u64,
 }
 
+/// One level of a page-table walk, for GDB diagnostics: the
+/// level (2 = root, 0 = leaf level), the physical address the
+/// PTE was read from, the PTE value, and the VPN index used at
+/// that level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PteStep {
+    pub level: u8,
+    pub pte_addr: u64,
+    pub pte: u64,
+    pub vpn: u64,
+}
+
+/// Result of a read-only Sv39 page-table walk for one VA (see
+/// [`Sv39Memory::walk_pte_chain`]). `pa` is `Some` when the walk
+/// reached a leaf; `fault` names why it did not (invalid PTE,
+/// non-canonical VA, PTE read fault, ...). The walk never sets
+/// A/D bits, never touches the TLB, and never reads guest data —
+/// only the PTEs themselves — so inspecting a stalled guest
+/// cannot change what it would do next.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PteWalk {
+    pub va: u64,
+    pub satp: u64,
+    /// True when translation is off (satp mode Bare, or M-mode):
+    /// the VA is already physical and `steps` is empty.
+    pub bare: bool,
+    pub steps: Vec<PteStep>,
+    pub pa: Option<u64>,
+    pub fault: Option<String>,
+}
+
 impl<B: MemoryBus> Sv39Memory<B> {
     pub fn new(inner: B) -> Self {
         Self {
@@ -802,6 +833,146 @@ impl<B: MemoryBus> Sv39Memory<B> {
     /// walks). The gap between them is the TLB hit count.
     pub fn translate_stats(&self) -> (u64, u64) {
         (self.translate_calls, self.translate_walks)
+    }
+
+    /// Current `satp` value (for GDB diagnostics).
+    pub fn satp(&self) -> u64 {
+        self.satp
+    }
+
+    /// Translate `va` as a load, returning the physical address
+    /// (TLB hit or full walk, exactly as a guest load would see
+    /// it). GDB memory reads go through the bus's `read_u8` path
+    /// instead, so this is for diagnostics / tests.
+    pub fn translate_va(&mut self, va: u64) -> Result<u64, Trap> {
+        self.translate(va, AccessKind::Load)
+    }
+
+    /// Read-only Sv39 walk for `va`: report every PTE visited
+    /// and the physical address a leaf maps to, without setting
+    /// A/D bits or touching the TLB. The diagnostic the Linux
+    /// `__delay` stall needs: walk `0xffffffff80c02f58` and read
+    /// the 4 bytes at the resulting PA while the guest is
+    /// stopped. When translation is off the VA is physical and
+    /// `bare` is true with no steps.
+    pub fn walk_pte_chain(&mut self, va: u64) -> PteWalk {
+        let satp = self.satp;
+        if !self.vm_enabled() {
+            return PteWalk {
+                va,
+                satp,
+                bare: true,
+                steps: Vec::new(),
+                pa: Some(va),
+                fault: None,
+            };
+        }
+        if crate::decode::sext(va, 39) != va {
+            return PteWalk {
+                va,
+                satp,
+                bare: false,
+                steps: Vec::new(),
+                pa: None,
+                fault: Some("non-canonical VA".to_string()),
+            };
+        }
+        let ppn = self.root_ppn();
+        let mut pte_addr = ppn * 4096;
+        let vpn = [(va >> 12) & 0x1ff, (va >> 21) & 0x1ff, (va >> 30) & 0x1ff];
+        let mut steps = Vec::new();
+        let mut level = 2i32;
+        loop {
+            let addr = pte_addr + vpn[level as usize] * 8;
+            let pte = match self.read_pte(addr) {
+                Ok(p) => p,
+                Err(_) => {
+                    return PteWalk {
+                        va,
+                        satp,
+                        bare: false,
+                        steps,
+                        pa: None,
+                        fault: Some(format!("PTE read fault at PA {addr:#x}")),
+                    };
+                }
+            };
+            steps.push(PteStep {
+                level: level as u8,
+                pte_addr: addr,
+                pte,
+                vpn: vpn[level as usize],
+            });
+            let v = pte & 1 != 0;
+            let r = pte & 2 != 0;
+            let w = pte & 4 != 0;
+            let x = pte & 8 != 0;
+            if !v || (!r && w) {
+                return PteWalk {
+                    va,
+                    satp,
+                    bare: false,
+                    steps,
+                    pa: None,
+                    fault: Some(format!("invalid PTE {pte:#x} at level {level}")),
+                };
+            }
+            if r || x {
+                let ppn_leaf = (pte >> 10) & 0x00ff_ffff_ffff;
+                let (pa, _size) = match level {
+                    2 => {
+                        if ppn_leaf & 0x3ffff != 0 {
+                            return PteWalk {
+                                va,
+                                satp,
+                                bare: false,
+                                steps,
+                                pa: None,
+                                fault: Some("misaligned 1 GiB superpage".to_string()),
+                            };
+                        }
+                        (
+                            ((ppn_leaf & !0x3ffff) << 12) | (va & 0x3fff_ffff),
+                            0x4000_0000u64,
+                        )
+                    }
+                    1 => {
+                        if ppn_leaf & 0x1ff != 0 {
+                            return PteWalk {
+                                va,
+                                satp,
+                                bare: false,
+                                steps,
+                                pa: None,
+                                fault: Some("misaligned 2 MiB superpage".to_string()),
+                            };
+                        }
+                        (((ppn_leaf & !0x1ff) << 12) | (va & 0x1f_ffff), 0x20_0000u64)
+                    }
+                    _ => ((ppn_leaf << 12) | (va & 0xfff), 0x1000u64),
+                };
+                return PteWalk {
+                    va,
+                    satp,
+                    bare: false,
+                    steps,
+                    pa: Some(pa),
+                    fault: None,
+                };
+            }
+            if level == 0 {
+                return PteWalk {
+                    va,
+                    satp,
+                    bare: false,
+                    steps,
+                    pa: None,
+                    fault: Some("non-leaf PTE at level 0".to_string()),
+                };
+            }
+            pte_addr = ((pte >> 10) & 0x00ff_ffff_ffff) * 4096;
+            level -= 1;
+        }
     }
 
     /// Root page-table PPN (satp bits [43:0]).
@@ -2114,5 +2285,43 @@ mod tests {
         // The kernel image mapping next to it still works (the
         // marker is in the first 2 MiB chunk, PMD[0]).
         assert_eq!(mem.read_u32(0xffff_ffff_8000_0000), Ok(0x4433_2211));
+    }
+
+    #[test]
+    fn walk_pte_chain_kernel_va() {
+        let mut mem = kernel_early_tables();
+        mem.set_vm_state((8u64 << 60) | (0x81000), 1, false, false); // S-mode, Sv39
+        let walk = mem.walk_pte_chain(0xffff_ffff_8000_0000);
+        assert!(!walk.bare);
+        assert_eq!(walk.fault, None);
+        assert_eq!(walk.pa, Some(0x8020_0000));
+        assert_eq!(walk.steps.len(), 2);
+        assert_eq!(walk.steps[0].level, 2);
+        assert_eq!(walk.steps[0].pte_addr, 0x8100_0000 + 510 * 8);
+        assert_eq!(walk.steps[1].level, 1);
+        assert_eq!(walk.steps[1].pte_addr, 0x8100_1000);
+        // The walk is read-only: it agrees with the translating
+        // read and does not fault on a second walk.
+        assert_eq!(mem.translate_va(0xffff_ffff_8000_0000), Ok(0x8020_0000));
+        assert_eq!(
+            mem.walk_pte_chain(0xffff_ffff_8000_0000).pa,
+            Some(0x8020_0000)
+        );
+    }
+
+    #[test]
+    fn walk_pte_chain_unmapped_and_bare() {
+        let mut mem = kernel_early_tables();
+        mem.set_vm_state((8u64 << 60) | (0x81000), 1, false, false);
+        // VA whose root entry is empty: no leaf, fault named.
+        let walk = mem.walk_pte_chain(0xffff_ffff_0000_0000);
+        assert_eq!(walk.pa, None);
+        assert!(walk.fault.is_some());
+        // Translation off (Bare / M-mode): the VA is physical.
+        let mut bare = Sv39Memory::new(FlatMemory::new(0x1000, 0x10000));
+        let walk = bare.walk_pte_chain(0x8000_1234);
+        assert!(walk.bare);
+        assert_eq!(walk.pa, Some(0x8000_1234));
+        assert_eq!(walk.steps.len(), 0);
     }
 }
