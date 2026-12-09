@@ -1433,3 +1433,113 @@ this round.
 - GUI: display-window round landed (head `dc0f75ce`, pushed
   2026-12-07); the multi-hart change needed only the
   three-line borrow fix above, tests 40/40.
+
+## Stage 2 — Snapshots / checkpoints (2026-12-09)
+
+Save and restore the full emulator state to a versioned file, so
+a boot can be paused mid-way and resumed later in a fresh process.
+NOT pushed (coordinator pushes after the gates).
+
+**Format (`crates/rv-devices/src/snapshot.rs`, new).** Hand-rolled
+little-endian binary, zero new dependencies: 32-byte header
+(`RV64SNAP` magic + version 1 + hart count + RAM size + payload
+length), payload, FNV-1a-64 checksum. A wrong magic, a version
+other than 1, a short file, or a checksum mismatch fails loudly
+(`BadMagic` / `UnsupportedVersion` / `Truncated` / `Corrupt`)
+instead of misloading.
+
+**What is saved.** Per-hart CPU state (regs/fregs, pc, privilege,
+LR/SC reservation, the whole 4096-entry CSR file, cycles/instret/
+decode counters, halted/WFI), all of RAM, the derived clock
+(per-hart step counters + `mtime` re-base), SBI HSM state (hart
+states + queued start requests), LR/SC reservations, CLINT (MSIP
+bits + MTIMECMP per hart), PLIC (priorities, pending, enables,
+thresholds, generation), UART (registers + input FIFO + output
+history), framebuffer (registers + pixels), and every virtio-MMIO
+slot (transport registers, queues, blk capacity, gpu resources +
+scanout, input pending events). Small accessors added where the
+state was private: `CsrFile::raw_regs` / `restore_raw_regs`,
+`Clint::snapshot_state` / `restore_state`,
+`SharedBus::{ram_bytes, restore_ram, time_state, restore_time,
+hsm_state, restore_hsm, reservation_state, restore_reservations,
+set_plic_generation}`.
+
+**What is NOT saved, by design.** The Tier 1 derived state — the
+software TLB and the decode cache — is never serialized. Restore
+drops both wholesale on every hart
+(`Sv39Memory::invalidate_caches`, new) so they rebuild from the
+restored RAM and page tables; a stale cache would serve
+pre-restore translations/decodes for bytes that no longer exist
+(a regression test proves this: restoring a 'Y' snapshot into an
+emulator whose decode cache holds 'X' at the same address prints
+'Y'). The virtio-blk disk image bytes are not embedded: the
+snapshot records the disk path + capacity in sectors, and restore
+requires the same disk loaded first (`--disk`), failing with
+`Mismatch` when the loaded capacity differs. Host-side config is
+not guest state: UART `echo_stdout`, `--parallel`, the GDB stub,
+and the stdin drain thread are not in the file.
+
+**CLI (`rv64-emu`).** `--snapshot-at N --snapshot-save FILE`
+(system mode only): after N retired instructions the sequential
+run saves and stops with a new `SystemOutcome::Snapshotted`
+(exit 0). `--snapshot-load FILE` restores instead of booting (no
+`<program>` needed; `--smp` must agree with the snapshot's hart
+count when given). `--snapshot-at` refuses `--parallel` and
+`--gdb-port` (the stub drives stepping there; the parallel
+runner has no quiescent capture point — `run()` fails fast).
+Restoring with `--gdb-port` re-listens fresh, detached: the stub
+is not part of the file. The GUI gains a `Snapshotted` arm (dead
+— it never arms a checkpoint) so its exhaustive match still
+compiles.
+
+**Verification**
+
+- `cargo test --workspace`: **351 passed, 0 failed** (was 341:
+  +5 snapshot format tests, +4 emulator round-trip tests, +1 CLI
+  parse test). New tests: format encode/decode round-trip, bad
+  magic / version-mismatch / truncated / checksum-corrupt
+  rejection; small-guest save/restore round-trip (CPU+RAM+UART+
+  CLINT+PLIC state identical to a control run, incl. `instret`);
+  decode-cache invalidation; disk-capacity mismatch rejection;
+  checkpoint-stops-run.
+- `cargo clippy --workspace --all-targets`: the same 6
+  pre-existing warnings, no new ones.
+- `cargo fmt --check`: 47 diffs, all pre-existing
+  (rustfmt-version drift); zero diffs in the touched regions.
+- Round-trip proof (release, round-11 RustOS gate kernel, SHA
+  `34801c57...`, `--disk disk-riscv.img`, stdin `/dev/null`):
+  snapshot run `--snapshot-at 100000000 --snapshot-save
+  snap1.bin` (140,544,293-byte file, saved after 100,000,001
+  instructions, exit 0); control run `--max-instructions
+  2000000000` and restore run `--snapshot-load snap1.bin
+  --max-instructions 1899999999` both end budget-exhausted at
+  pc `0x802004ac`, exit 124, final `instret` 1,999,999,136 in
+  both — and `cat snap-run.log restore-run.log | cmp -
+  control.log` is **byte-identical**. Both reach the `rustos> `
+  prompt, `init: supervising 4 services`, and `fs: disk 16451
+  sectors, rustfs, 5 files`. Only the known faults appear, in
+  both runs identically: terminal `memcpy` fault pid 7 (then pid
+  8 after restart), `scause=0xd`, and the known flaky RustOS Bug
+  2, `scause=0xc sepc=0x40120`.
+- Note: `--stats` translate/decode counters differ slightly
+  between control and restored runs (e.g. translate_calls
+  2,669,409,526 vs 2,521,809,404 + 147,600,147 at save) — the
+  cold TLB/decode cache re-walks a few dozen translations after
+  restore. Counters are profiling, not guest-visible state, and
+  the guest-visible counters (`instret`, pc, UART output) match
+  exactly.
+
+**Known limits**
+
+- Snapshots are sequential-mode only (`--snapshot-at` +
+  `--parallel` / `--gdb-port` are usage errors).
+- A snapshot is ~134 MiB for the default 128 MiB RAM (whole-RAM
+  copy, uncompressed); snapshot files are local test artifacts,
+  never pushed.
+- The checkpoint fires at the first step boundary at or after N
+  (a block retires up to 32 instructions per step, so the save
+  point overshoots N by at most 31 — the 100M snapshot landed at
+  100,000,001).
+- `translate_calls` / `translate_walks` are not snapshotted
+  (only `decode_calls` is), so `--stats` after a restore differs
+  from a control run by the cold-cache re-walks (see above).

@@ -75,6 +75,9 @@ use rv_core::{
 use crate::bus::{HartState, SharedBus};
 use crate::gdb::{GdbServer, GdbTarget, GDB_REG_COUNT, GDB_REG_FCSR, GDB_REG_PC};
 use crate::sbi::SystemCpu;
+use crate::snapshot::{
+    CpuSnapshot, GpuSnapshot, InputSnapshot, Snapshot, SnapshotError, VirtioSlotSnapshot,
+};
 use crate::{DTB_OFFSET_FROM_TOP, RAM_BASE, RAM_SIZE_DEFAULT};
 
 /// Where a flat kernel Image loads (RAM_BASE + 0x200000).
@@ -253,6 +256,10 @@ pub enum SystemOutcome {
     Halted(i64),
     /// The step budget ran out.
     MaxSteps,
+    /// The run saved a snapshot at the `--snapshot-at` checkpoint
+    /// and stopped (the CLI exits 0). The step count is in
+    /// [`SystemRunResult::steps`].
+    Snapshotted,
     /// The guest did something the machine cannot serve (trap to an
     /// uninstalled handler, ECALL from M-mode, ...). The message
     /// names the failure.
@@ -264,6 +271,15 @@ pub enum SystemOutcome {
 pub struct SystemRunResult {
     pub outcome: SystemOutcome,
     pub steps: u64,
+}
+
+/// What a snapshot restore loaded (for the CLI's report).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotInfo {
+    pub harts: usize,
+    pub ram_size: u64,
+    pub steps_at_save: u64,
+    pub disk_path: Option<String>,
 }
 
 /// Aggregate profiling counters across all harts (see
@@ -778,6 +794,16 @@ pub struct SystemEmulator {
     /// Default false — single-threaded stays the default until
     /// the threaded path proves itself faster AND correct.
     parallel: bool,
+    /// Snapshot checkpoint: (retired instructions, file path).
+    /// When the sequential run's step count reaches `at`, the
+    /// run saves a snapshot to the path and stops with
+    /// [`SystemOutcome::Snapshotted`]. Sequential mode only (see
+    /// [`SystemEmulator::run`]).
+    snapshot_checkpoint: Option<(u64, String)>,
+    /// Path the virtio-blk disk image was loaded from, if any —
+    /// recorded in snapshots so a restore can demand the same
+    /// disk (see [`crate::snapshot`]).
+    disk_path: Option<String>,
     /// Last PLIC generation the sequential pump saw (see
     /// [`SystemEmulator::pump`]): the PLIC bits are recomputed
     /// from the bus only when the generation moved, so a quiet
@@ -814,6 +840,8 @@ impl SystemEmulator {
             dtb_addr: None,
             shared,
             parallel: false,
+            snapshot_checkpoint: None,
+            disk_path: None,
             last_plic_gen: u64::MAX,
         }
     }
@@ -1126,6 +1154,369 @@ impl SystemEmulator {
         self.shared.bus.uart_output()
     }
 
+    /// Arm a snapshot checkpoint: when the sequential run's total
+    /// retired-instruction count reaches `at`, the run saves a
+    /// snapshot to `path` and stops with
+    /// [`SystemOutcome::Snapshotted`]. Sequential mode only — a
+    /// parallel run with a checkpoint armed fails immediately
+    /// (see [`SystemEmulator::run`]).
+    pub fn set_snapshot_checkpoint(&mut self, at: u64, path: String) {
+        self.snapshot_checkpoint = Some((at, path));
+    }
+
+    /// Record the path the virtio-blk disk image was loaded from,
+    /// so snapshots name the disk they need on restore.
+    pub fn set_disk_path(&mut self, path: String) {
+        self.disk_path = Some(path);
+    }
+
+    /// Capture the full emulator state as snapshot file bytes
+    /// (see [`crate::snapshot`]). Takes effect with the harts
+    /// stopped (between run rounds, or before/after a run) — the
+    /// caller must not call this while a parallel run is in
+    /// flight.
+    pub fn save_snapshot_bytes(&self) -> Vec<u8> {
+        let bus = &self.shared.bus;
+        let (hart_steps, mtime_base) = bus.time_state();
+        let (hart_states, pending_starts) = bus.hsm_state();
+        let (msip_bits, mtimecmp) = bus.clint().snapshot_state();
+        let steps_at_save: u64 =
+            self.cpu.instret + self.extra_cpus.iter().map(|c| c.instret).sum::<u64>();
+        let cpus: Vec<CpuSnapshot> = std::iter::once(&self.cpu)
+            .chain(self.extra_cpus.iter())
+            .map(|cpu| CpuSnapshot {
+                regs: cpu.regs,
+                fregs: cpu.fregs,
+                pc: cpu.pc,
+                privilege: cpu.privilege as u8,
+                hart_id: cpu.hart_id as u64,
+                reservation: cpu.reservation,
+                csrs: cpu.csrs.raw_regs(),
+                cycles: cpu.cycles,
+                instret: cpu.instret,
+                halted: cpu.halted,
+                wfi: cpu.wfi,
+                decode_calls: cpu.decode_calls,
+            })
+            .collect();
+        let mut snap = Snapshot {
+            harts: self.hart_count(),
+            ram_size: self.ram_size,
+            steps_at_save,
+            dtb_addr: self.dtb_addr,
+            disk_path: self.disk_path.clone(),
+            disk_capacity_sectors: 0,
+            cpus,
+            ram: bus.ram_bytes(),
+            hart_steps,
+            mtime_base,
+            hart_states: hart_states
+                .iter()
+                .map(|s| match s {
+                    HartState::Started => 1,
+                    HartState::Stopped => 0,
+                })
+                .collect(),
+            pending_starts,
+            reservations: bus.reservation_state(),
+            msip_bits,
+            mtimecmp,
+            mtip_forwarded: self
+                .shared
+                .mtip_forwarded_mtimecmp
+                .iter()
+                .map(|a| a.load(Ordering::Relaxed))
+                .collect(),
+            plic_generation: bus.plic_generation(),
+            uart_ier: 0,
+            uart_lcr: 0,
+            uart_mcr: 0,
+            uart_scr: 0,
+            uart_divisor_latch: 0,
+            uart_input: Vec::new(),
+            uart_output: Vec::new(),
+            plic_priorities: [0; 32],
+            plic_pending: 0,
+            plic_enable: Vec::new(),
+            plic_threshold: Vec::new(),
+            fb_width: 0,
+            fb_height: 0,
+            fb_stride: 0,
+            fb_format: 0,
+            fb_enabled: false,
+            fb_pixels: Vec::new(),
+            virtio: Vec::new(),
+        };
+        bus.with_devices(|d| {
+            snap.disk_capacity_sectors = d.virtio[0]
+                .blk
+                .as_ref()
+                .map(|b| b.capacity_sectors)
+                .unwrap_or(0);
+            snap.uart_ier = d.uart.ier;
+            snap.uart_lcr = d.uart.lcr;
+            snap.uart_mcr = d.uart.mcr;
+            snap.uart_scr = d.uart.scr;
+            snap.uart_divisor_latch = d.uart.divisor_latch;
+            snap.uart_input = d.uart.input.iter().copied().collect();
+            snap.uart_output = d.uart.output.clone();
+            snap.plic_priorities = d.plic.priorities;
+            snap.plic_pending = d.plic.pending;
+            snap.plic_enable = d.plic.enable.clone();
+            snap.plic_threshold = d.plic.threshold.clone();
+            snap.fb_width = d.fb.width;
+            snap.fb_height = d.fb.height;
+            snap.fb_stride = d.fb.stride;
+            snap.fb_format = d.fb.format;
+            snap.fb_enabled = d.fb.enabled;
+            snap.fb_pixels = d.fb.pixels.clone();
+            snap.virtio = d
+                .virtio
+                .iter()
+                .map(|slot| VirtioSlotSnapshot {
+                    kind: slot.kind,
+                    device_id: slot.device_id,
+                    legacy: slot.legacy,
+                    guest_page_shift: slot.guest_page_shift,
+                    guest_page_size: slot.guest_page_size,
+                    features: slot.features,
+                    driver_features: slot.driver_features,
+                    feature_sel: slot.feature_sel,
+                    driver_feature_sel: slot.driver_feature_sel,
+                    queue_sel: slot.queue_sel,
+                    queues: slot.queues.clone(),
+                    status: slot.status,
+                    interrupt_status: slot.interrupt_status,
+                    config_gen: slot.config_gen,
+                    blk_capacity: slot.blk.as_ref().map(|b| b.capacity_sectors),
+                    gpu: slot.gpu.as_ref().map(|g| GpuSnapshot {
+                        resources: g.resources.clone(),
+                        scanout_resource: g.scanout_resource,
+                        scanout_width: g.scanout_width,
+                        scanout_height: g.scanout_height,
+                        scanout_pixels: g.scanout_pixels.clone(),
+                        has_scanout: g.has_scanout,
+                    }),
+                    input: slot.input.as_ref().map(|i| InputSnapshot {
+                        select: i.select,
+                        subsel: i.subsel,
+                        pending: i.pending.clone(),
+                    }),
+                })
+                .collect();
+        });
+        crate::snapshot::encode(&snap)
+    }
+
+    /// Capture the full emulator state and write it to `path`
+    /// (snapshot file bytes, see [`crate::snapshot`]).
+    pub fn save_snapshot_to(&self, path: &str) -> Result<(), String> {
+        let bytes = self.save_snapshot_bytes();
+        std::fs::write(path, bytes).map_err(|e| format!("cannot write snapshot {path}: {e}"))
+    }
+
+    /// Restore emulator state previously captured with
+    /// [`SystemEmulator::save_snapshot_bytes`] (or
+    /// [`SystemEmulator::save_snapshot_to`]).
+    ///
+    /// The emulator must already have the right shape: the same
+    /// hart count and RAM size, or the restore fails with
+    /// `Mismatch`. A snapshot taken with a disk needs that disk
+    /// loaded first (same capacity in sectors — the CLI loads
+    /// `--disk` before restoring); `disk_path` is the path the
+    /// caller loaded the disk from, recorded on the emulator when
+    /// the snapshot itself names no disk. The Tier 1 caches (TLB
+    /// + decode cache) are dropped on every hart, never restored.
+    pub fn restore_snapshot_bytes(
+        &mut self,
+        bytes: &[u8],
+        disk_path: Option<&str>,
+    ) -> Result<SnapshotInfo, SnapshotError> {
+        let snap = crate::snapshot::decode(bytes)?;
+        if snap.harts != self.hart_count() {
+            return Err(SnapshotError::Mismatch(format!(
+                "snapshot has {} harts, this emulator has {}",
+                snap.harts,
+                self.hart_count()
+            )));
+        }
+        if snap.ram_size != self.ram_size {
+            return Err(SnapshotError::Mismatch(format!(
+                "snapshot RAM size is {} bytes, this emulator has {}",
+                snap.ram_size, self.ram_size
+            )));
+        }
+        if snap.disk_capacity_sectors > 0 {
+            let loaded = self.shared.bus.with_devices(|d| {
+                d.virtio[0]
+                    .blk
+                    .as_ref()
+                    .map(|b| b.capacity_sectors)
+                    .unwrap_or(0)
+            });
+            if loaded != snap.disk_capacity_sectors {
+                return Err(SnapshotError::Mismatch(format!(
+                    "snapshot was taken with a disk of {} sectors ({}); load that disk with --disk before restoring",
+                    snap.disk_capacity_sectors,
+                    snap.disk_path.as_deref().unwrap_or("<unknown path>")
+                )));
+            }
+        }
+        // The saved gpu/input presence must match this machine's
+        // slots (a mismatch means a corrupt file — the slots are
+        // fixed by construction).
+        for (slot_idx, saved) in snap.virtio.iter().enumerate() {
+            let (has_gpu, has_input) = self.shared.bus.with_devices(|d| {
+                (
+                    d.virtio[slot_idx].gpu.is_some(),
+                    d.virtio[slot_idx].input.is_some(),
+                )
+            });
+            if has_gpu != saved.gpu.is_some() || has_input != saved.input.is_some() {
+                return Err(SnapshotError::Corrupt(format!(
+                    "virtio slot {slot_idx} device presence differs from this machine"
+                )));
+            }
+        }
+        let bus = self.shared.bus.clone();
+        if !bus.restore_ram(&snap.ram) {
+            return Err(SnapshotError::Corrupt(
+                "RAM length differs from RAM size".to_string(),
+            ));
+        }
+        bus.restore_time(&snap.hart_steps, snap.mtime_base);
+        let states: Vec<HartState> = snap
+            .hart_states
+            .iter()
+            .map(|&v| {
+                if v == 1 {
+                    HartState::Started
+                } else {
+                    HartState::Stopped
+                }
+            })
+            .collect();
+        bus.restore_hsm(&states, &snap.pending_starts);
+        bus.restore_reservations(&snap.reservations);
+        bus.clint().restore_state(snap.msip_bits, &snap.mtimecmp);
+        bus.set_plic_generation(snap.plic_generation);
+        bus.with_devices(|d| {
+            d.uart.ier = snap.uart_ier;
+            d.uart.lcr = snap.uart_lcr;
+            d.uart.mcr = snap.uart_mcr;
+            d.uart.scr = snap.uart_scr;
+            d.uart.divisor_latch = snap.uart_divisor_latch;
+            d.uart.input = snap.uart_input.iter().copied().collect();
+            d.uart.output = snap.uart_output.clone();
+            d.plic.priorities = snap.plic_priorities;
+            d.plic.pending = snap.plic_pending;
+            d.plic.enable = snap.plic_enable.clone();
+            d.plic.threshold = snap.plic_threshold.clone();
+            d.fb.width = snap.fb_width;
+            d.fb.height = snap.fb_height;
+            d.fb.stride = snap.fb_stride;
+            d.fb.format = snap.fb_format;
+            d.fb.enabled = snap.fb_enabled;
+            d.fb.pixels = snap.fb_pixels.clone();
+            for (slot, saved) in d.virtio.iter_mut().zip(snap.virtio.iter()) {
+                slot.device_id = saved.device_id;
+                slot.legacy = saved.legacy;
+                slot.guest_page_shift = saved.guest_page_shift;
+                slot.guest_page_size = saved.guest_page_size;
+                slot.features = saved.features;
+                slot.driver_features = saved.driver_features;
+                slot.feature_sel = saved.feature_sel;
+                slot.driver_feature_sel = saved.driver_feature_sel;
+                slot.queue_sel = saved.queue_sel;
+                slot.queues = saved.queues.clone();
+                slot.status = saved.status;
+                slot.interrupt_status = saved.interrupt_status;
+                slot.config_gen = saved.config_gen;
+                if let Some(blk) = &mut slot.blk {
+                    if let Some(cap) = saved.blk_capacity {
+                        blk.capacity_sectors = cap;
+                    }
+                }
+                if let (Some(g), Some(s)) = (&mut slot.gpu, &saved.gpu) {
+                    g.resources = s.resources.clone();
+                    g.scanout_resource = s.scanout_resource;
+                    g.scanout_width = s.scanout_width;
+                    g.scanout_height = s.scanout_height;
+                    g.scanout_pixels = s.scanout_pixels.clone();
+                    g.has_scanout = s.has_scanout;
+                }
+                if let (Some(inp), Some(s)) = (&mut slot.input, &saved.input) {
+                    inp.select = s.select;
+                    inp.subsel = s.subsel;
+                    inp.pending = s.pending.clone();
+                }
+            }
+        });
+        for (i, cpu) in std::iter::once(&mut self.cpu)
+            .chain(self.extra_cpus.iter_mut())
+            .enumerate()
+        {
+            let saved = &snap.cpus[i];
+            cpu.regs = saved.regs;
+            cpu.fregs = saved.fregs;
+            cpu.pc = saved.pc;
+            cpu.privilege = match saved.privilege {
+                0 => PrivilegeMode::User,
+                1 => PrivilegeMode::Supervisor,
+                3 => PrivilegeMode::Machine,
+                v => {
+                    return Err(SnapshotError::Corrupt(format!(
+                        "bad privilege encoding {v} in CPU record"
+                    )));
+                }
+            };
+            cpu.hart_id = saved.hart_id as usize;
+            cpu.reservation = saved.reservation;
+            cpu.csrs.restore_raw_regs(saved.csrs);
+            cpu.cycles = saved.cycles;
+            cpu.instret = saved.instret;
+            cpu.halted = saved.halted;
+            cpu.wfi = saved.wfi;
+            cpu.decode_calls = saved.decode_calls;
+            cpu.block_enabled = false;
+            cpu.retired_this_step = 0;
+            // Re-sync the translating bus from the restored CSRs,
+            // then drop the derived caches: the TLB and the decode
+            // cache rebuild from the restored RAM and page tables
+            // (see `crate::snapshot` — never serialized).
+            let mstatus = cpu.csrs.raw(CSR_MSTATUS);
+            cpu.bus.set_vm_state(
+                cpu.csrs.raw(CSR_SATP),
+                cpu.privilege as u64,
+                mstatus & MSTATUS_SUM != 0,
+                mstatus & MSTATUS_MXR != 0,
+            );
+            cpu.bus.invalidate_caches();
+        }
+        for (slot, v) in self
+            .shared
+            .mtip_forwarded_mtimecmp
+            .iter()
+            .zip(snap.mtip_forwarded.iter())
+        {
+            slot.store(*v, Ordering::Relaxed);
+        }
+        // Force the sequential pump to recompute every hart's PLIC
+        // bits from the restored PLIC on the first round.
+        self.last_plic_gen = u64::MAX;
+        self.dtb_addr = snap.dtb_addr;
+        self.disk_path = snap
+            .disk_path
+            .clone()
+            .or_else(|| disk_path.map(|s| s.to_string()));
+        Ok(SnapshotInfo {
+            harts: snap.harts,
+            ram_size: snap.ram_size,
+            steps_at_save: snap.steps_at_save,
+            disk_path: snap.disk_path.clone(),
+        })
+    }
+
     /// Push the device pending bits into every hart's MIP.
     /// Called once per run round (sequential mode). There is no
     /// CLINT tick any more: `mtime` is derived from the busiest
@@ -1213,6 +1604,19 @@ impl SystemEmulator {
     /// runner by the `parallel` flag (see
     /// [`SystemEmulator::set_parallel`]).
     pub fn run(&mut self, opts: SystemRunOptions) -> SystemRunResult {
+        // A snapshot checkpoint needs the sequential runner: the
+        // parallel runner's hart threads own their CPUs, so there
+        // is no quiescent point to capture. Fail fast instead of
+        // silently never snapshotting.
+        if self.parallel && self.snapshot_checkpoint.is_some() {
+            return SystemRunResult {
+                outcome: SystemOutcome::Failed(
+                    "snapshots need sequential mode: --snapshot-at cannot be used with --parallel"
+                        .to_string(),
+                ),
+                steps: 0,
+            };
+        }
         // Blocks (the inline straight-line loop in `Cpu::step`) are
         // on for bulk runs and off for tracing — a trace must show
         // every instruction, and a block retires up to 32 per step.
@@ -1298,6 +1702,27 @@ impl SystemEmulator {
                     };
                 }
                 steps += retired;
+                // Snapshot checkpoint: save and stop once the
+                // total retired count reaches the armed point
+                // (checked before the budget break, so a
+                // checkpoint at exactly the budget still fires).
+                if let Some(path) = self
+                    .snapshot_checkpoint
+                    .as_ref()
+                    .filter(|(at, _)| steps >= *at)
+                    .map(|(_, path)| path.clone())
+                {
+                    return match self.save_snapshot_to(&path) {
+                        Ok(()) => SystemRunResult {
+                            outcome: SystemOutcome::Snapshotted,
+                            steps,
+                        },
+                        Err(e) => SystemRunResult {
+                            outcome: SystemOutcome::Failed(format!("snapshot save failed: {e}")),
+                            steps,
+                        },
+                    };
+                }
                 if steps >= opts.max_steps {
                     break;
                 }
@@ -2778,7 +3203,7 @@ mod tests {
     #[test]
     fn gdb_accessors_read_write_regs_and_memory() {
         // One NOP at the RAM base, M-mode (Bare): VA == PA.
-        let mut emu = SystemEmulator::new(1024 * 1024);
+        let mut emu = SystemEmulator::new(4 * 1024 * 1024);
         assert!(emu.load_binary(&[0x13, 0x00, 0x00, 0x00], RAM_BASE));
         let regs = emu.gdb_regs(0).unwrap();
         assert_eq!(regs.len(), crate::gdb::GDB_REG_COUNT);
@@ -2810,5 +3235,222 @@ mod tests {
         // Out-of-RAM physical / virtual reads fault, not panic.
         assert!(emu.gdb_read_pa(0, 0x1000_0000_0000, 4).is_err());
         assert!(emu.gdb_read_va(0, 0x1000_0000_0000, 4).is_err());
+    }
+
+    /// Hand-assembled M-mode guest for snapshot tests (loaded at
+    /// 0x80200000, 25 instructions): writes 'A' to the UART,
+    /// stores 0xdeadbeef at 0x80200800, writes 0x77 to mscratch,
+    /// programs CLINT mtimecmp[0] = 0x34, sets PLIC priority[10]
+    /// = 1 and the S-context enable bit 10, then halts with exit
+    /// code 0 (the 0xdead EBREAK convention). Note the scratch
+    /// address is built with auipc+addi: a `lui` of any address
+    /// at or above 0x80000000 sign-extends (bit 19 of the
+    /// immediate is set) and lands in 0xffffffff... instead.
+    fn snapshot_guest_blob() -> Vec<u8> {
+        fn put(buf: &mut [u8], off: usize, w: u32) {
+            buf[off..off + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        let mut blob = vec![0u8; 25 * 4];
+        put(&mut blob, 0x00, 0x1000_0537); // lui a0, 0x10000 (UART)
+        put(&mut blob, 0x04, 0x0410_0593); // addi a1, x0, 'A'
+        put(&mut blob, 0x08, 0x00b5_0023); // sb a1, 0(a0)
+        put(&mut blob, 0x0c, 0x0000_0297); // auipc t0, 0
+        put(&mut blob, 0x10, 0x7f42_8293); // addi t0, t0, 0x7f4
+        put(&mut blob, 0x14, 0xdead_c337); // lui t1, 0xdeadc
+        put(&mut blob, 0x18, 0xeef3_0313); // addi t1, t1, 0xeef
+        put(&mut blob, 0x1c, 0x0062_b023); // sd t1, 0(t0)
+        put(&mut blob, 0x20, 0x0770_0393); // addi t2, x0, 0x77
+        put(&mut blob, 0x24, 0x3403_9173); // csrw mscratch, t2
+        put(&mut blob, 0x28, 0x0200_4337); // lui t1, 0x2004 (CLINT)
+        put(&mut blob, 0x2c, 0x0340_0393); // addi t2, x0, 0x34
+        put(&mut blob, 0x30, 0x0073_3023); // sd t2, 0(t1) (mtimecmp)
+        put(&mut blob, 0x34, 0x0c00_0337); // lui t1, 0xc000 (PLIC)
+        put(&mut blob, 0x38, 0x0283_0313); // addi t1, t1, 0x28
+        put(&mut blob, 0x3c, 0x0010_0393); // addi t2, x0, 1
+        put(&mut blob, 0x40, 0x0073_2023); // sw t2, 0(t1) (prio[10])
+        put(&mut blob, 0x44, 0x0c00_2337); // lui t1, 0xc002
+        put(&mut blob, 0x48, 0x0803_0313); // addi t1, t1, 0x80
+        put(&mut blob, 0x4c, 0x4000_0393); // addi t2, x0, 0x400
+        put(&mut blob, 0x50, 0x0073_2023); // sw t2, 0(t1) (S enable)
+        put(&mut blob, 0x54, 0x0000_e537); // lui a0, 0xe
+        put(&mut blob, 0x58, 0xead5_0513); // addi a0, a0, -0x153
+        put(&mut blob, 0x5c, 0x0000_0593); // addi a1, x0, 0
+        put(&mut blob, 0x60, 0x0010_0073); // ebreak (halt 0)
+        blob
+    }
+
+    /// A minimal guest that writes one byte `ch` to the UART and
+    /// halts (7 instructions) — the cache-invalidation test's
+    /// two blobs differ only in that byte.
+    fn uart_halt_blob(ch: u8) -> Vec<u8> {
+        fn put(buf: &mut [u8], off: usize, w: u32) {
+            buf[off..off + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        let mut blob = vec![0u8; 7 * 4];
+        put(&mut blob, 0x00, 0x1000_0537); // lui a0, 0x10000
+        put(&mut blob, 0x04, ((ch as u32) << 20) | (11 << 7) | 0x13); // addi a1, x0, ch
+        put(&mut blob, 0x08, 0x00b5_0023); // sb a1, 0(a0)
+        put(&mut blob, 0x0c, 0x0000_e537); // lui a0, 0xe
+        put(&mut blob, 0x10, 0xead5_0513); // addi a0, a0, -0x153
+        put(&mut blob, 0x14, 0x0000_0593); // addi a1, x0, 0
+        put(&mut blob, 0x18, 0x0010_0073); // ebreak (halt 0)
+        blob
+    }
+
+    #[test]
+    fn snapshot_round_trip_small_guest() {
+        use crate::snapshot::SnapshotError;
+        use rv_core::CSR_MSCRATCH;
+        // Control: run the guest straight through to the halt.
+        let mut control = SystemEmulator::new(4 * 1024 * 1024);
+        control.load_disk(vec![0u8; 8192]);
+        control.push_input(b'Z');
+        assert!(control.load_binary(&snapshot_guest_blob(), 0x8020_0000));
+        let result = control.run(SystemRunOptions {
+            max_steps: 1000,
+            trace: false,
+        });
+        assert_eq!(result.outcome, SystemOutcome::Halted(0));
+        assert_eq!(control.uart_output(), b"A");
+        // Partial run: 13 single steps (step_hart retires exactly
+        // one instruction each), then snapshot. At that point the
+        // UART byte, the RAM store, mscratch and mtimecmp are
+        // done; the PLIC writes are not.
+        let mut partial = SystemEmulator::new(4 * 1024 * 1024);
+        partial.load_disk(vec![0u8; 8192]);
+        partial.push_input(b'Z');
+        assert!(partial.load_binary(&snapshot_guest_blob(), 0x8020_0000));
+        for _ in 0..13 {
+            partial.step_hart(0);
+        }
+        assert_eq!(partial.cpu.pc, 0x8020_0000 + 13 * 4);
+        let bytes = partial.save_snapshot_bytes();
+        // Restore into a fresh emulator (same disk) and run on.
+        let mut restored = SystemEmulator::new(4 * 1024 * 1024);
+        restored.load_disk(vec![0u8; 8192]);
+        let info = restored
+            .restore_snapshot_bytes(&bytes, None)
+            .expect("snapshot restores");
+        assert_eq!(info.harts, 1);
+        assert_eq!(info.steps_at_save, 13);
+        // Device state survived: the queued input byte, the UART
+        // IRQ still pending, the programmed timer deadline.
+        assert_eq!(restored.shared.bus.uart_input_len(), 1);
+        assert_ne!(restored.shared.bus.plic_pending_bits() & (1 << 10), 0);
+        assert_eq!(restored.shared.bus.mtimecmp(0), 0x34);
+        let result = restored.run(SystemRunOptions {
+            max_steps: 1000,
+            trace: false,
+        });
+        assert_eq!(result.outcome, SystemOutcome::Halted(0));
+        // CPU + RAM + device state match the control run exactly,
+        // including the UART transcript and the retired count.
+        assert_eq!(restored.uart_output(), control.uart_output());
+        assert_eq!(restored.cpu.regs, control.cpu.regs);
+        assert_eq!(restored.cpu.pc, control.cpu.pc);
+        assert_eq!(restored.cpu.csrs.raw(CSR_MSCRATCH), 0x77);
+        assert_eq!(
+            ram(&restored, 0x8020_0800, 8),
+            ram(&control, 0x8020_0800, 8)
+        );
+        assert_eq!(ram(&restored, 0x8020_0800, 4), vec![0xef, 0xbe, 0xad, 0xde]);
+        assert_eq!(
+            restored.shared.bus.mtimecmp(0),
+            control.shared.bus.mtimecmp(0)
+        );
+        assert_eq!(
+            restored.shared.bus.plic_pending_bits(),
+            control.shared.bus.plic_pending_bits()
+        );
+        assert_eq!(restored.perf_stats().instret, control.perf_stats().instret);
+        // A snapshot from a different-shaped emulator is refused.
+        let mut wrong_shape = SystemEmulator::with_harts(4 * 1024 * 1024, 2);
+        assert!(matches!(
+            wrong_shape.restore_snapshot_bytes(&bytes, None),
+            Err(SnapshotError::Mismatch(_))
+        ));
+    }
+
+    #[test]
+    fn snapshot_restore_drops_tlb_and_decode_cache() {
+        // Two guests identical except for the UART byte. Run 'X'
+        // two steps (its addi is decoded into the decode cache),
+        // then restore a 'Y' snapshot taken after one step: the
+        // next fetch is at the same physical address the 'X'
+        // decode was cached under. A stale cache prints 'X'.
+        let mut first = SystemEmulator::new(4 * 1024 * 1024);
+        assert!(first.load_binary(&uart_halt_blob(b'X'), 0x8020_0000));
+        first.step_hart(0);
+        first.step_hart(0);
+        let mut second = SystemEmulator::new(4 * 1024 * 1024);
+        assert!(second.load_binary(&uart_halt_blob(b'Y'), 0x8020_0000));
+        second.step_hart(0);
+        let bytes = second.save_snapshot_bytes();
+        first
+            .restore_snapshot_bytes(&bytes, None)
+            .expect("Y snapshot restores into X emulator");
+        let result = first.run(SystemRunOptions {
+            max_steps: 1000,
+            trace: false,
+        });
+        assert_eq!(result.outcome, SystemOutcome::Halted(0));
+        assert_eq!(first.uart_output(), b"Y");
+    }
+
+    #[test]
+    fn snapshot_restore_requires_matching_disk() {
+        use crate::snapshot::SnapshotError;
+        let mut emu = SystemEmulator::new(4 * 1024 * 1024);
+        emu.load_disk(vec![0u8; 8192]);
+        assert!(emu.load_binary(&snapshot_guest_blob(), 0x8020_0000));
+        emu.step_hart(0);
+        let bytes = emu.save_snapshot_bytes();
+        // No disk loaded: restore fails.
+        let mut bare = SystemEmulator::new(4 * 1024 * 1024);
+        assert!(matches!(
+            bare.restore_snapshot_bytes(&bytes, None),
+            Err(SnapshotError::Mismatch(_))
+        ));
+        // Wrong-size disk: restore fails.
+        let mut wrong = SystemEmulator::new(4 * 1024 * 1024);
+        wrong.load_disk(vec![0u8; 4096]);
+        assert!(matches!(
+            wrong.restore_snapshot_bytes(&bytes, None),
+            Err(SnapshotError::Mismatch(_))
+        ));
+        // The same disk: restores.
+        let mut same = SystemEmulator::new(4 * 1024 * 1024);
+        same.load_disk(vec![0u8; 8192]);
+        assert!(same.restore_snapshot_bytes(&bytes, None).is_ok());
+    }
+
+    #[test]
+    fn snapshot_checkpoint_stops_run_with_snapshot() {
+        // Trace mode disables blocks, so one step retires exactly
+        // one instruction and the checkpoint at 5 fires after
+        // exactly 5 steps (with blocks on, the whole 25-instruction
+        // guest retires in one step and halts first).
+        let mut emu = SystemEmulator::new(4 * 1024 * 1024);
+        assert!(emu.load_binary(&snapshot_guest_blob(), 0x8020_0000));
+        let path = std::env::temp_dir().join("rv64emu-snapshot-checkpoint-test.bin");
+        emu.set_snapshot_checkpoint(5, path.to_string_lossy().into_owned());
+        let result = emu.run(SystemRunOptions {
+            max_steps: 1000,
+            trace: true,
+        });
+        assert_eq!(result.outcome, SystemOutcome::Snapshotted);
+        assert_eq!(result.steps, 5);
+        let bytes = std::fs::read(&path).expect("checkpoint file written");
+        let mut restored = SystemEmulator::new(4 * 1024 * 1024);
+        restored
+            .restore_snapshot_bytes(&bytes, None)
+            .expect("checkpoint restores");
+        let result = restored.run(SystemRunOptions {
+            max_steps: 1000,
+            trace: false,
+        });
+        assert_eq!(result.outcome, SystemOutcome::Halted(0));
+        assert_eq!(restored.uart_output(), b"A");
+        let _ = std::fs::remove_file(&path);
     }
 }

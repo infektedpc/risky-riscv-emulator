@@ -509,6 +509,149 @@ impl SharedBus {
         self.0.ram_size
     }
 
+    /// A copy of all of RAM, for snapshots (tests / debugging
+    /// only — a concurrent hart may be writing while this copies;
+    /// snapshots are taken with the harts stopped).
+    pub fn ram_bytes(&self) -> Vec<u8> {
+        self.0
+            .ram
+            .snapshot(RAM_BASE, self.0.ram_size as usize)
+            .unwrap_or_default()
+    }
+
+    /// Replace all of RAM with `data` (snapshot restore only).
+    /// False when `data` is not exactly the RAM size.
+    pub fn restore_ram(&self, data: &[u8]) -> bool {
+        if data.len() as u64 != self.0.ram_size {
+            return false;
+        }
+        self.0.ram.write_slice(RAM_BASE, data)
+    }
+
+    /// Snapshot the derived clock: the per-hart retired-step
+    /// counters plus the `mtime` re-base. `mtime()` is
+    /// `max(hart_steps) + mtime_base`, so restoring both
+    /// reproduces the clock exactly.
+    pub fn time_state(&self) -> (Vec<u64>, u64) {
+        (
+            self.0
+                .hart_steps
+                .iter()
+                .map(|c| c.0.load(Ordering::Relaxed))
+                .collect(),
+            self.0.mtime_base.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Restore clock state previously taken with
+    /// [`SharedBus::time_state`]. Entries past this bus's hart
+    /// count are ignored.
+    pub fn restore_time(&self, steps: &[u64], base: u64) {
+        for (i, v) in steps.iter().enumerate() {
+            if let Some(c) = self.0.hart_steps.get(i) {
+                c.0.store(*v, Ordering::Relaxed);
+            }
+        }
+        self.0.mtime_base.store(base, Ordering::Relaxed);
+    }
+
+    /// Snapshot the SBI HSM state: each hart's state plus any
+    /// queued-but-not-yet-applied start request (address, opaque).
+    pub fn hsm_state(&self) -> (Vec<HartState>, Vec<Option<(u64, u64)>>) {
+        let states = (0..self.0.harts).map(|h| self.hart_state(h)).collect();
+        let pending = (0..self.0.harts)
+            .map(|h| {
+                let a = self
+                    .0
+                    .hart_start_addr
+                    .get(h)
+                    .map(|a| a.load(Ordering::Acquire))
+                    .unwrap_or(NO_START_REQUEST);
+                if a == NO_START_REQUEST {
+                    None
+                } else {
+                    Some((
+                        a,
+                        self.0
+                            .hart_start_opaque
+                            .get(h)
+                            .map(|o| o.load(Ordering::Acquire))
+                            .unwrap_or(0),
+                    ))
+                }
+            })
+            .collect();
+        (states, pending)
+    }
+
+    /// Restore HSM state previously taken with
+    /// [`SharedBus::hsm_state`].
+    pub fn restore_hsm(&self, states: &[HartState], pending: &[Option<(u64, u64)>]) {
+        for (i, s) in states.iter().enumerate() {
+            self.set_hart_state(i, *s);
+        }
+        for (i, p) in pending.iter().enumerate() {
+            match p {
+                Some((addr, opaque)) => {
+                    if let Some(o) = self.0.hart_start_opaque.get(i) {
+                        o.store(*opaque, Ordering::Relaxed);
+                    }
+                    if let Some(a) = self.0.hart_start_addr.get(i) {
+                        a.store(*addr, Ordering::Release);
+                    }
+                }
+                None => {
+                    if let Some(a) = self.0.hart_start_addr.get(i) {
+                        a.store(NO_START_REQUEST, Ordering::Release);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Snapshot the LR/SC reservations: one per hart, if live.
+    pub fn reservation_state(&self) -> Vec<Option<u64>> {
+        self.0
+            .reservations
+            .iter()
+            .map(|s| {
+                let v = s.load(Ordering::Relaxed);
+                if v == NO_RESERVATION {
+                    None
+                } else {
+                    Some(v)
+                }
+            })
+            .collect()
+    }
+
+    /// Restore reservations previously taken with
+    /// [`SharedBus::reservation_state`]. The live count is
+    /// recomputed from the restored slots.
+    pub fn restore_reservations(&self, reservations: &[Option<u64>]) {
+        let mut live = 0u64;
+        for (i, r) in reservations.iter().enumerate() {
+            if let Some(slot) = self.0.reservations.get(i) {
+                match r {
+                    Some(addr) => {
+                        slot.store(*addr, Ordering::Relaxed);
+                        live += 1;
+                    }
+                    None => slot.store(NO_RESERVATION, Ordering::Relaxed),
+                }
+            }
+        }
+        self.0.reservations_live.store(live, Ordering::Relaxed);
+    }
+
+    /// Set the PLIC generation counter (snapshot restore only).
+    /// The runner forces a recompute on restore anyway (its
+    /// `last_plic_gen` resets), so this only preserves the
+    /// counter's value for exactness.
+    pub fn set_plic_generation(&self, generation: u64) {
+        self.0.plic_generation.store(generation, Ordering::Relaxed);
+    }
+
     /// Direct access to the CLINT (its methods take the current
     /// `mtime` as a parameter — callers pass `self.mtime()`).
     pub fn clint(&self) -> &Clint {

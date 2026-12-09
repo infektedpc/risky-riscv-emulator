@@ -1151,6 +1151,17 @@ impl<B: MemoryBus> Sv39Memory<B> {
         }
     }
 
+    /// Drop every cached translation and every cached decode.
+    /// Snapshot restore calls this on every hart: the TLB and the
+    /// decode cache are derived state (rebuilt from the restored
+    /// RAM and page tables), never serialized — restoring them
+    /// would serve pre-restore translations and decodes for
+    /// physical bytes that no longer exist.
+    pub fn invalidate_caches(&mut self) {
+        self.tlb_flush();
+        self.dcache_flush();
+    }
+
     /// The wrapped physical bus.
     pub fn inner(&mut self) -> &mut B {
         &mut self.inner

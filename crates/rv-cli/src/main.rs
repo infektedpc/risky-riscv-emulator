@@ -88,6 +88,22 @@ options:
                          The run starts stopped; the client drives
                          continue / step / breakpoints. Single-
                          threaded even with --parallel.
+  --snapshot-at N --snapshot-save FILE
+                         system mode only: after N retired
+                         instructions, save a snapshot of the full
+                         emulator state (CPU + RAM + devices, see
+                         crates/rv-devices/src/snapshot.rs) to FILE
+                         and stop (exit 0). Sequential mode only:
+                         refused with --parallel or --gdb-port.
+  --snapshot-load FILE   restore a snapshot saved by
+                         --snapshot-at instead of booting a kernel:
+                         <program> is not needed. The disk image
+                         the snapshot was taken with must be loaded
+                         first with --disk (same capacity, else the
+                         restore fails). With --gdb-port the stub
+                         re-listens fresh after the restore,
+                         detached. Snapshots are local test
+                         artifacts, not part of any push.
   --                     end of options
   -h, --help             show this help
 
@@ -118,6 +134,10 @@ struct Args {
     disk: Option<String>,
     bootargs: Option<String>,
     gdb_port: Option<u16>,
+    snapshot_at: Option<u64>,
+    snapshot_save: Option<String>,
+    snapshot_load: Option<String>,
+    smp_explicit: bool,
 }
 
 fn parse_args(argv: &[String]) -> Result<Args, String> {
@@ -140,6 +160,10 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         disk: None,
         bootargs: None,
         gdb_port: None,
+        snapshot_at: None,
+        snapshot_save: None,
+        snapshot_load: None,
+        smp_explicit: false,
     };
     let mut i = 0;
     let mut seen_dashdash = false;
@@ -168,6 +192,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                         return Err("--smp: hart count must be 1..=16".to_string());
                     }
                     args.smp = n;
+                    args.smp_explicit = true;
                 }
                 "--initrd" => {
                     i += 1;
@@ -191,6 +216,24 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                         .parse::<u16>()
                         .map_err(|_| format!("--gdb-port: '{p}' is not a port number"))?;
                     args.gdb_port = Some(p);
+                }
+                "--snapshot-at" => {
+                    i += 1;
+                    let n = argv.get(i).ok_or("--snapshot-at needs a count")?;
+                    args.snapshot_at = Some(
+                        n.parse::<u64>()
+                            .map_err(|_| format!("--snapshot-at: '{n}' is not a number"))?,
+                    );
+                }
+                "--snapshot-save" => {
+                    i += 1;
+                    let f = argv.get(i).ok_or("--snapshot-save needs a file")?;
+                    args.snapshot_save = Some(f.clone());
+                }
+                "--snapshot-load" => {
+                    i += 1;
+                    let f = argv.get(i).ok_or("--snapshot-load needs a file")?;
+                    args.snapshot_load = Some(f.clone());
                 }
                 "--help" => {
                     println!("{USAGE}");
@@ -248,14 +291,42 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         }
         i += 1;
     }
-    if args.program.is_empty() {
+    if args.program.is_empty() && args.snapshot_load.is_none() {
         return Err("no program given".to_string());
     }
     if args.system && args.kernel {
         return Err("--system and --kernel are mutually exclusive".to_string());
     }
-    if args.gdb_port.is_some() && !args.system && !args.kernel {
+    if args.gdb_port.is_some() && !args.system && !args.kernel && args.snapshot_load.is_none() {
         return Err("--gdb-port needs --system or --kernel".to_string());
+    }
+    if args.snapshot_at.is_some() != args.snapshot_save.is_some() {
+        return Err("--snapshot-at and --snapshot-save go together".to_string());
+    }
+    if args.snapshot_at.is_some() && args.snapshot_load.is_some() {
+        return Err("--snapshot-at and --snapshot-load are mutually exclusive".to_string());
+    }
+    if args.snapshot_at.is_some() && !args.system && !args.kernel {
+        return Err("--snapshot-at needs --system or --kernel".to_string());
+    }
+    if args.snapshot_at.is_some() && args.gdb_port.is_some() {
+        return Err(
+            "--snapshot-at cannot be used with --gdb-port (the stub drives stepping)".to_string(),
+        );
+    }
+    if args.snapshot_at.is_some() && args.parallel {
+        return Err(
+            "--snapshot-at cannot be used with --parallel (snapshots need sequential mode)"
+                .to_string(),
+        );
+    }
+    if args.snapshot_load.is_some()
+        && (args.system || args.kernel || args.initrd.is_some() || args.bootargs.is_some())
+    {
+        return Err(
+            "--snapshot-load restores a snapshot instead of booting: it does not take --system, --kernel, --initrd or --bootargs"
+                .to_string(),
+        );
     }
     Ok(args)
 }
@@ -388,29 +459,13 @@ fn differential_exit(
     }
 }
 
-/// System mode: boot a bare-metal ELF (`--system`) or a Linux
-/// kernel (`--kernel`) on the full machine. Guest UART output goes
-/// to this process's stdout. Exit code: the guest's halt code
-/// (EBREAK convention), 124 on an exhausted step budget, 1 on a
-/// guest failure or load error.
-fn run_system(args: &Args, bytes: &[u8]) -> ExitCode {
-    let mut emu = SystemEmulator::with_default_ram_harts(args.smp);
-    // Disk image for virtio-blk (slot 0), if one was given.
-    if let Some(path) = &args.disk {
-        match std::fs::read(path) {
-            Ok(image) => emu.load_disk(image),
-            Err(e) => {
-                eprintln!("rv64-emu: cannot read disk {path}: {e}");
-                return ExitCode::from(1);
-            }
-        }
-    }
-    // Host stdin -> guest UART, without blocking the run loop: a
-    // reader thread blocks on stdin and forwards bytes over a
-    // channel; a detached drain thread in the emulator forwards
-    // each byte to the UART as it arrives. When stdin is a pipe
-    // that ends (or /dev/null), the thread exits at EOF and the
-    // guest runs headless exactly as before.
+/// Spawn the host-stdin reader thread (shared by the boot and
+/// restore paths): it blocks on stdin and forwards bytes over a
+/// channel; the emulator's drain thread forwards each byte to the
+/// guest UART as it arrives. When stdin is a pipe that ends (or
+/// /dev/null), the thread exits at EOF and the guest runs headless
+/// exactly as before.
+fn spawn_stdin_channel() -> std::sync::mpsc::Receiver<u8> {
     let (stdin_tx, stdin_rx) = std::sync::mpsc::channel::<u8>();
     std::thread::spawn(move || {
         use std::io::Read;
@@ -430,7 +485,181 @@ fn run_system(args: &Args, bytes: &[u8]) -> ExitCode {
             }
         }
     });
-    emu.set_stdin_receiver(stdin_rx);
+    stdin_rx
+}
+
+/// Read a disk image file for virtio-blk (slot 0), or `None`
+/// when no `--disk` was given. A read failure is exit 1.
+fn read_disk(path: &str) -> Result<Vec<u8>, ExitCode> {
+    match std::fs::read(path) {
+        Ok(image) => Ok(image),
+        Err(e) => {
+            eprintln!("rv64-emu: cannot read disk {path}: {e}");
+            Err(ExitCode::from(1))
+        }
+    }
+}
+
+/// Shared tail of a system run (boot or restore): print `--stats`
+/// when asked, report the outcome. Exit code: the guest's halt
+/// code (EBREAK convention), 124 on an exhausted step budget, 0
+/// on a snapshot checkpoint, 1 on a guest failure or load error.
+fn finish_system_run(
+    args: &Args,
+    emu: &SystemEmulator,
+    result: rv_devices::SystemRunResult,
+) -> ExitCode {
+    if args.stats {
+        let s = emu.perf_stats();
+        eprintln!(
+            "rv64-emu: stats instret={} decode_calls={} translate_calls={} translate_walks={} (translate/instr {:.2}, decode/instr {:.2}, walk/instr {:.2})",
+            s.instret,
+            s.decode_calls,
+            s.translate_calls,
+            s.translate_walks,
+            s.translate_calls as f64 / s.instret.max(1) as f64,
+            s.decode_calls as f64 / s.instret.max(1) as f64,
+            s.translate_walks as f64 / s.instret.max(1) as f64,
+        );
+    }
+    // Multi-hart runs report every hart's pc (a single pc hides
+    // which hart failed); single-hart runs keep the old format.
+    let multi = emu.hart_count() > 1;
+    let pcs = if multi {
+        format!("hart pcs {:?}", emu.hart_pcs())
+    } else {
+        format!("pc {:#x}", emu.cpu.pc)
+    };
+    let dump = |emu: &SystemEmulator| {
+        if multi {
+            emu.dump_all_regs();
+        } else {
+            emu.dump_regs();
+        }
+    };
+    match result.outcome {
+        SystemOutcome::Halted(code) => {
+            if args.dump_regs {
+                dump(emu);
+            }
+            ExitCode::from(code as u8)
+        }
+        SystemOutcome::MaxSteps => {
+            eprintln!(
+                "rv64-emu: step budget exhausted ({} instructions) at {pcs}",
+                result.steps
+            );
+            if args.dump_regs {
+                dump(emu);
+            }
+            ExitCode::from(124)
+        }
+        SystemOutcome::Snapshotted => {
+            eprintln!(
+                "rv64-emu: snapshot saved after {} instructions",
+                result.steps
+            );
+            ExitCode::SUCCESS
+        }
+        SystemOutcome::Failed(msg) => {
+            eprintln!(
+                "rv64-emu: guest failed: {msg} at {pcs} after {} steps",
+                result.steps
+            );
+            if args.dump_regs {
+                dump(emu);
+            }
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// System mode, restore path (`--snapshot-load`): rebuild the
+/// machine from a snapshot file instead of booting a kernel.
+/// The snapshot's hart count sizes the emulator (`--smp` must
+/// agree when given explicitly); the disk image the snapshot
+/// was taken with must be loaded first with `--disk`.
+fn run_system_restore(args: &Args, path: &str) -> ExitCode {
+    let snap_bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("rv64-emu: cannot read snapshot {path}: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let header = match rv_devices::snapshot::peek_header(&snap_bytes) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("rv64-emu: cannot load snapshot {path}: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if args.smp_explicit && args.smp != header.harts {
+        eprintln!(
+            "rv64-emu: --smp {} does not match the snapshot's {} harts",
+            args.smp, header.harts
+        );
+        return ExitCode::from(2);
+    }
+    let mut emu = SystemEmulator::with_default_ram_harts(header.harts);
+    if let Some(disk) = &args.disk {
+        match read_disk(disk) {
+            Ok(image) => emu.load_disk(image),
+            Err(code) => return code,
+        }
+    }
+    emu.set_stdin_receiver(spawn_stdin_channel());
+    match emu.restore_snapshot_bytes(&snap_bytes, args.disk.as_deref()) {
+        Ok(info) => eprintln!(
+            "rv64-emu: restored snapshot: {} harts, {} bytes of RAM, {} instructions at save{}",
+            info.harts,
+            info.ram_size,
+            info.steps_at_save,
+            info.disk_path
+                .as_deref()
+                .map_or(String::new(), |p| format!(", disk {p}"))
+        ),
+        Err(e) => {
+            eprintln!("rv64-emu: cannot restore snapshot {path}: {e}");
+            return ExitCode::from(1);
+        }
+    }
+    emu.set_uart_echo(true);
+    if args.parallel {
+        emu.set_parallel(true);
+    }
+    let opts = SystemRunOptions {
+        max_steps: args.max_instructions,
+        trace: args.trace,
+    };
+    let result = match args.gdb_port {
+        // The stub starts detached and re-listens fresh: the
+        // snapshot carries no GDB state (see snapshot.rs).
+        Some(port) => emu.run_gdb(opts, port),
+        None => emu.run(opts),
+    };
+    finish_system_run(args, &emu, result)
+}
+
+/// System mode: boot a bare-metal ELF (`--system`) or a Linux
+/// kernel (`--kernel`) on the full machine. Guest UART output goes
+/// to this process's stdout. Exit code: the guest's halt code
+/// (EBREAK convention), 124 on an exhausted step budget, 1 on a
+/// guest failure or load error.
+fn run_system(args: &Args, bytes: &[u8]) -> ExitCode {
+    if let Some(path) = &args.snapshot_load {
+        return run_system_restore(args, path);
+    }
+    let mut emu = SystemEmulator::with_default_ram_harts(args.smp);
+    // Disk image for virtio-blk (slot 0), if one was given.
+    if let Some(path) = &args.disk {
+        match read_disk(path) {
+            Ok(image) => emu.load_disk(image),
+            Err(code) => return code,
+        }
+        emu.set_disk_path(path.clone());
+    }
+    emu.set_stdin_receiver(spawn_stdin_channel());
     if args.system {
         if let Err(e) = emu.load_elf(bytes) {
             eprintln!("rv64-emu: cannot load {}: {e}", args.program);
@@ -457,6 +686,9 @@ fn run_system(args: &Args, bytes: &[u8]) -> ExitCode {
     if args.parallel {
         emu.set_parallel(true);
     }
+    if let (Some(at), Some(save)) = (args.snapshot_at, &args.snapshot_save) {
+        emu.set_snapshot_checkpoint(at, save.clone());
+    }
     let opts = SystemRunOptions {
         max_steps: args.max_instructions,
         trace: args.trace,
@@ -465,61 +697,7 @@ fn run_system(args: &Args, bytes: &[u8]) -> ExitCode {
         Some(port) => emu.run_gdb(opts, port),
         None => emu.run(opts),
     };
-    if args.stats {
-        let s = emu.perf_stats();
-        eprintln!(
-            "rv64-emu: stats instret={} decode_calls={} translate_calls={} translate_walks={} (translate/instr {:.2}, decode/instr {:.2}, walk/instr {:.2})",
-            s.instret,
-            s.decode_calls,
-            s.translate_calls,
-            s.translate_walks,
-            s.translate_calls as f64 / s.instret.max(1) as f64,
-            s.decode_calls as f64 / s.instret.max(1) as f64,
-            s.translate_walks as f64 / s.instret.max(1) as f64,
-        );
-    }
-    // Multi-hart runs report every hart's pc (a single pc hides
-    // which hart failed); single-hart runs keep the old format.
-    let pcs = if args.smp > 1 {
-        format!("hart pcs {:?}", emu.hart_pcs())
-    } else {
-        format!("pc {:#x}", emu.cpu.pc)
-    };
-    let dump = |emu: &SystemEmulator| {
-        if args.smp > 1 {
-            emu.dump_all_regs();
-        } else {
-            emu.dump_regs();
-        }
-    };
-    match result.outcome {
-        SystemOutcome::Halted(code) => {
-            if args.dump_regs {
-                dump(&emu);
-            }
-            ExitCode::from(code as u8)
-        }
-        SystemOutcome::MaxSteps => {
-            eprintln!(
-                "rv64-emu: step budget exhausted ({} instructions) at {pcs}",
-                result.steps
-            );
-            if args.dump_regs {
-                dump(&emu);
-            }
-            ExitCode::from(124)
-        }
-        SystemOutcome::Failed(msg) => {
-            eprintln!(
-                "rv64-emu: guest failed: {msg} at {pcs} after {} steps",
-                result.steps
-            );
-            if args.dump_regs {
-                dump(&emu);
-            }
-            ExitCode::from(1)
-        }
-    }
+    finish_system_run(args, &emu, result)
 }
 
 fn main() -> ExitCode {
@@ -533,11 +711,17 @@ fn main() -> ExitCode {
         }
     };
 
-    let bytes = match std::fs::read(&args.program) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("rv64-emu: cannot read {}: {e}", args.program);
-            return ExitCode::from(1);
+    // A snapshot restore needs no program file (there is no
+    // kernel to load); every other mode reads it up front.
+    let bytes = if args.snapshot_load.is_some() {
+        Vec::new()
+    } else {
+        match std::fs::read(&args.program) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("rv64-emu: cannot read {}: {e}", args.program);
+                return ExitCode::from(1);
+            }
         }
     };
 
@@ -562,7 +746,9 @@ fn main() -> ExitCode {
 
     // System mode branches off here: no user-mode emulator, no
     // differential comparison (the guest's UART is its stdout).
-    if args.system || args.kernel {
+    // A snapshot restore is a system-mode run too (it rebuilds
+    // the machine from the file instead of booting a kernel).
+    if args.system || args.kernel || args.snapshot_load.is_some() {
         if differential {
             eprintln!("rv64-emu: --expect-* (differential mode) is user-mode only");
             return ExitCode::from(2);
@@ -641,6 +827,76 @@ mod tests {
 
     fn parse(argv: &[&str]) -> Result<Args, String> {
         parse_args(&argv.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn snapshot_options_parse() {
+        let args = parse(&[
+            "--kernel",
+            "--snapshot-at",
+            "1000000",
+            "--snapshot-save",
+            "snap.bin",
+            "kernel",
+        ])
+        .unwrap();
+        assert_eq!(args.snapshot_at, Some(1_000_000));
+        assert_eq!(args.snapshot_save.as_deref(), Some("snap.bin"));
+        let args = parse(&["--snapshot-load", "snap.bin"]).unwrap();
+        assert_eq!(args.snapshot_load.as_deref(), Some("snap.bin"));
+        assert!(args.program.is_empty());
+        // --snapshot-at needs --snapshot-save, and vice versa.
+        assert!(parse(&["--kernel", "--snapshot-at", "10", "kernel"]).is_err());
+        assert!(parse(&["--kernel", "--snapshot-save", "s", "kernel"]).is_err());
+        assert!(parse(&[
+            "--kernel",
+            "--snapshot-at",
+            "x",
+            "--snapshot-save",
+            "s",
+            "kernel"
+        ])
+        .is_err());
+        // --snapshot-at and --snapshot-load conflict; --snapshot-at
+        // needs system mode and refuses --parallel / --gdb-port.
+        assert!(parse(&[
+            "--kernel",
+            "--snapshot-at",
+            "10",
+            "--snapshot-save",
+            "s",
+            "--snapshot-load",
+            "s2",
+            "kernel"
+        ])
+        .is_err());
+        assert!(parse(&["--snapshot-at", "10", "--snapshot-save", "s", "prog"]).is_err());
+        assert!(parse(&[
+            "--kernel",
+            "--parallel",
+            "--snapshot-at",
+            "10",
+            "--snapshot-save",
+            "s",
+            "kernel"
+        ])
+        .is_err());
+        assert!(parse(&[
+            "--kernel",
+            "--gdb-port",
+            "1234",
+            "--snapshot-at",
+            "10",
+            "--snapshot-save",
+            "s",
+            "kernel"
+        ])
+        .is_err());
+        // --snapshot-load takes no boot flags and no program.
+        assert!(parse(&["--kernel", "--snapshot-load", "s", "kernel"]).is_err());
+        assert!(parse(&["--snapshot-load", "s", "--disk", "d.img"]).is_ok());
+        // --gdb-port is fine with --snapshot-load (stub re-listens).
+        assert!(parse(&["--snapshot-load", "s", "--gdb-port", "1234"]).is_ok());
     }
 
     #[test]

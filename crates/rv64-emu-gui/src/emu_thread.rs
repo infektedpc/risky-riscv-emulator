@@ -324,6 +324,9 @@ impl Loaded {
                     SystemOutcome::Halted(code) => Some((Some(code), format!("halted ({code})"))),
                     SystemOutcome::Failed(msg) => Some((None, format!("failed: {msg}"))),
                     SystemOutcome::MaxSteps => None,
+                    // The GUI never arms a snapshot checkpoint, so
+                    // this cannot happen; treat it as still running.
+                    SystemOutcome::Snapshotted => None,
                 }
             }
         }

@@ -87,6 +87,31 @@ impl Clint {
         }
     }
 
+    /// Snapshot state: the MSIP bitmask plus one MTIMECMP per hart.
+    /// (`mtime` itself is derived by the bus from the retired-step
+    /// counters — see [`crate::bus::SharedBus::mtime`] — so it is
+    /// snapshotted with the step counters, not here.)
+    pub fn snapshot_state(&self) -> (u32, Vec<u64>) {
+        (
+            self.msip.load(Ordering::Relaxed),
+            self.mtimecmp
+                .iter()
+                .map(|c| c.load(Ordering::Relaxed))
+                .collect(),
+        )
+    }
+
+    /// Restore state previously taken with [`Clint::snapshot_state`].
+    /// Entries past this CLINT's hart count are ignored.
+    pub fn restore_state(&self, msip_bits: u32, mtimecmp: &[u64]) {
+        self.msip.store(msip_bits, Ordering::Relaxed);
+        for (i, v) in mtimecmp.iter().enumerate() {
+            if let Some(c) = self.mtimecmp.get(i) {
+                c.store(*v, Ordering::Relaxed);
+            }
+        }
+    }
+
     /// Clear every hart's MSIP bit (test helper).
     pub fn clear_all_msip(&self) {
         self.msip.store(0, Ordering::Relaxed);

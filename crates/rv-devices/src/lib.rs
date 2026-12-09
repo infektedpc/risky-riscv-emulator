@@ -27,6 +27,7 @@ pub mod fb;
 pub mod gdb;
 pub mod plic;
 pub mod sbi;
+pub mod snapshot;
 pub mod system;
 pub mod uart;
 pub mod virtio;
@@ -37,8 +38,10 @@ pub use fb::{FbFormat, Framebuffer};
 pub use gdb::{GdbServer, GdbTarget, GDB_REG_COUNT, GDB_REG_FCSR, GDB_REG_PC};
 pub use plic::Plic;
 pub use sbi::{handle_sbi, SystemCpu};
+pub use snapshot::{SnapshotError, SnapshotHeader};
 pub use system::{
-    LoadError, LoadInfo, Segment, SystemEmulator, SystemOutcome, SystemRunOptions, SystemRunResult,
+    LoadError, LoadInfo, Segment, SnapshotInfo, SystemEmulator, SystemOutcome, SystemRunOptions,
+    SystemRunResult,
 };
 pub use uart::Uart;
 pub use virtio::{InputEvent, VirtioDeviceKind, VirtioMmio};

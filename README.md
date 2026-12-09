@@ -67,6 +67,31 @@ Linux kernel boot (bootargs baked into the DTB at load time):
   --disk riscv_rootfs.img --max-instructions 2000000000 vmlinux
 ```
 
+Snapshots / checkpoints: save the full machine state mid-boot
+and resume it later in a fresh process. `--snapshot-at N`
+saves after N retired instructions and stops (exit 0);
+`--snapshot-load` restores instead of booting a kernel. The
+disk image is referenced by path, not embedded — restore with
+the same `--disk` file. The GDB stub is not part of a snapshot:
+restoring with `--gdb-port` re-listens fresh, detached.
+
+```bash
+./target/release/rv64-emu --kernel --disk disk-riscv.img \
+  --max-instructions 2000000000 --snapshot-at 100000000 \
+  --snapshot-save snap.bin rustos-kernel
+./target/release/rv64-emu --snapshot-load snap.bin \
+  --disk disk-riscv.img --max-instructions 1899999999
+```
+
+Snapshots are local test artifacts (never pushed). Format:
+`RV64SNAP` magic + version 1 header, payload, FNV-1a
+checksum; a version mismatch or corrupt file fails loudly
+instead of misloading. See `crates/rv-devices/src/snapshot.rs`.
+
+GDB remote stub (Stage 1): `--gdb-port PORT` listens on
+127.0.0.1 for a GDB client; the run starts stopped and the
+client drives continue / step / breakpoints.
+
 GUI:
 
 ```bash
@@ -90,5 +115,11 @@ cargo test --workspace
   don't expect more from threads on boot workloads.
 - Speed work in progress: software TLB for Sv39 + decode cache
   (see `DESIGN.md` and the research notes).
-- Gaps vs the field: no JIT, no GDB stub, no snapshots, no
-  virtio-net, no V/B/H, no Sv48.
+- Snapshots / checkpoints (Stage 2): full CPU + RAM + device
+  state to a versioned file (`--snapshot-at` /
+  `--snapshot-save` / `--snapshot-load`); the TLB and decode
+  cache are dropped on restore and rebuild from the restored
+  RAM and page tables; the disk is referenced by path.
+- Gaps vs the field: no JIT, no snapshots of the GDB stub
+  itself (it re-listens fresh on restore), no virtio-net, no
+  V/B/H, no Sv48.

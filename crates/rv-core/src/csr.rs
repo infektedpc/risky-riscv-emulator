@@ -216,6 +216,23 @@ impl CsrFile {
         self.regs[csr as usize]
     }
 
+    /// The whole raw register array, for snapshots: the stored
+    /// values are already masked (see [`CsrFile::write`]), so
+    /// restoring them verbatim with [`CsrFile::restore_raw_regs`]
+    /// reproduces the file exactly, including the masked views
+    /// (`sstatus`/`sie`/`sip`/`fcsr` read back through the same
+    /// masks). Counter CSRs (`cycle`/`time`/`instret`) read live
+    /// values, so their stored slots are inert.
+    pub fn raw_regs(&self) -> [u64; 4096] {
+        self.regs
+    }
+
+    /// Restore a whole raw register array previously taken with
+    /// [`CsrFile::raw_regs`] (snapshot restore only).
+    pub fn restore_raw_regs(&mut self, regs: [u64; 4096]) {
+        self.regs = regs;
+    }
+
     /// Raw array write, for CPU reset / handoff setup only.
     pub fn raw_write(&mut self, csr: u16, value: u64) {
         self.regs[csr as usize] = value;

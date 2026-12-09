@@ -110,7 +110,7 @@ pub const fn legacy_used_offset(queue_size: u16) -> usize {
 }
 
 /// A single split virtqueue (host side).
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct VirtQueue {
     pub num: u16,
     pub ready: bool,
@@ -540,7 +540,7 @@ pub const VIRTIO_GPU_RESP_OK_NODATA: u32 = 0x1100;
 pub const VIRTIO_GPU_RESP_OK_DISPLAY_INFO: u32 = 0x1101;
 pub const VIRTIO_GPU_RESP_ERR_UNSPEC: u32 = 0x1200;
 
-#[derive(Default, Clone)]
+#[derive(Debug, Default, Clone)]
 pub struct GpuResource {
     pub width: u32,
     pub height: u32,
