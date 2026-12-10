@@ -1,35 +1,56 @@
 //! Minimal Platform-Level Interrupt Controller (PLIC).
 //!
 //! Ported from the proven core's `memory.rs` (`Plic`). QEMU `virt`
-//! IRQ numbering: UART0 = 10, virtio slots = 1..3. Priorities,
-//! pending, enables, threshold, claim/complete for the M and S
-//! contexts of every hart: context `2*hart + 0` is M, `2*hart + 1`
-//! is S (the real PLIC's layout, as QEMU `virt` presents it and
-//! the RustOS kernel driver programs it — see
+//! IRQ numbering: UART0 = 10, virtio slots = 1..5, PCI INTA-D =
+//! 32..35 (`PCIE_IRQ` in QEMU's `virt.h`, `VIRT_IRQCHIP_NUM_SOURCES`
+//! = 96). Priorities, pending, enables, threshold, claim/complete
+//! for the M and S contexts of every hart: context `2*hart + 0` is
+//! M, `2*hart + 1` is S (the real PLIC's layout, as QEMU `virt`
+//! presents it and the RustOS kernel driver programs it — see
 //! `rustos-kernel/.../riscv64/plic.rs`). Sources wired so far: the
 //! UART raises IRQ 10 while its input FIFO is non-empty (so a
-//! Linux guest's 8250 driver gets receive interrupts). Virtio IRQs
-//! are not yet wired; guests poll the used ring instead.
+//! Linux guest's 8250 driver gets receive interrupts), and the
+//! virtio-MMIO slots raise their lines on queue completion (see
+//! `SharedBus::process_virtio_locked`); PCI devices raise
+//! 32/33 on completion (see [`crate::pci`]).
 //!
 //! Register layout (the real PLIC's): priorities at `0x0000 +
-//! 4*irq`, pending at `0x1000`, enable bits for context `C` at
-//! `0x2000 + 0x80*C` (one 32-bit word per context), threshold at
-//! `0x200000 + 0x1000*C`, claim/complete at `0x200004 + 0x1000*C`.
-//! The old code put the two enables at adjacent words
-//! (`0x2000`/`0x2004`), so the kernel's write to hart 0's S-mode
-//! enable (`0x2080`) was silently dropped and no external
-//! interrupt could ever fire — the UART RX IRQ, and with it all
-//! typed input, was dead (Bug F, Round 8).
+//! 4*irq` (96 sources, so up to `0x017c`), pending at `0x1000`
+//! (three words: sources 1..32, 33..64, 65..95), enable bits for
+//! context `C` at `0x2000 + 0x80*C` (three 32-bit words per
+//! context: word `w` holds sources `32*w+1 .. 32*w+32`),
+//! threshold at `0x200000 + 0x1000*C`, claim/complete at
+//! `0x200004 + 0x1000*C`. The old code put the two enables at
+//! adjacent words (`0x2000`/`0x2004`), so the kernel's write to
+//! hart 0's S-mode enable (`0x2080`) was silently dropped and no
+//! external interrupt could ever fire — the UART RX IRQ, and with
+//! it all typed input, was dead (Bug F, Round 8). The pre-PCI
+//! code also modelled only 31 sources with one enable word per
+//! context, so `0x2004` was not a real register at all; with 96
+//! sources it is enable word 1 for context 0, and the old test
+//! asserting it does nothing is updated accordingly (see the
+//! `pci_irq_32_claims_through_enable_word_1` test).
 
-#[derive(Default)]
+/// Number of interrupt sources the PLIC models (1..95 usable;
+/// source 0 is never an interrupt, as on real hardware). Matches
+/// QEMU `virt` (`VIRT_IRQCHIP_NUM_SOURCES` = 96).
+pub const PLIC_NUM_SOURCES: usize = 96;
+
 pub struct Plic {
-    pub priorities: [u32; 32],
-    pub pending: u32,
-    /// Enable bits, one word per context (context `2*hart + 0` =
-    /// M, `2*hart + 1` = S).
-    pub enable: Vec<u32>,
+    pub priorities: [u32; PLIC_NUM_SOURCES],
+    pub pending: u128,
+    /// Enable bits, three words per context (context `2*hart + 0`
+    /// = M, `2*hart + 1` = S). Word `w` of a context holds
+    /// sources `32*w+1 .. 32*w+32`.
+    pub enable: Vec<[u32; 3]>,
     /// Priority threshold, one per context.
     pub threshold: Vec<u32>,
+}
+
+impl Default for Plic {
+    fn default() -> Self {
+        Self::with_harts(1)
+    }
 }
 
 impl Plic {
@@ -41,9 +62,9 @@ impl Plic {
     pub fn with_harts(harts: usize) -> Self {
         let contexts = harts.max(1) * 2;
         Self {
-            priorities: [0; 32],
+            priorities: [0; PLIC_NUM_SOURCES],
             pending: 0,
-            enable: vec![0; contexts],
+            enable: vec![[0; 3]; contexts],
             threshold: vec![0; contexts],
         }
     }
@@ -58,13 +79,21 @@ impl Plic {
         hart * 2 + mode
     }
 
-    /// Set or clear a pending bit for an interrupt source (1..31).
+    /// Enabled sources for `context` as a 96-bit mask.
+    fn enabled_mask(&self, context: usize) -> u128 {
+        let Some(words) = self.enable.get(context) else {
+            return 0;
+        };
+        (words[0] as u128) | ((words[1] as u128) << 32) | ((words[2] as u128) << 64)
+    }
+
+    /// Set or clear a pending bit for an interrupt source (1..95).
     pub fn set_pending(&mut self, source: u32, pending: bool) {
-        if (1..32).contains(&source) {
+        if (1..PLIC_NUM_SOURCES as u32).contains(&source) {
             if pending {
-                self.pending |= 1 << source;
+                self.pending |= 1u128 << source;
             } else {
-                self.pending &= !(1 << source);
+                self.pending &= !(1u128 << source);
             }
         }
     }
@@ -73,13 +102,13 @@ impl Plic {
     /// (0 = M hart 0, 1 = S hart 0, 2 = M hart 1, ...)? Used to
     /// raise MEIP/SEIP on the owning hart.
     pub fn irq_pending(&self, context: usize) -> bool {
-        let enabled = self.pending & self.enable.get(context).copied().unwrap_or(0);
+        let enabled = self.pending & self.enabled_mask(context);
         if enabled == 0 {
             return false;
         }
         let threshold = self.threshold.get(context).copied().unwrap_or(0);
-        (1..32).any(|src| {
-            enabled & (1 << src) != 0
+        (1..PLIC_NUM_SOURCES as u32).any(|src| {
+            enabled & (1u128 << src) != 0
                 && self.priorities.get(src as usize).copied().unwrap_or(0) > threshold
         })
     }
@@ -88,13 +117,13 @@ impl Plic {
     /// source for `context`. Claiming clears its pending bit (the
     /// source re-arms itself when new data arrives).
     pub fn claim(&mut self, context: usize) -> u32 {
-        let enabled = self.pending & self.enable.get(context).copied().unwrap_or(0);
+        let enabled = self.pending & self.enabled_mask(context);
         let threshold = self.threshold.get(context).copied().unwrap_or(0);
-        for src in 1..32 {
-            if enabled & (1 << src) != 0
+        for src in 1..PLIC_NUM_SOURCES as u32 {
+            if enabled & (1u128 << src) != 0
                 && self.priorities.get(src as usize).copied().unwrap_or(0) > threshold
             {
-                self.pending &= !(1 << src);
+                self.pending &= !(1u128 << src);
                 return src;
             }
         }
@@ -105,27 +134,35 @@ impl Plic {
     /// claims (and clears) the pending source — a state mutation
     /// the bus tracks via its PLIC generation counter.
     pub fn is_claim_offset(offset: u64) -> bool {
-        matches!(Self::context_at(offset), Some((_, 4)))
+        matches!(Self::context_at(offset), Some((_, 4, _)))
     }
 
     /// Decode a per-context register `offset` to (context id,
-    /// kind): kind 0 = enable/threshold register, 4 = claim/
-    /// complete register. None when the offset is not a
-    /// per-context register.
-    fn context_at(offset: u64) -> Option<(usize, u64)> {
-        // Enable: 0x2000 + 0x80*C.
-        if (0x2000..0x2000 + 0x80 * 256).contains(&offset) && (offset - 0x2000).is_multiple_of(0x80)
-        {
-            return Some((((offset - 0x2000) / 0x80) as usize, 0));
+    /// kind, word): kind 0 = enable/threshold register, 4 =
+    /// claim/complete register; `word` is the enable word
+    /// (0..3) for enable registers and 0 otherwise. None when
+    /// the offset is not a per-context register.
+    fn context_at(offset: u64) -> Option<(usize, u64, usize)> {
+        // Enable: 0x2000 + 0x80*C + 4*w, w = 0, 1, 2.
+        if (0x2000..0x2000 + 0x80 * 256).contains(&offset) {
+            let rel = offset - 0x2000;
+            if rel.is_multiple_of(4) {
+                let ctx = (rel / 0x80) as usize;
+                let word = ((rel % 0x80) / 4) as usize;
+                if word < 3 {
+                    return Some((ctx, 0, word));
+                }
+            }
+            return None;
         }
         // Threshold: 0x200000 + 0x1000*C; claim: +4.
         if (0x200000..0x200000 + 0x1000 * 256).contains(&offset) {
             let rel = offset - 0x200000;
             if rel.is_multiple_of(0x1000) {
-                return Some(((rel / 0x1000) as usize, 0));
+                return Some(((rel / 0x1000) as usize, 0, 0));
             }
             if rel % 0x1000 == 4 {
-                return Some(((rel / 0x1000) as usize, 4));
+                return Some(((rel / 0x1000) as usize, 4, 0));
             }
         }
         None
@@ -133,23 +170,26 @@ impl Plic {
 
     pub fn read(&mut self, offset: u64) -> u32 {
         match offset {
-            0x0000..=0x007c => {
+            0x0000..=0x017c => {
                 let idx = (offset / 4) as usize;
                 self.priorities.get(idx).copied().unwrap_or(0)
             }
-            0x1000 => self.pending,
+            0x1000 | 0x1004 | 0x1008 => {
+                let word = ((offset - 0x1000) / 4) as u32;
+                ((self.pending >> (32 * word)) & 0xffff_ffff) as u32
+            }
             _ => match Self::context_at(offset) {
-                // Enable window (0x2000 + 0x80*C) and threshold
-                // window (0x200000 + 0x1000*C) both decode to kind
-                // 0; the address tells them apart.
-                Some((ctx, 0)) => {
+                // Enable window (0x2000 + 0x80*C + 4*w) and
+                // threshold window (0x200000 + 0x1000*C) both
+                // decode to kind 0; the address tells them apart.
+                Some((ctx, 0, word)) => {
                     if offset < 0x10000 {
-                        self.enable.get(ctx).copied().unwrap_or(0)
+                        self.enable.get(ctx).copied().unwrap_or([0; 3])[word]
                     } else {
                         self.threshold.get(ctx).copied().unwrap_or(0)
                     }
                 }
-                Some((ctx, 4)) => self.claim(ctx),
+                Some((ctx, 4, _)) => self.claim(ctx),
                 _ => 0,
             },
         }
@@ -157,25 +197,25 @@ impl Plic {
 
     pub fn write(&mut self, offset: u64, value: u32) {
         match offset {
-            0x0000..=0x007c => {
+            0x0000..=0x017c => {
                 let idx = (offset / 4) as usize;
                 if idx < self.priorities.len() {
                     self.priorities[idx] = value & 0x7;
                 }
             }
             _ => match Self::context_at(offset) {
-                Some((ctx, 0)) => {
+                Some((ctx, 0, word)) => {
                     if offset < 0x10000 {
-                        // Enable bits for context `ctx`.
+                        // Enable bits for context `ctx`, word `word`.
                         if let Some(e) = self.enable.get_mut(ctx) {
-                            *e = value;
+                            e[word] = value;
                         }
                     } else if let Some(t) = self.threshold.get_mut(ctx) {
                         *t = value & 0x7;
                     }
                 }
                 // claim/complete writes are accepted and ignored.
-                Some((_, 4)) => {}
+                Some((_, 4, _)) => {}
                 _ => {}
             },
         }
@@ -248,14 +288,20 @@ mod tests {
         assert!(!p.irq_pending(1));
         // The M context was never enabled: it sees nothing.
         assert!(!p.irq_pending(0));
-        // And a write to the old (wrong) S-enable offset must
-        // not enable anything.
+        // 0x2004 is enable word 1 for context 0 (sources
+        // 33..64), not the S context: a write there with bit 10
+        // enables source 42, not source 10, so source 10 stays
+        // unclaimed — but source 42 does become visible.
         let mut q = Plic::new();
         q.write(0x28, 1);
-        q.write(0x2004, 1 << 10); // not a real enable register
+        q.write(0xa8, 1); // priority[42] = 1 (offset 42*4)
+        q.write(0x2004, 1 << 10); // enable word 1, bit 10 = source 42 (32+10)
         q.set_pending(10, true);
         assert!(!q.irq_pending(1));
         assert!(!q.irq_pending(0));
+        q.set_pending(42, true);
+        assert!(q.irq_pending(0));
+        assert_eq!(q.claim(0), 42);
     }
 
     #[test]
@@ -268,10 +314,17 @@ mod tests {
         assert_eq!(p.read(0x28), 7);
         p.set_pending(10, true);
         assert_eq!(p.read(0x1000), 1 << 10);
-        // Source 0 and 32 are never pending.
+        // Source 0 and 96 are never pending (96 is past the
+        // 95 sources); source 32 is a real source now (PCI
+        // INTA) and reads back in pending word 1.
         p.set_pending(0, true);
+        p.set_pending(96, true);
+        assert_eq!(p.read(0x1000), 1 << 10);
         p.set_pending(32, true);
         assert_eq!(p.read(0x1000), 1 << 10);
+        assert_eq!(p.read(0x1004), 1);
+        p.set_pending(32, false);
+        assert_eq!(p.read(0x1004), 0);
     }
 
     #[test]
@@ -324,5 +377,30 @@ mod tests {
         // Claim window for context 7: 0x200004 + 0x1000*7.
         assert_eq!(p.read(0x200004 + 0x1000 * s3 as u64), 10);
         assert_eq!(p.read(0x200004 + 0x1000 * s3 as u64), 0);
+    }
+
+    #[test]
+    fn pci_irq_32_claims_through_enable_word_1() {
+        // PCI INTA (QEMU virt IRQ 32) lives in enable word 1:
+        // source 32 is word 1 bit 0. A guest enables it at
+        // 0x2000 + 4 (context 0, word 1), not at 0x2000.
+        let mut p = Plic::new();
+        p.write(0x80, 1); // priority[32] = 1 (0x20 * 4)
+        p.write(0x2004, 1); // M context enable word 1: source 32
+        p.write(0x200000, 0); // M threshold 0
+        p.set_pending(32, true);
+        assert!(p.irq_pending(0));
+        assert!(!p.irq_pending(1));
+        assert_eq!(p.claim(0), 32);
+        assert!(!p.irq_pending(0));
+        // And the same source at the S context, via its own
+        // word-1 enable at 0x2084.
+        p.write(0x2084, 1);
+        p.write(0x201000, 0); // S threshold 0
+        p.set_pending(33, true); // source 33: word 1 bit 1 — not enabled
+        assert!(!p.irq_pending(1));
+        p.set_pending(32, true);
+        assert!(p.irq_pending(1));
+        assert_eq!(p.claim(1), 32);
     }
 }

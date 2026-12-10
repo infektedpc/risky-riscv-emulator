@@ -117,6 +117,10 @@ pub fn build_elf(entry: u64, segments: &[SegmentSpec]) -> Vec<u8> {
 pub const A0: u32 = 10;
 pub const A1: u32 = 11;
 pub const A2: u32 = 12;
+pub const A3: u32 = 13;
+pub const A4: u32 = 14;
+pub const A5: u32 = 15;
+pub const A6: u32 = 16;
 pub const A7: u32 = 17;
 
 /// `auipc rd, imm20` — `rd = pc + sext(imm20) << 12`.
@@ -1107,6 +1111,218 @@ pub fn a_amo_prog() -> CorpusProgram {
     CorpusProgram::ok(p.to_elf(), expected, 0)
 }
 
+// --- (b) B: Zba/Zbb/Zbs/Zicond ---
+
+/// B: Zba (sh1/2/3add, add.uw, slli.uw), Zbb (clz/ctz/cpop,
+/// rol/ror, min/max/minu/maxu, andn/orn/xnor, sext.b/sext.h,
+/// zext.h, orc.b, rev8), Zbs (bset/bclr/bext/binv + immediate
+/// forms, including shamt >= 32), Zicond (czero.eqz/nez).
+/// Results are 36 `u64`s at data offset 0x100. Expectations
+/// are computed in plain Rust from the same input literals —
+/// not from the CPU under test. (Stage 2: the riscv-tests
+/// suite covers these too, but the corpus runs in `cargo test`
+/// with no toolchain or suite download.)
+pub fn b_prog() -> CorpusProgram {
+    let data = vec![0u8; 0x100];
+    let mut p = GuestProgram::new(data, 0x100);
+    p.set_data_ptr();
+    p.set_result_ptr();
+    // Inputs: a = 0x8000_0000_0000_0001, b = 1, c = -5, d = 3,
+    // e = 0xffff_ffff, f = 1.
+    p.extend32(&li64(A0, T2, 0x8000_0000_0000_0001));
+    p.extend32(&li64(A1, T2, 1));
+    p.extend32(&li64(A2, T2, (-5i64) as u64));
+    p.extend32(&li64(A3, T2, 3));
+    p.extend32(&li64(A4, T2, 0xffff_ffff));
+    p.extend32(&li64(A5, T2, 1));
+    // A helper: run one op into T0 and store it at the next
+    // result slot. (Written out longhand below so each line
+    // reads as the instruction it is.)
+    let mut off = 0i32;
+    macro_rules! res {
+        ($w:expr) => {{
+            p.push32($w);
+            p.push32(sd(T0, S1, off));
+            off += 8;
+        }};
+    }
+    res!(r_type(0x10, A1, A0, 2, T0, 0x33)); // sh1add
+    res!(r_type(0x10, A1, A0, 4, T0, 0x33)); // sh2add
+    res!(r_type(0x10, A1, A0, 6, T0, 0x33)); // sh3add
+    res!(r_type(0x04, A5, A4, 0, T0, 0x3b)); // add.uw
+    res!(i_type(0x85, A4, 1, T0, 0x1b)); // slli.uw x10, x6, 5
+    res!(i_type(0x600, A0, 1, T0, 0x13)); // clz
+    res!(i_type(0x601, A0, 1, T0, 0x13)); // ctz
+    res!(i_type(0x602, A0, 1, T0, 0x13)); // cpop
+    res!(r_type(0x30, A1, A0, 1, T0, 0x33)); // rol
+    res!(r_type(0x30, A1, A0, 5, T0, 0x33)); // ror
+    res!(r_type(0x05, A3, A2, 4, T0, 0x33)); // min
+    res!(r_type(0x05, A3, A2, 6, T0, 0x33)); // max
+    res!(r_type(0x05, A3, A2, 5, T0, 0x33)); // minu
+    res!(r_type(0x05, A3, A2, 7, T0, 0x33)); // maxu
+    res!(r_type(0x20, A3, A2, 7, T0, 0x33)); // andn
+    res!(r_type(0x20, A3, A2, 6, T0, 0x33)); // orn
+    res!(r_type(0x20, A3, A2, 4, T0, 0x33)); // xnor
+                                             // Bit ops on x = 0b1010, bit index 2.
+    p.push32(addi(A6, 0, 0b1010));
+    p.push32(addi(A7, 0, 2));
+    res!(r_type(0x14, A7, A6, 1, T0, 0x33)); // bset
+    res!(r_type(0x24, A7, A6, 1, T0, 0x33)); // bclr
+    res!(r_type(0x24, A7, A6, 5, T0, 0x33)); // bext
+    res!(r_type(0x34, A7, A6, 1, T0, 0x33)); // binv
+    res!(i_type(0x285, A6, 1, T0, 0x13)); // bseti 5
+    res!(i_type(0x481, A6, 1, T0, 0x13)); // bclri 1
+    res!(i_type(0x683, A6, 1, T0, 0x13)); // binvi 3
+    res!(i_type(0x483, A6, 5, T0, 0x13)); // bexti 3
+    res!(i_type(0x628, A6, 5, T0, 0x13)); // rori 40
+    res!(i_type(0x2bf, A6, 1, T0, 0x13)); // bseti 63
+                                          // czero.eqz zeroes when the condition (rs2) is 0, else
+                                          // returns rs1; czero.nez zeroes when it is nonzero, else
+                                          // returns rs1. Exercise both branches.
+    p.push32(addi(A7, 0, 0));
+    res!(r_type(0x07, A7, A6, 5, T0, 0x33)); // czero.eqz, cond 0
+    res!(r_type(0x07, A7, A6, 7, T0, 0x33)); // czero.nez, cond 0
+    p.push32(addi(A7, 0, 2));
+    res!(r_type(0x07, A7, A6, 5, T0, 0x33)); // czero.eqz, cond 2
+    res!(r_type(0x07, A7, A6, 7, T0, 0x33)); // czero.nez, cond 2
+                                             // Unary ops: reload A6 each time.
+    p.extend32(&li64(A6, T2, 0x80));
+    res!(i_type(0x604, A6, 1, T0, 0x13)); // sext.b
+    p.extend32(&li64(A6, T2, 0x8000));
+    res!(i_type(0x605, A6, 1, T0, 0x13)); // sext.h
+    p.extend32(&li64(A6, T2, 0x1234_5678));
+    res!(r_type(0x04, 0, A6, 4, T0, 0x3b)); // zext.h
+    p.extend32(&li64(A6, T2, 0x0102_0304_0506_0708));
+    res!(i_type(0x287, A6, 5, T0, 0x13)); // orc.b
+    res!(i_type(0x6b8, A6, 5, T0, 0x13)); // rev8
+    p.finish(0x100, off, 0);
+
+    let a: u64 = 0x8000_0000_0000_0001;
+    let c: u64 = (-5i64) as u64;
+    let d: u64 = 3;
+    let x: u64 = 0b1010;
+    let expected = u64s(&[
+        a.wrapping_shl(1).wrapping_add(1), // sh1add
+        a.wrapping_shl(2).wrapping_add(1), // sh2add
+        a.wrapping_shl(3).wrapping_add(1), // sh3add
+        0x1_0000_0000,                     // add.uw
+        0x001f_ffff_ffe0,                  // slli.uw
+        0,                                 // clz
+        0,                                 // ctz
+        2,                                 // cpop
+        a.rotate_left(1),                  // rol
+        a.rotate_right(1),                 // ror
+        c,                                 // min
+        d,                                 // max
+        d,                                 // minu
+        c,                                 // maxu
+        c & !d,                            // andn
+        c | !d,                            // orn
+        !(c ^ d),                          // xnor
+        x | 4,                             // bset bit 2
+        x & !4,                            // bclr bit 2
+        (x >> 2) & 1,                      // bext bit 2
+        x ^ 4,                             // binv bit 2
+        x | 32,                            // bseti 5
+        x & !2,                            // bclri 1
+        x ^ 8,                             // binvi 3
+        (x >> 3) & 1,                      // bexti 3
+        x.rotate_right(40),                // rori 40
+        x | (1 << 63),                     // bseti 63
+        0,                                 // czero.eqz, cond 0
+        x,                                 // czero.nez, cond 0
+        x,                                 // czero.eqz, cond 2
+        0,                                 // czero.nez, cond 2
+        0xffff_ffff_ffff_ff80,             // sext.b 0x80
+        0xffff_ffff_ffff_8000,             // sext.h 0x8000
+        0x5678,                            // zext.h 0x12345678
+        0xffff_ffff_ffff_ffff,             // orc.b
+        0x0807_0605_0403_0201,             // rev8
+    ]);
+    CorpusProgram::ok(p.to_elf(), expected, 0)
+}
+
+// --- (b2) Zacas: amocas.d / amocas.w / amocas.q ---
+
+/// Zacas: amocas.d (match + miss), amocas.w (match),
+/// amocas.q (match + miss). rd is the compare value in and
+/// the old value out; rs2 is the swap value. Results are 10
+/// `u64`s at data offset 0x100.
+pub fn zacas_prog() -> CorpusProgram {
+    let mut data = vec![0u8; 0x100];
+    data[0..8].copy_from_slice(&42u64.to_le_bytes());
+    data[8..12].copy_from_slice(&0x8000_0000u32.to_le_bytes());
+    data[16..24].copy_from_slice(&0x1111_1111_1111_1111u64.to_le_bytes());
+    data[24..32].copy_from_slice(&0x2222_2222_2222_2222u64.to_le_bytes());
+    let mut p = GuestProgram::new(data, 0x100);
+    p.set_data_ptr();
+    p.set_result_ptr();
+    let mut off = 0i32;
+    // amocas.d match: compare 42, swap 99 -> mem 99, rd 42.
+    p.extend32(&li64(A0, T2, 42));
+    p.extend32(&li64(A1, T2, 99));
+    p.push32(amo(5, 0, A1, S0, 3, A0)); // amocas.d a0, a1, (s0)
+    p.push32(sd(A0, S1, off));
+    off += 8;
+    // amocas.d miss: compare 42, mem is 99 -> rd 99, mem stays.
+    p.push32(amo(5, 0, A1, S0, 3, A0));
+    p.push32(sd(A0, S1, off));
+    off += 8;
+    p.push32(ld(T0, S0, 0));
+    p.push32(sd(T0, S1, off));
+    off += 8;
+    // amocas.w match: compare 0x80000000, swap 7 -> mem 7,
+    // rd = sext(0x80000000).
+    p.extend32(&li64(A0, T2, 0x8000_0000));
+    p.extend32(&li64(A1, T2, 7));
+    p.push32(addi(T1, S0, 8));
+    p.push32(amo(5, 0, A1, T1, 2, A0)); // amocas.w a0, a1, (s0+8)
+    p.push32(sd(A0, S1, off));
+    off += 8;
+    p.push32(lw(T0, S0, 8));
+    p.push32(sd(T0, S1, off));
+    off += 8;
+    // amocas.q match: compare pair (0x1111.., 0x2222..),
+    // swap pair (0x3333.., 0x4444..) at s0+16. The pair
+    // registers must be even: rd = a2/a3, rs2 = a4/a5.
+    p.extend32(&li64(A2, T2, 0x1111_1111_1111_1111));
+    p.extend32(&li64(A3, T2, 0x2222_2222_2222_2222));
+    p.extend32(&li64(A4, T2, 0x3333_3333_3333_3333));
+    p.extend32(&li64(A5, T2, 0x4444_4444_4444_4444));
+    p.push32(addi(T1, S0, 16));
+    p.push32(amo(5, 0, A4, T1, 4, A2)); // amocas.q a2, a4, (s0+16)
+    p.push32(sd(A2, S1, off));
+    off += 8;
+    p.push32(sd(A3, S1, off));
+    off += 8;
+    p.push32(ld(T0, S0, 16));
+    p.push32(sd(T0, S1, off));
+    off += 8;
+    p.push32(ld(T0, S0, 24));
+    p.push32(sd(T0, S1, off));
+    off += 8;
+    // amocas.q miss: compare pair is still (0x1111..,
+    // 0x2222..), mem is now the swap pair -> rd pair = old.
+    p.push32(amo(5, 0, A4, T1, 4, A2));
+    p.push32(sd(A2, S1, off));
+    off += 8;
+    p.finish(0x100, off, 0);
+
+    let expected = u64s(&[
+        42,                    // amocas.d match: old
+        99,                    // amocas.d miss: old
+        99,                    // cell after miss
+        0xffff_ffff_8000_0000, // amocas.w match: old, sext
+        7,                     // W cell after match
+        0x1111_1111_1111_1111, // amocas.q match: old low
+        0x2222_2222_2222_2222, // amocas.q match: old high
+        0x3333_3333_3333_3333, // Q cell low after match
+        0x4444_4444_4444_4444, // Q cell high after match
+        0x3333_3333_3333_3333, // amocas.q miss: old low
+    ]);
+    CorpusProgram::ok(p.to_elf(), expected, 0)
+}
+
 // --- (c) C: compressed branches/jumps, c.addi4spn, sp-relative loads ---
 
 /// C: c.addi4spn, c.li/c.addi/c.slli/c.srli/c.andi, CA arithmetic,
@@ -1320,41 +1536,42 @@ pub fn f_prog() -> CorpusProgram {
     p.push32(fop(0x70, 0, 7, 0, T2));
     p.push32(sd(T2, S1, 24));
     // Conversions with overflow: 1e30 -> i32::MAX, NaN -> i32::MAX,
-    // -1.0 unsigned -> u32::MAX (sign-extended).
+    // -1.0 unsigned -> 0 with NV (Stage 2: the old code saturated
+    // to u32::MAX, sign-extended).
     p.push32(flw(1, S0, 12));
-    p.push32(fop(0x20, 0, 1, 0, T2)); // fcvt.w.s
+    p.push32(fop(0x60, 0, 1, 0, T2)); // fcvt.w.s
     p.push32(sd(T2, S1, 32));
     p.push32(flw(1, S0, 16));
-    p.push32(fop(0x20, 0, 1, 0, T2));
+    p.push32(fop(0x60, 0, 1, 0, T2));
     p.push32(sd(T2, S1, 40));
     p.push32(flw(1, S0, 20));
-    p.push32(fop(0x20, 1, 1, 0, T2)); // fcvt.wu.s
+    p.push32(fop(0x60, 1, 1, 0, T2)); // fcvt.wu.s
     p.push32(sd(T2, S1, 48));
     // 3.5: RNE -> 4, RTZ -> 3.
     p.push32(flw(1, S0, 48));
-    p.push32(fop(0x20, 0, 1, 0, T2));
+    p.push32(fop(0x60, 0, 1, 0, T2));
     p.push32(sd(T2, S1, 56));
-    p.push32(fop(0x20, 0, 1, 1, T2)); // rm=RTZ
+    p.push32(fop(0x60, 0, 1, 1, T2)); // rm=RTZ
     p.push32(sd(T2, S1, 64));
     // FCLASS: -0 -> 8, +inf -> 128, -inf -> 1, +subnormal -> 32,
     // sNaN -> 256, qNaN -> 512.
     p.push32(flw(1, S0, 32));
-    p.push32(fop(0x70, 1, 1, 1, T2)); // fclass.s
+    p.push32(fop(0x70, 0, 1, 1, T2)); // fclass.s
     p.push32(sd(T2, S1, 72));
     p.push32(flw(1, S0, 36));
-    p.push32(fop(0x70, 1, 1, 1, T2));
+    p.push32(fop(0x70, 0, 1, 1, T2));
     p.push32(sd(T2, S1, 80));
     p.push32(flw(1, S0, 40));
-    p.push32(fop(0x70, 1, 1, 1, T2));
+    p.push32(fop(0x70, 0, 1, 1, T2));
     p.push32(sd(T2, S1, 88));
     p.push32(flw(1, S0, 44));
-    p.push32(fop(0x70, 1, 1, 1, T2));
+    p.push32(fop(0x70, 0, 1, 1, T2));
     p.push32(sd(T2, S1, 96));
     p.push32(flw(1, S0, 28));
-    p.push32(fop(0x70, 1, 1, 1, T2));
+    p.push32(fop(0x70, 0, 1, 1, T2));
     p.push32(sd(T2, S1, 104));
     p.push32(flw(1, S0, 16));
-    p.push32(fop(0x70, 1, 1, 1, T2));
+    p.push32(fop(0x70, 0, 1, 1, T2));
     p.push32(sd(T2, S1, 112));
     // NaN-boxing round-trip: canonical NaN through fmv.w.x, fadd.s,
     // fmv.x.w must come back canonical.
@@ -1377,17 +1594,19 @@ pub fn f_prog() -> CorpusProgram {
         0xffff_ffff_c03a_8fe3,  // fnmadd.s
         i32::MAX as i64 as u64, // fcvt.w.s 1e30
         i32::MAX as i64 as u64, // fcvt.w.s NaN
-        u64::MAX,               // fcvt.wu.s -1.0
-        4,                      // fcvt.w.s 3.5 RNE
-        3,                      // fcvt.w.s 3.5 RTZ
-        8,                      // fclass -0
-        128,                    // fclass +inf
-        1,                      // fclass -inf
-        32,                     // fclass +subnormal
-        256,                    // fclass sNaN
-        512,                    // fclass qNaN
-        0x7fc0_0000,            // NaN-boxing round-trip
-        0x11,                   // fcsr (NX|NV)
+        // FCVT.WU of a negative value is 0 with NV (Stage 2:
+        // the old code saturated to u32::MAX).
+        0,           // fcvt.wu.s -1.0
+        4,           // fcvt.w.s 3.5 RNE
+        3,           // fcvt.w.s 3.5 RTZ
+        8,           // fclass -0
+        128,         // fclass +inf
+        1,           // fclass -inf
+        32,          // fclass +subnormal
+        256,         // fclass sNaN
+        512,         // fclass qNaN
+        0x7fc0_0000, // NaN-boxing round-trip
+        0x11,        // fcsr (NX|NV)
     ]);
     CorpusProgram::ok(p.to_elf(), expected, 0)
 }
@@ -1434,36 +1653,36 @@ pub fn d_prog() -> CorpusProgram {
     p.push32(sd(T2, S1, 24));
     // Conversions with overflow.
     p.push32(fld(1, S0, 24));
-    p.push32(fop(0x21, 0, 1, 0, T2)); // fcvt.w.d 1e30
+    p.push32(fop(0x61, 0, 1, 0, T2)); // fcvt.w.d 1e30
     p.push32(sd(T2, S1, 32));
     p.push32(fld(1, S0, 32));
-    p.push32(fop(0x21, 0, 1, 0, T2)); // fcvt.w.d NaN
+    p.push32(fop(0x61, 0, 1, 0, T2)); // fcvt.w.d NaN
     p.push32(sd(T2, S1, 40));
     p.push32(fld(1, S0, 40));
-    p.push32(fop(0x21, 1, 1, 0, T2)); // fcvt.wu.d -1.0
+    p.push32(fop(0x61, 1, 1, 0, T2)); // fcvt.wu.d -1.0
     p.push32(sd(T2, S1, 48));
     // 3.5: RNE -> 4, RTZ -> 3.
     p.push32(fld(1, S0, 48));
-    p.push32(fop(0x21, 0, 1, 0, T2));
+    p.push32(fop(0x61, 0, 1, 0, T2));
     p.push32(sd(T2, S1, 56));
-    p.push32(fop(0x21, 0, 1, 1, T2));
+    p.push32(fop(0x61, 0, 1, 1, T2));
     p.push32(sd(T2, S1, 64));
     // FCLASS.D: -0 -> 8, +inf -> 128, sNaN -> 256.
     p.push32(fld(1, S0, 64));
-    p.push32(fop(0x71, 1, 1, 1, T2)); // fclass.d
+    p.push32(fop(0x71, 0, 1, 1, T2)); // fclass.d
     p.push32(sd(T2, S1, 72));
     p.push32(fld(1, S0, 72));
-    p.push32(fop(0x71, 1, 1, 1, T2));
+    p.push32(fop(0x71, 0, 1, 1, T2));
     p.push32(sd(T2, S1, 80));
     p.push32(fld(1, S0, 56));
-    p.push32(fop(0x71, 1, 1, 1, T2));
+    p.push32(fop(0x71, 0, 1, 1, T2));
     p.push32(sd(T2, S1, 88));
     // FCVT.S.D / FCVT.D.S round-trip on 1.6875.
     p.push32(fld(1, S0, 0));
-    p.push32(fop(0x22, 1, 1, 0, 2)); // fcvt.s.d f2, f1
+    p.push32(fop(0x20, 1, 1, 0, 2)); // fcvt.s.d f2, f1
     p.push32(fop(0x70, 0, 2, 0, T2)); // fmv.x.w
     p.push32(sd(T2, S1, 96));
-    p.push32(fop(0x23, 0, 2, 0, 3)); // fcvt.d.s f3, f2
+    p.push32(fop(0x21, 0, 2, 0, 3)); // fcvt.d.s f3, f2
     p.push32(fop(0x71, 0, 3, 0, T2)); // fmv.x.d
     p.push32(sd(T2, S1, 104));
     // Final fcsr: NX|NV = 0x11.
@@ -1478,15 +1697,17 @@ pub fn d_prog() -> CorpusProgram {
         0xbffb_0000_0000_000c,  // fnmadd.d
         i32::MAX as i64 as u64, // fcvt.w.d 1e30
         i32::MAX as i64 as u64, // fcvt.w.d NaN
-        u64::MAX,               // fcvt.wu.d -1.0
-        4,                      // fcvt.w.d 3.5 RNE
-        3,                      // fcvt.w.d 3.5 RTZ
-        8,                      // fclass.d -0
-        128,                    // fclass.d +inf
-        256,                    // fclass.d sNaN
-        0x3fd8_0000,            // fcvt.s.d 1.6875
-        1.6875f64.to_bits(),    // fcvt.d.s back
-        0x11,                   // fcsr (NX|NV)
+        // FCVT.WU of a negative value is 0 with NV (Stage 2:
+        // the old code saturated to u32::MAX).
+        0,                   // fcvt.wu.d -1.0
+        4,                   // fcvt.w.d 3.5 RNE
+        3,                   // fcvt.w.d 3.5 RTZ
+        8,                   // fclass.d -0
+        128,                 // fclass.d +inf
+        256,                 // fclass.d sNaN
+        0x3fd8_0000,         // fcvt.s.d 1.6875
+        1.6875f64.to_bits(), // fcvt.d.s back
+        0x11,                // fcsr (NX|NV)
     ]);
     CorpusProgram::ok(p.to_elf(), expected, 0)
 }

@@ -60,6 +60,16 @@ fn corpus_a_amo_and_lr_sc() {
 }
 
 #[test]
+fn corpus_b_zba_zbb_zbs_zicond() {
+    check(&testelf::b_prog());
+}
+
+#[test]
+fn corpus_zacas_amocas() {
+    check(&testelf::zacas_prog());
+}
+
+#[test]
 fn corpus_c_compressed() {
     check(&testelf::c_prog());
 }

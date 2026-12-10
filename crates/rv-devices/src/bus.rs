@@ -9,7 +9,7 @@
 //! * PLIC: 0x0C00_0000 (priorities, pending, enables, threshold/claim)
 //! * Framebuffer regs: 0x4000_0000; pixels: 0x4001_0000
 //! * Virtio-MMIO slots at 0x1000_1000 + slot*0x1000 (blk, gpu,
-//!   input, unused)
+//!   input, net, rng)
 //!
 //! Unlike [`rv_core::FlatMemory`], this bus is a physical bus: RAM
 //! has no page permissions and multi-byte accesses are assembled
@@ -36,26 +36,32 @@
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use rv_core::{amo_apply32, amo_apply64, AmoOp, MemoryBus, Trap, TrapKind};
+use rv_core::{
+    amo_apply16, amo_apply32, amo_apply64, amo_apply8, AmoOp, MemoryBus, Trap, TrapKind,
+};
 
 use crate::clint::Clint;
 use crate::fb::Framebuffer;
+use crate::pci::{
+    PciHost, PCI_ECAM_BASE, PCI_ECAM_END, PCI_ECAM_SIZE, PCI_IRQ_BLK, PCI_IRQ_NET, PCI_MMIO64_BASE,
+    PCI_MMIO64_END, PCI_MMIO64_SIZE,
+};
 use crate::plic::Plic;
 use crate::uart::{Uart, UART_RBR_THR};
 use crate::virtio::{
-    process_blk_queue, process_gpu_queue, process_input_queue, VirtioDeviceKind,
-    InputEvent, VirtioMmio,
+    process_blk_queue, process_gpu_queue, process_input_queue, process_net_queues,
+    process_rng_queue, InputEvent, VirtioDeviceKind, VirtioMmio,
 };
 use crate::{
     CLINT_BASE, FB_BASE, FB_PIXEL_BASE, FB_PIXEL_END, PLIC_BASE, RAM_BASE, UART_BASE, VIRTIO_BASE,
-    VIRTIO_SLOT_SIZE,
+    VIRTIO_SLOT_COUNT, VIRTIO_SLOT_SIZE,
 };
 
 const UART_END: u64 = UART_BASE + 7;
 const CLINT_END: u64 = CLINT_BASE + 0xffff;
 const PLIC_END: u64 = PLIC_BASE + 0x3ff_ffff;
 const FB_REG_END: u64 = FB_BASE + 0x13;
-const VIRTIO_END: u64 = VIRTIO_BASE + 4 * VIRTIO_SLOT_SIZE - 1;
+const VIRTIO_END: u64 = VIRTIO_BASE + VIRTIO_SLOT_COUNT as u64 * VIRTIO_SLOT_SIZE - 1;
 
 /// No reservation held (sentinel for the per-hart reservation slots).
 const NO_RESERVATION: u64 = u64::MAX;
@@ -316,8 +322,13 @@ pub struct Devices {
     pub uart: Uart,
     pub plic: Plic,
     pub fb: Framebuffer,
-    /// Virtio-MMIO slots: 0 = blk, 1 = gpu, 2 = input, 3 = unused.
+    /// Virtio-MMIO slots: 0 = blk, 1 = gpu, 2 = input, 3 = net,
+    /// 4 = rng.
     pub virtio: Vec<VirtioMmio>,
+    /// PCI host bridge: virtio-pci net (bus 0 dev 1, PLIC IRQ 32)
+    /// and virtio-pci blk (bus 0 dev 2, PLIC IRQ 33). The MMIO
+    /// slots above stay the default transport.
+    pub pci: PciHost,
 }
 
 impl Devices {
@@ -330,8 +341,10 @@ impl Devices {
                 VirtioMmio::new(VirtioDeviceKind::Block),
                 VirtioMmio::new(VirtioDeviceKind::Gpu),
                 VirtioMmio::new(VirtioDeviceKind::Input),
-                VirtioMmio::new(VirtioDeviceKind::Unused),
+                VirtioMmio::new(VirtioDeviceKind::Net),
+                VirtioMmio::new(VirtioDeviceKind::Rng),
             ],
+            pci: PciHost::new(),
         }
     }
 }
@@ -413,7 +426,9 @@ impl SharedBus {
                 .collect(),
             mtime_base: AtomicU64::new(0),
             hart_states,
-            hart_start_addr: (0..harts).map(|_| AtomicU64::new(NO_START_REQUEST)).collect(),
+            hart_start_addr: (0..harts)
+                .map(|_| AtomicU64::new(NO_START_REQUEST))
+                .collect(),
             hart_start_opaque: (0..harts).map(|_| AtomicU64::new(0)).collect(),
             atomics: Mutex::new(()),
             reservations: (0..harts).map(|_| AtomicU64::new(NO_RESERVATION)).collect(),
@@ -904,8 +919,10 @@ impl SharedBus {
         )
     }
 
-    /// The raw pending bits (tests / status).
-    pub fn plic_pending_bits(&self) -> u32 {
+    /// The raw pending bits (tests / status): sources 1..95
+    /// as a 96-bit mask (source 32 is bit 32, so this is u128,
+    /// not u32).
+    pub fn plic_pending_bits(&self) -> u128 {
         self.lock_devices().plic.pending
     }
 
@@ -1027,12 +1044,25 @@ impl SharedBus {
         self.0.ram.snapshot(addr, len)
     }
 
+    /// One little-endian `u64` out of RAM at a physical address,
+    /// or `None` outside RAM. The tohost poll in the system
+    /// runner uses this (see `SystemEmulator::set_tohost`): it is
+    /// eight relaxed atomic loads, so it is only called when a
+    /// tohost address is armed.
+    pub fn read_ram_u64(&self, addr: u64) -> Option<u64> {
+        self.0.ram.read_u64(addr)
+    }
+
     /// Load a disk image for virtio-blk (slot 0).
     pub fn load_disk(&self, image: Vec<u8>) {
         let mut d = self.lock_devices();
         if let Some(blk) = &mut d.virtio[0].blk {
-            blk.set_disk(image);
+            blk.set_disk(image.clone());
         }
+        // The PCI blk device is a separate VirtioMmio instance
+        // (it has no disk otherwise); the same image backs both
+        // transports, like a host with two controllers on one disk.
+        d.pci.load_disk(image);
     }
 
     /// Feed a virtio-input event to the guest (keyboard / touch).
@@ -1056,6 +1086,33 @@ impl SharedBus {
         self.process_virtio(2);
     }
 
+    /// Inject a frame into the virtio-net RX path (slot 3) and
+    /// drain the net queues so it reaches the guest. This is
+    /// the host-side RX entry point a future userspace-NAT
+    /// backend calls; today the loopback TX path and tests use
+    /// it. The frame goes only to the guest's RX buffers —
+    /// there is no host-LAN path anywhere in the backend.
+    pub fn inject_net_frame(&self, frame: Vec<u8>) {
+        {
+            let mut d = self.lock_devices();
+            if !d.virtio[3].inject_net_frame(frame) {
+                return;
+            }
+            self.process_virtio_locked(&mut d, 3);
+        }
+    }
+
+    /// Drain the virtio-net queues (slot 3) without a guest
+    /// notify — e.g. after injecting a frame from the host.
+    pub fn pump_net(&self) {
+        self.process_virtio(3);
+    }
+
+    /// Drain the virtio-rng queue (slot 4) without a guest notify.
+    pub fn pump_rng(&self) {
+        self.process_virtio(4);
+    }
+
     /// Drain a virtio slot's queues after a queue_notify. The
     /// caller must hold the device lock.
     fn process_virtio_locked(&self, devices: &mut Devices, slot: usize) {
@@ -1076,18 +1133,26 @@ impl SharedBus {
                 let (ram, virtio) = (&self.0.ram, &mut devices.virtio[slot]);
                 process_input_queue(ram, virtio);
             }
+            VirtioDeviceKind::Net => {
+                let (ram, virtio) = (&self.0.ram, &mut devices.virtio[slot]);
+                process_net_queues(ram, virtio);
+            }
+            VirtioDeviceKind::Rng => {
+                let (ram, virtio) = (&self.0.ram, &mut devices.virtio[slot]);
+                process_rng_queue(ram, virtio);
+            }
             VirtioDeviceKind::Unused => {}
         }
         // A completed queue raises the slot's PLIC line (blk = irq 1,
-        // gpu = 2, input = 3, per the DTB) while the device's
-        // InterruptStatus is set — level-triggered, like QEMU's
-        // virtio-mmio IRQ line. Without it the guest never runs its
-        // virtio interrupt handler and a completion sits unnoticed
-        // until the block layer times out (Linux 7.4's superblock
-        // read EIO, round 8). The PLIC's enable bits gate delivery,
-        // so a guest that never enabled the source (RustOS enables
-        // only UART irq 10) sees nothing.
-        if slot < 3 && devices.virtio[slot].interrupt_status != 0 {
+        // gpu = 2, input = 3, net = 4, rng = 5, per the DTB) while
+        // the device's InterruptStatus is set — level-triggered,
+        // like QEMU's virtio-mmio IRQ line. Without it the guest
+        // never runs its virtio interrupt handler and a completion
+        // sits unnoticed until the block layer times out (Linux
+        // 7.4's superblock read EIO, round 8). The PLIC's enable
+        // bits gate delivery, so a guest that never enabled the
+        // source (RustOS enables only UART irq 10) sees nothing.
+        if slot < devices.virtio.len() && devices.virtio[slot].interrupt_status != 0 {
             devices.plic.set_pending(slot as u32 + 1, true);
             self.bump_plic_generation();
         }
@@ -1097,6 +1162,47 @@ impl SharedBus {
     pub fn process_virtio(&self, slot: usize) {
         let mut d = self.lock_devices();
         self.process_virtio_locked(&mut d, slot);
+    }
+
+    /// Drain a PCI virtio device's queues (device index into
+    /// `PciHost::devices`: 0 = net, 1 = blk) and raise its PLIC
+    /// line (net = IRQ 32, blk = IRQ 33) while its interrupt is
+    /// active. Called after a guest notify write to the PCI
+    /// notify BAR, and after a host-side net frame injection.
+    pub fn process_pci_virtio(&self, dev: usize) {
+        let mut d = self.lock_devices();
+        self.process_pci_virtio_locked(&mut d, dev);
+    }
+
+    fn process_pci_virtio_locked(&self, devices: &mut Devices, dev: usize) {
+        if dev >= devices.pci.devices.len() {
+            return;
+        }
+        devices.pci.devices[dev].drain_queues(&self.0.ram);
+        self.sync_pci_irqs_locked(devices);
+    }
+
+    /// Level-trigger the PCI INTx lines from the devices' live
+    /// interrupt state: a device whose interrupt is active holds
+    /// its PLIC line, one that is not active releases it. The
+    /// PLIC enable bits still gate delivery, as for MMIO.
+    fn sync_pci_irqs_locked(&self, devices: &mut Devices) {
+        for (i, dev) in devices.pci.devices.iter_mut().enumerate() {
+            let irq = if i == 0 { PCI_IRQ_NET } else { PCI_IRQ_BLK };
+            let active = dev.interrupt_active();
+            devices.plic.set_pending(irq, active);
+        }
+        self.bump_plic_generation();
+    }
+
+    /// Inject a frame into the PCI virtio-net RX path (device 0)
+    /// and drain its queues. Host-side entry point, mirroring
+    /// `inject_net_frame` for the MMIO net slot.
+    pub fn inject_pci_net_frame(&self, frame: Vec<u8>) {
+        let mut d = self.lock_devices();
+        if d.pci.devices[0].inject_net_frame(frame) {
+            self.process_pci_virtio_locked(&mut d, 0);
+        }
     }
 }
 
@@ -1124,11 +1230,20 @@ impl SharedBus {
                 return Some(devices.virtio[slot].read(off));
             }
         }
+        if (PCI_ECAM_BASE..PCI_ECAM_BASE + PCI_ECAM_SIZE).contains(&addr) {
+            return Some(devices.pci.config_read_u32(addr));
+        }
+        if (PCI_MMIO64_BASE..PCI_MMIO64_BASE + PCI_MMIO64_SIZE).contains(&addr) {
+            if let Some(v) = devices.pci.bar_read_u32(addr) {
+                return Some(v);
+            }
+        }
         None
     }
 
     fn virtio_slot_static(addr: u64) -> Option<usize> {
-        if (VIRTIO_BASE..VIRTIO_BASE + 4 * VIRTIO_SLOT_SIZE).contains(&addr) {
+        if (VIRTIO_BASE..VIRTIO_BASE + VIRTIO_SLOT_COUNT as u64 * VIRTIO_SLOT_SIZE).contains(&addr)
+        {
             Some(((addr - VIRTIO_BASE) / VIRTIO_SLOT_SIZE) as usize)
         } else {
             None
@@ -1176,6 +1291,27 @@ impl SharedBus {
                 }
                 return true;
             }
+        }
+        if (PCI_ECAM_BASE..PCI_ECAM_BASE + PCI_ECAM_SIZE).contains(&addr) {
+            devices.pci.config_write_u32(addr, value);
+            self.sync_pci_irqs_locked(devices);
+            return true;
+        }
+        if (PCI_MMIO64_BASE..PCI_MMIO64_BASE + PCI_MMIO64_SIZE).contains(&addr) {
+            // A notify write returns the (device, queue) notified;
+            // drain that device's queues, which also re-syncs its
+            // IRQ line. Other BAR writes (common config, device
+            // config) just change state — the IRQ line can only
+            // change via an ISR read or a config change, so sync
+            // it too.
+            if let Some((dev, _queue)) = devices.pci.bar_write_u32(addr, value) {
+                self.process_pci_virtio_locked(devices, dev);
+            } else if devices.pci.bar_hit(addr).is_some() {
+                self.sync_pci_irqs_locked(devices);
+            } else {
+                return false;
+            }
+            return true;
         }
         false
     }
@@ -1265,6 +1401,18 @@ impl SharedBus {
                     Some(0)
                 }
             }
+            PCI_ECAM_BASE..=PCI_ECAM_END => {
+                let mut d = self.lock_devices();
+                let reg = d.pci.config_read_u32(addr & !3);
+                Some(((reg >> ((addr & 3) * 8)) & 0xff) as u8)
+            }
+            PCI_MMIO64_BASE..=PCI_MMIO64_END => {
+                let mut d = self.lock_devices();
+                match d.pci.bar_read_u32(addr & !3) {
+                    Some(reg) => Some(((reg >> ((addr & 3) * 8)) & 0xff) as u8),
+                    None => Some(0),
+                }
+            }
             _ => None,
         }
     }
@@ -1315,8 +1463,7 @@ impl SharedBus {
                 let reg = d.fb.read_reg(off & !3);
                 let shift = (off & 3) * 8;
                 let mask = !(0xffu32 << shift);
-                d.fb
-                    .write_reg(off & !3, (reg & mask) | ((value as u32) << shift));
+                d.fb.write_reg(off & !3, (reg & mask) | ((value as u32) << shift));
                 true
             }
             FB_PIXEL_BASE..=FB_PIXEL_END => {
@@ -1336,6 +1483,32 @@ impl SharedBus {
                     let shift = (off & 3) * 8;
                     let mask = !(0xffu32 << shift);
                     d.virtio[slot].write(off & !3, (reg & mask) | ((value as u32) << shift));
+                }
+                true
+            }
+            PCI_ECAM_BASE..=PCI_ECAM_END => {
+                let mut d = self.lock_devices();
+                let reg = d.pci.config_read_u32(addr & !3);
+                let shift = (addr & 3) * 8;
+                let mask = !(0xffu32 << shift);
+                d.pci
+                    .config_write_u32(addr & !3, (reg & mask) | ((value as u32) << shift));
+                self.sync_pci_irqs_locked(&mut d);
+                true
+            }
+            PCI_MMIO64_BASE..=PCI_MMIO64_END => {
+                let mut d = self.lock_devices();
+                if let Some(reg) = d.pci.bar_read_u32(addr & !3) {
+                    let shift = (addr & 3) * 8;
+                    let mask = !(0xffu32 << shift);
+                    if let Some((dev, _queue)) = d
+                        .pci
+                        .bar_write_u32(addr & !3, (reg & mask) | ((value as u32) << shift))
+                    {
+                        self.process_pci_virtio_locked(&mut d, dev);
+                    } else {
+                        self.sync_pci_irqs_locked(&mut d);
+                    }
                 }
                 true
             }
@@ -1526,25 +1699,54 @@ impl MemoryBus for SharedBus {
     fn amo(&mut self, addr: u64, size: u64, op: AmoOp, operand: u64) -> Result<u64, Trap> {
         if self.in_ram(addr) {
             let _g = self.lock_atomics();
-            let (old, new_val) = if size == 4 {
-                let old32 = self
-                    .0
-                    .ram
-                    .read_u32(addr)
-                    .ok_or(Trap::new(TrapKind::LoadAccessFault, addr))?;
-                (rv_core::decode::sext32(old32), amo_apply32(op, old32, operand as u32) as u64)
-            } else {
-                let old = self
-                    .0
-                    .ram
-                    .read_u64(addr)
-                    .ok_or(Trap::new(TrapKind::LoadAccessFault, addr))?;
-                (old, amo_apply64(op, old, operand))
+            let (old, new_val) = match size {
+                1 => {
+                    let old8 = self
+                        .0
+                        .ram
+                        .load_u8(addr)
+                        .ok_or(Trap::new(TrapKind::LoadAccessFault, addr))?;
+                    (
+                        rv_core::decode::sext8(old8),
+                        amo_apply8(op, old8, operand as u8) as u64,
+                    )
+                }
+                2 => {
+                    let old16 = self
+                        .0
+                        .ram
+                        .read_u16(addr)
+                        .ok_or(Trap::new(TrapKind::LoadAccessFault, addr))?;
+                    (
+                        rv_core::decode::sext16(old16),
+                        amo_apply16(op, old16, operand as u16) as u64,
+                    )
+                }
+                4 => {
+                    let old32 = self
+                        .0
+                        .ram
+                        .read_u32(addr)
+                        .ok_or(Trap::new(TrapKind::LoadAccessFault, addr))?;
+                    (
+                        rv_core::decode::sext32(old32),
+                        amo_apply32(op, old32, operand as u32) as u64,
+                    )
+                }
+                _ => {
+                    let old = self
+                        .0
+                        .ram
+                        .read_u64(addr)
+                        .ok_or(Trap::new(TrapKind::LoadAccessFault, addr))?;
+                    (old, amo_apply64(op, old, operand))
+                }
             };
-            let ok = if size == 4 {
-                self.0.ram.write_u32(addr, new_val as u32)
-            } else {
-                self.0.ram.write_u64(addr, new_val)
+            let ok = match size {
+                1 => self.0.ram.store_u8(addr, new_val as u8),
+                2 => self.0.ram.write_u16(addr, new_val as u16),
+                4 => self.0.ram.write_u32(addr, new_val as u32),
+                _ => self.0.ram.write_u64(addr, new_val),
             };
             if !ok {
                 return Err(Trap::new(TrapKind::StoreAccessFault, addr));
@@ -1553,19 +1755,167 @@ impl MemoryBus for SharedBus {
             return Ok(old);
         }
         // MMIO: fall back to the ordinary register path.
-        let (old, new_val) = if size == 4 {
-            let old32 = self.read_u32(addr)?;
-            (rv_core::decode::sext32(old32), amo_apply32(op, old32, operand as u32) as u64)
-        } else {
-            let old = self.read_u64(addr)?;
-            (old, amo_apply64(op, old, operand))
+        let (old, new_val) = match size {
+            1 => {
+                let old8 = self.read_u8(addr)?;
+                (
+                    rv_core::decode::sext8(old8),
+                    amo_apply8(op, old8, operand as u8) as u64,
+                )
+            }
+            2 => {
+                let old16 = self.read_u16(addr)?;
+                (
+                    rv_core::decode::sext16(old16),
+                    amo_apply16(op, old16, operand as u16) as u64,
+                )
+            }
+            4 => {
+                let old32 = self.read_u32(addr)?;
+                (
+                    rv_core::decode::sext32(old32),
+                    amo_apply32(op, old32, operand as u32) as u64,
+                )
+            }
+            _ => {
+                let old = self.read_u64(addr)?;
+                (old, amo_apply64(op, old, operand))
+            }
         };
-        if size == 4 {
-            self.write_u32(addr, new_val as u32)?;
-        } else {
-            self.write_u64(addr, new_val)?;
+        match size {
+            1 => self.write_u8(addr, new_val as u8)?,
+            2 => self.write_u16(addr, new_val as u16)?,
+            4 => self.write_u32(addr, new_val as u32)?,
+            _ => self.write_u64(addr, new_val)?,
         }
         Ok(old)
+    }
+
+    /// Atomic compare-and-swap (AMOCAS, Zacas): same locking as
+    /// [`MemoryBus::amo`] on RAM; MMIO falls back to the ordinary
+    /// read + conditional write path.
+    fn cas(&mut self, addr: u64, size: u64, compare: u64, swap: u64) -> Result<u64, Trap> {
+        if self.in_ram(addr) {
+            let _g = self.lock_atomics();
+            let (old, matched) = match size {
+                1 => {
+                    let old8 = self
+                        .0
+                        .ram
+                        .load_u8(addr)
+                        .ok_or(Trap::new(TrapKind::LoadAccessFault, addr))?;
+                    (rv_core::decode::sext8(old8), old8 == compare as u8)
+                }
+                2 => {
+                    let old16 = self
+                        .0
+                        .ram
+                        .read_u16(addr)
+                        .ok_or(Trap::new(TrapKind::LoadAccessFault, addr))?;
+                    (rv_core::decode::sext16(old16), old16 == compare as u16)
+                }
+                4 => {
+                    let old32 = self
+                        .0
+                        .ram
+                        .read_u32(addr)
+                        .ok_or(Trap::new(TrapKind::LoadAccessFault, addr))?;
+                    (rv_core::decode::sext32(old32), old32 == compare as u32)
+                }
+                _ => {
+                    let old = self
+                        .0
+                        .ram
+                        .read_u64(addr)
+                        .ok_or(Trap::new(TrapKind::LoadAccessFault, addr))?;
+                    (old, old == compare)
+                }
+            };
+            if matched {
+                let ok = match size {
+                    1 => self.0.ram.store_u8(addr, swap as u8),
+                    2 => self.0.ram.write_u16(addr, swap as u16),
+                    4 => self.0.ram.write_u32(addr, swap as u32),
+                    _ => self.0.ram.write_u64(addr, swap),
+                };
+                if !ok {
+                    return Err(Trap::new(TrapKind::StoreAccessFault, addr));
+                }
+                self.invalidate_range_locked(addr, size);
+            }
+            return Ok(old);
+        }
+        // MMIO: same read + conditional write as the trait
+        // default, through the ordinary register path.
+        let (old, matched) = match size {
+            1 => {
+                let old8 = self.read_u8(addr)?;
+                (rv_core::decode::sext8(old8), old8 == compare as u8)
+            }
+            2 => {
+                let old16 = self.read_u16(addr)?;
+                (rv_core::decode::sext16(old16), old16 == compare as u16)
+            }
+            4 => {
+                let old32 = self.read_u32(addr)?;
+                (rv_core::decode::sext32(old32), old32 == compare as u32)
+            }
+            _ => {
+                let old = self.read_u64(addr)?;
+                (old, old == compare)
+            }
+        };
+        if matched {
+            match size {
+                1 => self.write_u8(addr, swap as u8)?,
+                2 => self.write_u16(addr, swap as u16)?,
+                4 => self.write_u32(addr, swap as u32)?,
+                _ => self.write_u64(addr, swap)?,
+            }
+        }
+        Ok(old)
+    }
+
+    /// Atomic 128-bit compare-and-swap (AMOCAS.Q, Zacas) on RAM,
+    /// under the atomics lock; MMIO falls back to the default.
+    fn cas_q(
+        &mut self,
+        addr: u64,
+        compare_lo: u64,
+        compare_hi: u64,
+        swap_lo: u64,
+        swap_hi: u64,
+    ) -> Result<(u64, u64), Trap> {
+        if self.in_ram(addr) && self.in_ram(addr.wrapping_add(8)) {
+            let _g = self.lock_atomics();
+            let old_lo = self
+                .0
+                .ram
+                .read_u64(addr)
+                .ok_or(Trap::new(TrapKind::LoadAccessFault, addr))?;
+            let old_hi = self
+                .0
+                .ram
+                .read_u64(addr.wrapping_add(8))
+                .ok_or(Trap::new(TrapKind::LoadAccessFault, addr))?;
+            if old_lo == compare_lo && old_hi == compare_hi {
+                if !self.0.ram.write_u64(addr, swap_lo)
+                    || !self.0.ram.write_u64(addr.wrapping_add(8), swap_hi)
+                {
+                    return Err(Trap::new(TrapKind::StoreAccessFault, addr));
+                }
+                self.invalidate_range_locked(addr, 16);
+            }
+            return Ok((old_lo, old_hi));
+        }
+        // MMIO: same as the trait default, through the ordinary path.
+        let old_lo = self.read_u64(addr)?;
+        let old_hi = self.read_u64(addr.wrapping_add(8))?;
+        if old_lo == compare_lo && old_hi == compare_hi {
+            self.write_u64(addr, swap_lo)?;
+            self.write_u64(addr.wrapping_add(8), swap_hi)?;
+        }
+        Ok((old_lo, old_hi))
     }
 
     /// Load-reserved: the read and the registration are one
@@ -1623,8 +1973,7 @@ impl MemoryBus for SharedBus {
             self.write_u32_mmio(addr, value as u32)
                 || self.write_bytes::<4>(addr, (value as u32).to_le_bytes())
         } else {
-            self.write_u64_mmio(addr, value)
-                || self.write_bytes::<8>(addr, value.to_le_bytes())
+            self.write_u64_mmio(addr, value) || self.write_bytes::<8>(addr, value.to_le_bytes())
         };
         if !ok {
             return Err(Trap::new(TrapKind::StoreAccessFault, addr));
@@ -1743,12 +2092,52 @@ mod tests {
     }
 
     #[test]
+    fn pci_enumeration_and_bars_through_the_bus() {
+        // The guest's view: ECAM enumeration, BAR size probe,
+        // BAR programming, then common-config access through
+        // the programmed BAR — all through the bus's MMIO path,
+        // not the PCI module directly.
+        let mut b = bus();
+        let ecam = PCI_ECAM_BASE;
+        // Host bridge at dev 0, net at dev 1, blk at dev 2.
+        assert_eq!(b.read_u32(ecam), Ok(0x0008_1b36));
+        assert_eq!(b.read_u32(ecam + (1 << 15)), Ok(0x1001_1af4));
+        assert_eq!(b.read_u32(ecam + (2 << 15)), Ok(0x1002_1af4));
+        // Unpopulated device reads as all-ones.
+        assert_eq!(b.read_u32(ecam + (3 << 15)), Ok(0xffff_ffff));
+        // BAR0 size probe for the net device (16 KiB).
+        let net_cfg = ecam + (1 << 15);
+        assert_eq!(b.write_u32(net_cfg + 0x10, 0xffff_ffff), Ok(()));
+        assert_eq!(
+            b.read_u32(net_cfg + 0x10).map(|v| v & 0xffff_f000),
+            Ok(0xffff_c000)
+        );
+        // Program BAR0 at 0x4_0000_1000 and enable memory space.
+        assert_eq!(
+            b.write_u32(net_cfg + 0x10, (PCI_MMIO64_BASE + 0x1000) as u32),
+            Ok(())
+        );
+        assert_eq!(
+            b.write_u32(net_cfg + 0x14, (PCI_MMIO64_BASE >> 32) as u32),
+            Ok(())
+        );
+        assert_eq!(b.write_u32(net_cfg + 0x04, 0x2), Ok(()));
+        // Common config through the BAR: device features low
+        // (MAC | STATUS) for the net device.
+        assert_eq!(b.read_u32(PCI_MMIO64_BASE + 0x1000 + 0x04), Ok(0x1_0020));
+        // No PCI IRQ is pending: nothing has completed.
+        assert_eq!(b.plic_pending_bits() & (1u128 << PCI_IRQ_NET), 0);
+        assert_eq!(b.plic_pending_bits() & (1u128 << PCI_IRQ_BLK), 0);
+    }
+
+    #[test]
     fn virtio_magic_visible_through_the_bus() {
         let mut b = bus();
         assert_eq!(b.read_u32(VIRTIO_BASE), Ok(0x7472_6976));
         assert_eq!(b.read_u32(VIRTIO_BASE + 0x1000 + 0x008), Ok(16)); // gpu id
         assert_eq!(b.read_u32(VIRTIO_BASE + 0x2000 + 0x008), Ok(18)); // input id
-        assert_eq!(b.read_u32(VIRTIO_BASE + 0x3000 + 0x008), Ok(0)); // unused
+        assert_eq!(b.read_u32(VIRTIO_BASE + 0x3000 + 0x008), Ok(1)); // net id
+        assert_eq!(b.read_u32(VIRTIO_BASE + 0x4000 + 0x008), Ok(4)); // rng id
     }
 
     #[test]
@@ -1798,6 +2187,75 @@ mod tests {
     }
 
     #[test]
+    fn virtio_net_and_rng_notify_raise_plic_irqs() {
+        // End-to-end through the bus's MMIO path: program the
+        // net RX (queue 0) and TX (queue 1) queues the legacy
+        // way, publish a TX frame, notify slot 3, and the
+        // loopback echo must land in the RX buffer with PLIC
+        // irq 4 raised. Then the same for rng slot 4 -> irq 5.
+        let mut b = bus();
+        let net_base = VIRTIO_BASE + 3 * VIRTIO_SLOT_SIZE;
+        let w = |b: &mut SharedBus, base: u64, off: u64, v: u32| {
+            assert_eq!(b.write_u32(base + off, v), Ok(()));
+        };
+        let desc = |addr: u64, len: u32, flags: u16, next: u16| -> [u8; 16] {
+            let mut d = [0u8; 16];
+            d[0..8].copy_from_slice(&addr.to_le_bytes());
+            d[8..12].copy_from_slice(&len.to_le_bytes());
+            d[12..14].copy_from_slice(&flags.to_le_bytes());
+            d[14..16].copy_from_slice(&next.to_le_bytes());
+            d
+        };
+        // RX queue 0: block at RAM+0x4000, 16 entries.
+        w(&mut b, net_base, 0x030, 0);
+        w(&mut b, net_base, 0x038, 16);
+        w(&mut b, net_base, 0x03c, 4096);
+        w(&mut b, net_base, 0x028, 4096);
+        w(&mut b, net_base, 0x040, ((RAM_BASE + 0x4000) >> 12) as u32);
+        // TX queue 1: block at RAM+0x8000.
+        w(&mut b, net_base, 0x030, 1);
+        w(&mut b, net_base, 0x038, 16);
+        w(&mut b, net_base, 0x03c, 4096);
+        w(&mut b, net_base, 0x028, 4096);
+        w(&mut b, net_base, 0x040, ((RAM_BASE + 0x8000) >> 12) as u32);
+        // RX buffer (writable, 2048 bytes) at RAM+0xc000.
+        let rx_buf = RAM_BASE + 0xc000;
+        assert!(b.write_ram(RAM_BASE + 0x4000, &desc(rx_buf, 2048, 2, 0)));
+        assert_eq!(b.write_u16(RAM_BASE + 0x4102, 1), Ok(()));
+        assert_eq!(b.write_u16(RAM_BASE + 0x4104, 0), Ok(()));
+        // TX chain: 10-byte header + 4-byte frame at RAM+0xd000.
+        let frame = [0xdeu8, 0xad, 0xbe, 0xef];
+        assert!(b.write_ram(RAM_BASE + 0xd000, &[0u8; 10]));
+        assert!(b.write_ram(RAM_BASE + 0xd00a, &frame));
+        assert!(b.write_ram(RAM_BASE + 0x8000, &desc(RAM_BASE + 0xd000, 10, 1, 1)));
+        assert!(b.write_ram(RAM_BASE + 0x8010, &desc(RAM_BASE + 0xd00a, 4, 0, 0)));
+        assert_eq!(b.write_u16(RAM_BASE + 0x8102, 1), Ok(()));
+        assert_eq!(b.write_u16(RAM_BASE + 0x8104, 0), Ok(()));
+        w(&mut b, net_base, 0x050, 1); // QueueNotify, TX queue
+                                       // RX buffer: 10 zero header bytes + the frame; PLIC irq 4.
+        assert_eq!(b.read_u8(rx_buf + 10), Ok(0xde));
+        assert_eq!(b.read_u8(rx_buf + 13), Ok(0xef));
+        assert_ne!(b.plic_pending_bits() & (1 << 4), 0);
+
+        // Rng: queue 0 block at RAM+0x4000, one 32-byte buffer.
+        let rng_base = VIRTIO_BASE + 4 * VIRTIO_SLOT_SIZE;
+        w(&mut b, rng_base, 0x030, 0);
+        w(&mut b, rng_base, 0x038, 16);
+        w(&mut b, rng_base, 0x03c, 4096);
+        w(&mut b, rng_base, 0x028, 4096);
+        w(&mut b, rng_base, 0x040, ((RAM_BASE + 0x4000) >> 12) as u32);
+        let rng_buf = RAM_BASE + 0xe000;
+        assert!(b.write_ram(RAM_BASE + 0x4000, &desc(rng_buf, 32, 2, 0)));
+        assert_eq!(b.write_u16(RAM_BASE + 0x4102, 1), Ok(()));
+        assert_eq!(b.write_u16(RAM_BASE + 0x4104, 0), Ok(()));
+        w(&mut b, rng_base, 0x050, 0);
+        // Used idx advanced (queue 0 used ring at block+4096)
+        // and PLIC irq 5 is raised.
+        assert_eq!(b.read_u16(RAM_BASE + 0x5002), Ok(1));
+        assert_ne!(b.plic_pending_bits() & (1 << 5), 0);
+    }
+
+    #[test]
     fn unmapped_access_faults_with_the_right_kind() {
         let mut b = bus();
         // Between the CLINT and the PLIC: nothing lives there.
@@ -1830,7 +2288,10 @@ mod tests {
     fn write_ram_and_zero_ram_bounds() {
         let b = bus();
         assert!(b.write_ram(RAM_BASE + 0x100, b"hello"));
-        assert_eq!(b.ram_snapshot(RAM_BASE + 0x100, 5).as_deref(), Some(b"hello".as_slice()));
+        assert_eq!(
+            b.ram_snapshot(RAM_BASE + 0x100, 5).as_deref(),
+            Some(b"hello".as_slice())
+        );
         assert!(b.zero_ram(RAM_BASE + 0x100, 5));
         assert!(b
             .ram_snapshot(RAM_BASE + 0x100, 5)

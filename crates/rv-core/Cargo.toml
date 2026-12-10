@@ -6,3 +6,10 @@ description = "RV64I CPU core for rv64-emu: table-driven decoder, CSR file, flat
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+
+[features]
+# The JIT backend (x86-64 Linux only; a no-op fallback
+# elsewhere) is compiled in by default, but it is only
+# *used* when the runtime `--jit` flag enables it.
+default = ["jit"]
+jit = []

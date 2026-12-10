@@ -3,9 +3,59 @@
 //!
 //! Produces a version-17 FDT with: root, `chosen` (bootargs +
 //! linux,initrd-start/end), `memory@80000000`, `cpus` (one hart,
-//! `rv64imafdc`, sv39), and `soc` with uart@10000000, virtio@10001000
-//! (blk), virtio@10002000 (gpu), virtio@10003000 (input), clint@2000000
-//! and plic@c000000. No external crates; the blob is built byte by byte.
+//! `rv64imafdcvh` plus `riscv,isa-extensions`, sv39 by default with
+//! Sv48 opt-in), and `soc` with uart@10000000, virtio@10001000
+//! (blk), virtio@10002000 (gpu), virtio@10003000 (input),
+//! virtio@10004000 (net, device 1, loopback backend only),
+//! virtio@10005000 (rng, device 4), clint@2000000,
+//! plic@c000000 (96 sources), and pci@30000000 (ECAM host
+//! bridge, virtio-pci net dev 1 / PLIC IRQ 32 and virtio-pci
+//! blk dev 2 / PLIC IRQ 33, INTx only — no `msi-parent`, see
+//! the `pci` module). No external crates; the blob is built
+//! byte by byte.
+//!
+//! `riscv,isa-extensions` lists exactly what the CPU implements
+//! (Tier 1 / RVA22 work, plus the RVA23 small items, plus the
+//! Stage 6 RVA22 gaps): Zba/Zbb/Zbs, Zicbom/Zicbop/Zicboz
+//! (64-byte blocks, see the `riscv,cb*-block-size` properties),
+//! Zicond, Zfhmin, Zfa, Zcb, Zimop, Zcmop, Zawrs, Zacas
+//! (AMOCAS.W/D/Q), Zabha (byte/halfword AMOs and AMOCAS.B/H),
+//! Sstc, Sv48 (opt-in; `mmu-type` stays `riscv,sv39`, the
+//! default), Svade (a clear A bit faults on any access, a clear
+//! D bit on a store — the old Svadu writeback is gone), Svinval,
+//! Svnapot (64 KiB level-0 pages only), Svpbmt (PBMT bits
+//! accepted; all modes behave as plain memory — the machine has
+//! no caches and never speculates, so there is no observable
+//! difference), Supm/Ssnpm (pointer masking via `senvcfg`.PMM),
+//! Sscounterenw (scounteren writable in S-mode), Zihpm (HPM
+//! counters 3-31 as non-counting storage; see `csr.rs`),
+//! Ssccptr (flat coherent RAM: page-table reads are ordinary
+//! RAM reads), Sstvecd (stvec direct mode), V (RVV 1.0, VLEN
+//! 128, ELEN 64 — `zvl128b`), H (hypervisor extension v1.0:
+//! HS/VS/VU modes, two-stage translation, HLV/HSV, HFENCE) —
+//! plus Zicsr/Zifencei/Zicntr, which the emulator has always
+//! implemented. Nothing unimplemented is advertised: no Sv57,
+//! no Zkt (a hardware timing property, not claimed), no
+//! Sstvala in the DTB yet (its tval wording is not fully met
+//! for CSR-caused illegal instructions — see ROUNDLOG.md
+//! Stage 6). See `crates/rv-core/src/versions.rs` for the
+//! matching version statements.
+//!
+//! The DTB's `riscv,isa` / `riscv,isa-extensions` is the
+//! guest-visible ISA statement. There is no standard DTB
+//! property for the privileged spec version, so the DTB does
+//! not state one: the privileged version (1.12 core, with
+//! selected 1.13 features — not full 1.13) and the SBI
+//! subset are stated in `rv64-emu --version` (single source
+//! of truth: `crates/rv-core/src/versions.rs`) and in the
+//! README's "Spec versions" section instead. Keep this list
+//! in step with both of those when an extension lands.
+//!
+//! PMP (Stage 8) is the same story: there is no standard
+//! DTB property for PMP, so the DTB advertises no PMP
+//! property at all — firmware discovers the 16 entries by
+//! probing `pmpcfg0`/`pmpcfg2` and `pmpaddr0-15`, exactly as
+//! OpenSBI does. Do not invent a non-standard property here.
 
 #[derive(Default)]
 pub struct DtbBuilder {
@@ -179,7 +229,48 @@ pub fn build_dtb_multi(
         b.begin_node(&format!("cpu@{hart}"));
         b.prop_str("device_type", "cpu");
         b.prop_str("compatible", "riscv");
-        b.prop_str("riscv,isa", "rv64imafdc");
+        b.prop_str("riscv,isa", "rv64imafdcvh");
+        b.prop_str_list(
+            "riscv,isa-extensions",
+            &[
+                "h",
+                "v",
+                "zvl128b",
+                "zba",
+                "zbb",
+                "zbs",
+                "zicbom",
+                "zicbop",
+                "zicboz",
+                "zicond",
+                "zicsr",
+                "zifencei",
+                "zicntr",
+                "zfhmin",
+                "zfa",
+                "zcb",
+                "zimop",
+                "zcmop",
+                "zawrs",
+                "zacas",
+                "zabha",
+                "sstc",
+                "ssccptr",
+                "sstvecd",
+                "sscounterenw",
+                "zihpm",
+                "sv48",
+                "svade",
+                "svinval",
+                "svnapot",
+                "svpbmt",
+                "supm",
+                "ssnpm",
+            ],
+        );
+        b.prop_u32("riscv,cbom-block-size", &[64]);
+        b.prop_u32("riscv,cboz-block-size", &[64]);
+        b.prop_u32("riscv,cbop-block-size", &[64]);
         b.prop_str("mmu-type", "riscv,sv39");
         b.prop_u32("reg", &[hart as u32]);
         b.prop_str("status", "okay");
@@ -227,6 +318,21 @@ pub fn build_dtb_multi(
     b.prop_u32("interrupts", &[3]);
     b.prop_u32("interrupt-parent", &[2]);
     b.end_node();
+    // virtio net (device 1, Stage 5): loopback backend only —
+    // the DTB advertises the device, not IP connectivity.
+    b.begin_node("virtio@10004000");
+    b.prop_str("compatible", "virtio,mmio");
+    b.prop_u64("reg", &[0x1000_4000, 0x1000]);
+    b.prop_u32("interrupts", &[4]);
+    b.prop_u32("interrupt-parent", &[2]);
+    b.end_node();
+    // virtio rng (device 4, Stage 5): host entropy via /dev/urandom.
+    b.begin_node("virtio@10005000");
+    b.prop_str("compatible", "virtio,mmio");
+    b.prop_u64("reg", &[0x1000_5000, 0x1000]);
+    b.prop_u32("interrupts", &[5]);
+    b.prop_u32("interrupt-parent", &[2]);
+    b.end_node();
     // clint: one (phandle, irq) pair per hart for MSI (3) and MTI (7).
     b.begin_node("clint@2000000");
     b.prop_str("compatible", "riscv,clint0");
@@ -247,7 +353,7 @@ pub fn build_dtb_multi(
     b.prop_u32("#interrupt-cells", &[1]);
     b.prop_empty("interrupt-controller");
     b.prop_u32("phandle", &[2]);
-    b.prop_u32("riscv,ndev", &[31]);
+    b.prop_u32("riscv,ndev", &[crate::plic::PLIC_NUM_SOURCES as u32]);
     let mut plic_ext = Vec::with_capacity(harts * 4);
     for hart in 0..harts {
         plic_ext.push(1 + hart as u32);
@@ -256,6 +362,52 @@ pub fn build_dtb_multi(
         plic_ext.push(9);
     }
     b.prop_u32("interrupts-extended", &plic_ext);
+    b.end_node();
+    // pci host bridge (Stage 10): ECAM at 0x30000000 (QEMU
+    // `virt` addresses), bus 0 only. `ranges` covers the I/O
+    // window at 0x03000000 and the 64-bit MMIO window at
+    // 0x4_0000_0000 only — the 32-bit MMIO window (0x40000000)
+    // is the framebuffer, so it is deliberately not a PCI
+    // window. `interrupt-map` routes each device's INTA to its
+    // PLIC line (net dev 1 -> 32, blk dev 2 -> 33); there is no
+    // `msi-parent` because this machine has no IMSIC/APLIC, so
+    // Linux uses INTx (MSI/MSI-X registers exist and mask
+    // correctly, but delivery is via the PLIC line).
+    b.begin_node("pci@30000000");
+    b.prop_str("compatible", "pci-host-ecam-generic");
+    b.prop_str("device_type", "pci");
+    b.prop_u64("reg", &[0x3000_0000, 0x1000_0000]);
+    b.prop_u32("bus-range", &[0, 0]);
+    b.prop_u32("#address-cells", &[3]);
+    b.prop_u32("#size-cells", &[2]);
+    b.prop_u32("#interrupt-cells", &[1]);
+    b.prop_u32(
+        "ranges",
+        &[
+            0x0100_0000,
+            0,
+            0, // I/O space, child addr 0
+            0,
+            0x0300_0000, // parent 0x03000000
+            0,
+            0x0001_0000, // size 0x10000
+            0x0300_0000,
+            0,
+            0, // 64-bit MMIO, child addr 0
+            4,
+            0, // parent 0x4_0000_0000
+            4,
+            0, // size 0x4_0000_0000
+        ],
+    );
+    b.prop_u32(
+        "interrupt-map",
+        &[
+            0x800, 0, 0, 32, 2, // dev 1 INTA -> PLIC 32
+            0x1000, 0, 0, 33, 2, // dev 2 INTA -> PLIC 33
+        ],
+    );
+    b.prop_u32("interrupt-map-mask", &[0x1800, 0, 0, 7]);
     b.end_node();
     b.end_node(); // soc
     b.end_node(); // root
@@ -295,6 +447,106 @@ mod tests {
         // (deduped) empty property name in the cpu children and
         // the plic node.
         assert_eq!(count(&dtb, b"interrupt-controller\0"), 5);
+    }
+
+    #[test]
+    fn dtb_advertises_pci_host_bridge() {
+        let dtb = build_dtb(128 * 1024 * 1024, "console=ttyS0", None);
+        // The ECAM host bridge node, its compatible string, and
+        // the interrupt-map that routes the two virtio-pci
+        // devices' INTA lines to the PLIC (net -> 32, blk -> 33).
+        assert_eq!(count(&dtb, b"pci@30000000\0"), 1);
+        assert_eq!(count(&dtb, b"pci-host-ecam-generic\0"), 1);
+        assert_eq!(count(&dtb, b"interrupt-map\0"), 1);
+        // No msi-parent: this machine has no IMSIC/APLIC, so
+        // Linux must use INTx.
+        assert_eq!(count(&dtb, b"msi-parent\0"), 0);
+    }
+
+    #[test]
+    fn dtb_advertises_implemented_extensions_only() {
+        let dtb = build_dtb(128 * 1024 * 1024, "console=ttyS0", None);
+        // Every implemented extension is listed once per hart in the
+        // riscv,isa-extensions string list.
+        for ext in [
+            "h",
+            "v",
+            "zvl128b",
+            "zba",
+            "zbb",
+            "zbs",
+            "zicbom",
+            "zicbop",
+            "zicboz",
+            "zicond",
+            "zicsr",
+            "zifencei",
+            "zicntr",
+            "zfhmin",
+            "zfa",
+            "zcb",
+            "zimop",
+            "zcmop",
+            "zawrs",
+            "zacas",
+            "zabha",
+            "sstc",
+            "ssccptr",
+            "sstvecd",
+            "sscounterenw",
+            "zihpm",
+            "sv48",
+            "svade",
+            "svinval",
+            "svnapot",
+            "svpbmt",
+            "supm",
+            "ssnpm",
+        ] {
+            // "h" is the first entry in the string list and also
+            // the last letter of the `riscv,isa` string
+            // ("rv64imafdcvh"); "v" is the second entry and also
+            // appears as a letter of that string. Count each
+            // together with its neighbour instead: "h\0v\0" and
+            // "v\0zvl128b\0" occur exactly once each.
+            let needle = if ext == "h" {
+                b"h\0v\0".to_vec()
+            } else if ext == "v" {
+                b"v\0zvl128b\0".to_vec()
+            } else {
+                format!("{ext}\0").into_bytes()
+            };
+            assert_eq!(
+                count(&dtb, &needle),
+                1,
+                "{ext} should be advertised exactly once"
+            );
+        }
+        // Nothing unimplemented is advertised.
+        for ext in ["sv57", "svadu", "zkt", "sstvala"] {
+            assert_eq!(
+                count(&dtb, format!("{ext}\0").as_bytes()),
+                0,
+                "{ext} must not be advertised"
+            );
+        }
+        // No "h" extension string: H is not implemented.
+        // "v" is implemented (Stage 3) and advertised once —
+        // counted with its neighbour, since it is the first
+        // entry in the list (see above).
+        assert_eq!(count(&dtb, b"v\0zvl128b\0"), 1);
+        assert_eq!(count(&dtb, b"\0h\0"), 0);
+        // virtio-net (slot 3) and virtio-rng (slot 4) nodes.
+        assert_eq!(count(&dtb, b"virtio@10004000\0"), 1);
+        assert_eq!(count(&dtb, b"virtio@10005000\0"), 1);
+        assert_eq!(count(&dtb, b"virtio@10006000\0"), 0);
+        // CBO block sizes are advertised (64 bytes).
+        assert_eq!(count(&dtb, b"riscv,cbom-block-size\0"), 1);
+        assert_eq!(count(&dtb, b"riscv,cboz-block-size\0"), 1);
+        assert_eq!(count(&dtb, b"riscv,cbop-block-size\0"), 1);
+        // mmu-type stays sv39 (the default); Sv48 is opt-in via satp.
+        assert_eq!(count(&dtb, b"riscv,sv39\0"), 1);
+        assert_eq!(count(&dtb, b"riscv,sv48\0"), 0);
     }
 
     #[test]

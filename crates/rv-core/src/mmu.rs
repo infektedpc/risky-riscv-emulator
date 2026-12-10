@@ -24,6 +24,22 @@ pub enum TrapKind {
     InstructionPageFault,
     LoadPageFault,
     StorePageFault,
+    /// Hypervisor (Stage 4): a G-stage (second-stage) fault.
+    /// `tval` is the faulting guest-physical address; the CPU
+    /// writes `htval`/`mtval` = GPA >> 2 for these. Causes:
+    /// 20 instruction, 21 load, 23 store/AMO guest-page fault.
+    InstructionGuestPageFault,
+    LoadGuestPageFault,
+    /// Hypervisor: an instruction that is illegal in VS-mode
+    /// (cause 22) — e.g. an H-only op executed in VS, or SRET /
+    /// SFENCE.VMA / WFI in VS with hstatus.VTSR / VTVM / VTW
+    /// set. `tval` is the faulting instruction word (the CPU
+    /// also writes it to `htinst`).
+    VirtualInstruction,
+    StoreGuestPageFault,
+    /// Hypervisor: ECALL from VS-mode (cause 10). VU ECALLs
+    /// stay EcallU (cause 8); HS ECALLs stay EcallS (9).
+    EcallVS,
 }
 
 impl TrapKind {
@@ -44,6 +60,11 @@ impl TrapKind {
             TrapKind::InstructionPageFault => 12,
             TrapKind::LoadPageFault => 13,
             TrapKind::StorePageFault => 15,
+            TrapKind::InstructionGuestPageFault => 20,
+            TrapKind::LoadGuestPageFault => 21,
+            TrapKind::VirtualInstruction => 22,
+            TrapKind::StoreGuestPageFault => 23,
+            TrapKind::EcallVS => 10,
         }
     }
 }
@@ -72,6 +93,558 @@ pub struct Decoded {
     pub raw: u32,
     pub len: u64,
     pub cached: bool,
+}
+
+/// Max instructions in one decoded block (Stage 6, block
+/// chaining): 32, the same cap as the old inline block loop,
+/// so a block is at most one old block's worth of
+/// fall-through instructions.
+pub const BLOCK_INSTRS: usize = 32;
+
+/// Max instructions retired by one `step()` call when blocks
+/// are chained (Stage 6): four blocks' worth. Interrupt
+/// latency stays bounded because the CPU checks for a pending
+/// interrupt at every block boundary, not only at the cap.
+pub const CHAIN_MAX: u64 = 128;
+
+/// Result of fetching one decoded block (see
+/// [`MemoryBus::fetch_block`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockInfo {
+    /// Instructions in `out[0..len]` (0 when the first fetch
+    /// faulted — see `fault`).
+    pub len: usize,
+    /// The last instruction is a control transfer (Jal/Jalr/
+    /// Branch): its target is the next block's start, so the
+    /// CPU chains to it instead of returning to the dispatcher.
+    pub ends_control: bool,
+    /// The last instruction ends chaining after it retires
+    /// (a CSR write, fence, WFI, return, vector op, ECALL/
+    /// EBREAK, or an Illegal): the CPU must return to `step()`
+    /// so VM state is re-synced before the next instruction.
+    pub ends_terminator: bool,
+    /// Fetch fault part-way through the block: the CPU executes
+    /// the `len` fetched prefix first, then takes this trap at
+    /// `fault_pc` — the faulting instruction is never skipped.
+    pub fault: Option<(u64, Trap)>,
+}
+
+/// True when `instr` is a control transfer (Jal/Jalr/Branch).
+/// A block ends after one of these: the target is the next
+/// block's start (the successor pointer, in effect).
+pub fn is_control_transfer(instr: &crate::decode::Instruction) -> bool {
+    matches!(
+        instr,
+        crate::decode::Instruction::Jal { .. }
+            | crate::decode::Instruction::Jalr { .. }
+            | crate::decode::Instruction::Branch { .. }
+    )
+}
+
+/// True when executing `instr` must end a block after it
+/// retires: it changes machine state the block loop cannot see
+/// (a CSR write, a fence, a privilege change, sleep, a vector
+/// op). This is the same rule `Cpu::block_terminates` uses —
+/// it delegates to this function, so the two cannot drift.
+/// A CSR op writes iff it is CSRRW, or CSRRS/CSRRC with a
+/// nonzero source (rs1 != x0 / zimm != 0) — the read-only
+/// forms are plain reads and the block continues past them.
+pub fn is_block_terminator(instr: &crate::decode::Instruction) -> bool {
+    use crate::decode::{CsrOp, CsrSrc};
+    match instr {
+        crate::decode::Instruction::Csr { op, src, .. } => match op {
+            CsrOp::Write => true,
+            CsrOp::Set | CsrOp::Clear => match src {
+                CsrSrc::Reg(r) => *r != 0,
+                CsrSrc::Imm(i) => *i != 0,
+            },
+        },
+        crate::decode::Instruction::Fence
+        | crate::decode::Instruction::FenceI
+        | crate::decode::Instruction::SfenceVma { .. }
+        | crate::decode::Instruction::Hfence { .. }
+        | crate::decode::Instruction::Hlv { .. }
+        | crate::decode::Instruction::Hsv { .. }
+        | crate::decode::Instruction::Wfi
+        | crate::decode::Instruction::Mret
+        | crate::decode::Instruction::Sret
+        | crate::decode::Instruction::Hret
+        | crate::decode::Instruction::VSet { .. }
+        | crate::decode::Instruction::VLoad { .. }
+        | crate::decode::Instruction::VStore { .. }
+        | crate::decode::Instruction::VOp { .. } => true,
+        _ => false,
+    }
+}
+
+/// Build one block starting at `pc` by fetching + decoding
+/// sequentially into `out`, stopping after a control transfer,
+/// a block-terminating instruction, an ECALL/EBREAK, an
+/// Illegal, or [`BLOCK_INSTRS`] instructions. A fetch fault
+/// stops the build and is reported in `BlockInfo::fault`
+/// (the prefix already in `out` still executes first).
+/// This is the shared builder for the trait-default
+/// `fetch_block` and for the cached overrides below.
+pub fn build_block<B: MemoryBus + ?Sized>(
+    bus: &mut B,
+    pc: u64,
+    out: &mut [Decoded; BLOCK_INSTRS],
+) -> Result<BlockInfo, Trap> {
+    let mut len = 0usize;
+    let mut cur_pc = pc;
+    let mut info = BlockInfo {
+        len: 0,
+        ends_control: false,
+        ends_terminator: false,
+        fault: None,
+    };
+    while len < BLOCK_INSTRS {
+        match bus.fetch_decoded(cur_pc) {
+            Ok(decoded) => {
+                let (instr, dlen) = (decoded.instr, decoded.len);
+                out[len] = decoded;
+                len += 1;
+                cur_pc = cur_pc.wrapping_add(dlen);
+                if is_control_transfer(&instr) {
+                    info.ends_control = true;
+                    break;
+                }
+                if is_block_terminator(&instr)
+                    || matches!(
+                        instr,
+                        crate::decode::Instruction::Ecall
+                            | crate::decode::Instruction::Ebreak
+                            | crate::decode::Instruction::Illegal(_)
+                    )
+                {
+                    info.ends_terminator = true;
+                    break;
+                }
+            }
+            Err(trap) => {
+                info.fault = Some((cur_pc, trap));
+                break;
+            }
+        }
+    }
+    info.len = len;
+    Ok(info)
+}
+
+/// One cached decoded block (Stage 6): up to [`BLOCK_INSTRS`]
+/// decoded instructions starting at `start_pc`, with the
+/// physical addresses of its first and last instructions so
+/// a code write to either page invalidates it (see
+/// [`BlockCache`]). `tag` names the translation state it was
+/// built under (satp/vsatp/hgatp/privilege/virt/pmm for a
+/// translating bus, 0 for a flat bus); `gen` is the bus's
+/// code generation at build time (bumped by FENCE.I,
+/// SFENCE.VMA, satp/hypervisor changes, and snapshot
+/// restore); `epoch0`/`epoch1` are the per-page code-write
+/// epochs for the first/last instruction pages.
+#[derive(Debug, Clone, Copy)]
+struct BlockEntry {
+    valid: bool,
+    start_pc: u64,
+    start_pa: u64,
+    end_pa: u64,
+    tag: u64,
+    gen: u64,
+    epoch0: u64,
+    epoch1: u64,
+    len: usize,
+    ends_control: bool,
+    ends_terminator: bool,
+    instrs: [Decoded; BLOCK_INSTRS],
+}
+
+impl BlockEntry {
+    const INVALID: Self = Self {
+        valid: false,
+        start_pc: 0,
+        start_pa: 0,
+        end_pa: 0,
+        tag: 0,
+        gen: 0,
+        epoch0: 0,
+        epoch1: 0,
+        len: 0,
+        ends_control: false,
+        ends_terminator: false,
+        instrs: [Decoded {
+            instr: crate::decode::Instruction::Illegal(0),
+            raw: 0,
+            len: 2,
+            cached: false,
+        }; BLOCK_INSTRS],
+    };
+}
+
+/// Decoded-block table (Stage 6, block chaining), shared by
+/// [`FlatMemory`] and [`Sv39Memory`].
+///
+/// Direct-mapped, 256 entries keyed by block-start PC, each
+/// holding a whole block so the CPU can execute a block
+/// without a `fetch_decoded` call per instruction, then jump
+/// straight to the successor block (the block after a control
+/// transfer) instead of returning to the dispatcher.
+///
+/// Correctness (no stale blocks — this is the part that has
+/// to be right, or chaining is a bug factory):
+/// * Per-page code-write epochs: `epochs[hash(pa page)]` is
+///   bumped on every store to that physical page (via the
+///   same paths that invalidate the decode cache). A block
+///   lookup re-checks the epochs for its first and last
+///   instruction pages; a mismatch is a miss and the block
+///   is rebuilt from the new bytes. A hash collision only
+///   causes a spurious rebuild, never a stale hit.
+/// * `gen` is bumped on FENCE.I, SFENCE.VMA, satp /
+///   hypervisor-state changes, and snapshot restore, so a
+///   page-table remap (which the guest must fence) cannot
+///   serve a block built under the old mapping.
+/// * `tag` + `start_pa` are checked on lookup: a block built
+///   under a different root / privilege / virtualization
+///   state, or for a VA that now maps to a different PA,
+///   misses. Decoded instructions depend only on the bytes
+///   at the PA, and every memory access inside a block still
+///   goes through the bus with the current translation
+///   state, so a hit is only ever served for identical bytes.
+/// * Cross-hart code writes are not invalidated here, exactly
+///   as the per-hart decode cache is not today: code is
+///   read-only after load in practice, and a hart that writes
+///   another hart's code must FENCE.I on that hart.
+pub struct BlockCache {
+    entries: Box<[BlockEntry; BLOCK_CACHE_SIZE]>,
+    epochs: Box<[u64; BLOCK_EPOCH_SIZE]>,
+    gen: u64,
+}
+
+/// Direct-mapped block-table size (power of two).
+pub const BLOCK_CACHE_SIZE: usize = 256;
+
+/// Per-page code-write epoch table size (power of two).
+const BLOCK_EPOCH_SIZE: usize = 1024;
+
+impl Default for BlockCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BlockCache {
+    pub fn new() -> Self {
+        Self {
+            entries: vec![BlockEntry::INVALID; BLOCK_CACHE_SIZE]
+                .into_boxed_slice()
+                .try_into()
+                .expect("block cache is BLOCK_CACHE_SIZE entries"),
+            epochs: Box::new([0u64; BLOCK_EPOCH_SIZE]),
+            gen: 0,
+        }
+    }
+
+    fn epoch_idx(pa: u64) -> usize {
+        ((pa >> 12) as usize) & (BLOCK_EPOCH_SIZE - 1)
+    }
+
+    /// A store wrote to physical page `pa`: bump its epoch.
+    /// Called from the same paths that invalidate the decode
+    /// cache, so the two caches always agree about staleness.
+    pub fn bump_page(&mut self, pa: u64) {
+        let idx = Self::epoch_idx(pa);
+        self.epochs[idx] = self.epochs[idx].wrapping_add(1);
+    }
+
+    /// Something changed the translation state globally
+    /// (FENCE.I, SFENCE.VMA, a satp / hypervisor change):
+    /// every cached block is stale until rebuilt.
+    pub fn bump_gen(&mut self) {
+        self.gen = self.gen.wrapping_add(1);
+    }
+
+    /// Snapshot restore: drop every cached block outright.
+    pub fn flush(&mut self) {
+        for e in self.entries.iter_mut() {
+            e.valid = false;
+        }
+        self.gen = self.gen.wrapping_add(1);
+    }
+
+    /// Look a block up by its start VA/PA and translation
+    /// tag. Returns (len, ends_control, ends_terminator,
+    /// instrs) on a hit — a copy, so the caller executes
+    /// from its own buffer and the cache is never borrowed
+    /// across execution.
+    pub fn lookup(
+        &self,
+        start_pc: u64,
+        start_pa: u64,
+        tag: u64,
+    ) -> Option<(usize, bool, bool, [Decoded; BLOCK_INSTRS])> {
+        let idx = ((start_pc >> 1) as usize) & (BLOCK_CACHE_SIZE - 1);
+        let e = self.entries[idx];
+        if !e.valid || e.start_pc != start_pc || e.start_pa != start_pa || e.tag != tag {
+            return None;
+        }
+        if e.gen != self.gen {
+            return None;
+        }
+        if self.epochs[Self::epoch_idx(e.start_pa)] != e.epoch0
+            || self.epochs[Self::epoch_idx(e.end_pa)] != e.epoch1
+        {
+            return None;
+        }
+        Some((e.len, e.ends_control, e.ends_terminator, e.instrs))
+    }
+
+    /// Insert a freshly built block. `end_pa` is the physical
+    /// address of its last instruction.
+    pub fn insert(
+        &mut self,
+        start_pc: u64,
+        start_pa: u64,
+        end_pa: u64,
+        tag: u64,
+        instrs: &[Decoded; BLOCK_INSTRS],
+        info: BlockInfo,
+    ) {
+        let idx = ((start_pc >> 1) as usize) & (BLOCK_CACHE_SIZE - 1);
+        self.entries[idx] = BlockEntry {
+            valid: true,
+            start_pc,
+            start_pa,
+            end_pa,
+            tag,
+            gen: self.gen,
+            epoch0: self.epochs[Self::epoch_idx(start_pa)],
+            epoch1: self.epochs[Self::epoch_idx(end_pa)],
+            len: info.len,
+            ends_control: info.ends_control,
+            ends_terminator: info.ends_terminator,
+            instrs: *instrs,
+        };
+    }
+}
+
+/// A GDB watchpoint (Stage 7): a virtual-address range that
+/// stops the guest when a data access overlaps it. `kind`
+/// names which accesses count: `Read` (Z3), `Write` (Z4), or
+/// `Access` (either — used for AMO read-modify-writes, which
+/// are both). An instruction fetch never counts: fetches go
+/// through `fetch_u16` / `fetch_u32` / `fetch_decoded`, not
+/// through the data read/write path, so a watchpoint on code
+/// bytes does not fire when the code merely executes (use a
+/// Z2 hardware breakpoint for that — pc-checked, like Z0/Z1).
+/// A hit is recorded only for an access that succeeds: a
+/// faulting access traps instead, and the hit never latches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchpointKind {
+    Read,
+    Write,
+    Access,
+}
+
+/// One watchpoint: `[addr, addr + len)` in guest virtual
+/// addresses. `len` is 0 only for a watchpoint that was never
+/// armed (see [`Watchpoint::matches`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Watchpoint {
+    pub addr: u64,
+    pub len: u64,
+    pub kind: WatchpointKind,
+}
+
+impl Watchpoint {
+    /// True when a data access of `len` bytes at `addr`, of
+    /// `kind`, overlaps this watchpoint's range and the kind
+    /// matches (`Access` matches either direction).
+    pub fn matches(&self, addr: u64, len: u64, kind: WatchpointKind) -> bool {
+        if self.len == 0 || len == 0 {
+            return false;
+        }
+        let kind_ok = match (self.kind, kind) {
+            (WatchpointKind::Access, _) => true,
+            (_, WatchpointKind::Access) => true,
+            (a, b) => a == b,
+        };
+        if !kind_ok {
+            return false;
+        }
+        let self_end = self.addr.saturating_add(self.len);
+        let acc_end = addr.saturating_add(len);
+        addr < self_end && self.addr < acc_end
+    }
+}
+
+/// A recorded watchpoint hit: the watchpoint's own address
+/// (what GDB's `watch:` stop reply reports) and which kind
+/// of access triggered it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WatchpointHit {
+    pub addr: u64,
+    pub kind: WatchpointKind,
+}
+
+/// Physical Memory Protection (Stage 8): 16 entries, as in
+/// the privileged spec §3.7 (privileged 1.12, without
+/// Smepmp — see below).
+///
+/// * One entry is a masked `pmpcfg` byte (L/A/R/W/X) plus a
+///   `pmpaddr` value (physical address >> 2, 54 bits on RV64).
+///   The addressing modes are OFF (A=0, never matches), TOR
+///   (A=1: `[pmpaddr[i-1]<<2, pmpaddr[i]<<2)`, lower bound 0
+///   for i=0), NA4 (A=2: one 4-byte word), and NAPOT (A=3:
+///   a naturally aligned power-of-two region, size from the
+///   trailing ones of `pmpaddr`).
+/// * Matching is lowest-numbered-entry-wins. No matching entry
+///   denies S/U and allows M. A matching UNLOCKED entry allows
+///   an M-mode access regardless of its R/W/X bits; a matching
+///   LOCKED entry enforces its permissions on M too. (This is
+///   why the firmware grant in `CsrFile::apply_firmware_pmp`
+///   is unlocked: it grants S/U without constraining M.)
+/// * Smepmp is NOT implemented: `mseccfg` reads 0, so there is
+///   no MML/MMWP/RLB — M-mode has no whitelist policy and no
+///   lockdown mode.
+/// * Page-table-walk PTE reads are NOT PMP-checked here. The
+///   spec applies PMP to them (effective privilege S), but this
+///   emulator's walker reads PTEs straight from the inner bus;
+///   that is a known gap, owed — explicit CPU accesses (fetch /
+///   load / store / AMO / LR / SC, including HLV) are checked.
+/// * The DTB advertises no PMP property (there is no standard
+///   one): firmware discovers the 16 entries by probing the
+///   CSRs, exactly as OpenSBI does.
+// Number of PMP entries implemented (pmpcfg0 + pmpcfg2).
+pub const PMP_ENTRIES: usize = 16;
+
+/// One PMP entry: the masked `pmpcfg` byte and the raw
+/// `pmpaddr` value (already masked to 54 bits by the CSR file).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PmpEntry {
+    pub cfg: u8,
+    pub addr: u64,
+}
+
+impl PmpEntry {
+    /// An OFF entry (never matches).
+    pub const OFF: Self = Self { cfg: 0, addr: 0 };
+
+    /// Addressing mode: 0 OFF, 1 TOR, 2 NA4, 3 NAPOT.
+    pub fn mode(&self) -> u8 {
+        (self.cfg >> 3) & 0x3
+    }
+
+    /// Locked bit (L).
+    pub fn locked(&self) -> bool {
+        self.cfg & 0x80 != 0
+    }
+
+    fn read(&self) -> bool {
+        self.cfg & 1 != 0
+    }
+
+    fn write(&self) -> bool {
+        self.cfg & 2 != 0
+    }
+
+    fn exec(&self) -> bool {
+        self.cfg & 4 != 0
+    }
+
+    /// The physical range `[lo, hi)` this entry matches, or
+    /// `None` when A=OFF. `prev_addr` is `pmpaddr[i-1]` (0 for
+    /// i=0) — TOR's lower bound. A TOR range with hi <= lo is
+    /// empty and never matches (it is still `Some`, so the
+    /// caller can tell "matched an empty range" from "OFF" —
+    /// both deny, but only the first is a match).
+    pub fn range(&self, prev_addr: u64) -> Option<(u64, u64)> {
+        match self.mode() {
+            0 => None,
+            1 => {
+                let lo = prev_addr << 2;
+                let hi = self.addr << 2;
+                Some((lo, hi))
+            }
+            2 => {
+                let lo = self.addr << 2;
+                Some((lo, lo.wrapping_add(4)))
+            }
+            _ => {
+                // NAPOT: trailing ones of pmpaddr count the size.
+                // t trailing ones -> size 2^(t+3), base aligned to
+                // size (the low t bits of pmpaddr are the ones).
+                let t = self.addr.trailing_ones();
+                let size = if t >= 61 { u64::MAX } else { 1u64 << (t + 3) };
+                let base = if t >= 64 {
+                    0
+                } else {
+                    (self.addr & !((1u64 << t).wrapping_sub(1))) << 2
+                };
+                Some((base, base.saturating_add(size)))
+            }
+        }
+    }
+
+    /// Whether this entry permits an access of `kind` (the
+    /// page-table permission sense: fetch needs X, load needs
+    /// R, store needs W; HLVX needs X, like its PTE check).
+    fn permits(&self, kind: AccessKind) -> bool {
+        match kind {
+            AccessKind::Fetch => self.exec(),
+            AccessKind::Load => self.read(),
+            AccessKind::Store => self.write(),
+            AccessKind::Hlvx => self.exec(),
+        }
+    }
+}
+
+/// The range `[lo, hi)` of the lowest-numbered PMP entry
+/// matching `pa`, or `None` when no entry matches.
+pub fn pmp_match_range(entries: &[PmpEntry; PMP_ENTRIES], pa: u64) -> Option<(u64, u64)> {
+    for i in 0..PMP_ENTRIES {
+        let prev = if i == 0 { 0 } else { entries[i - 1].addr };
+        if let Some((lo, hi)) = entries[i].range(prev) {
+            if pa >= lo && pa < hi {
+                return Some((lo, hi));
+            }
+        }
+    }
+    None
+}
+
+/// Whether the PMP entries permit an access to `pa` of `kind`
+/// at effective privilege `eff` (WARL encoding: 0 = U, 1 = S,
+/// 3 = M). Lowest matching entry decides; no match denies S/U
+/// and allows M; a matching unlocked entry allows M outright.
+fn pmp_permits(entries: &[PmpEntry; PMP_ENTRIES], pa: u64, kind: AccessKind, eff: u64) -> bool {
+    for i in 0..PMP_ENTRIES {
+        let prev = if i == 0 { 0 } else { entries[i - 1].addr };
+        if let Some((lo, hi)) = entries[i].range(prev) {
+            if pa >= lo && pa < hi {
+                if eff == 3 && !entries[i].locked() {
+                    return true;
+                }
+                return entries[i].permits(kind);
+            }
+        }
+    }
+    // No match: M-mode is allowed, S/U denied.
+    eff == 3
+}
+
+/// Build the PMP entry table from a CSR file (the CPU pushes
+/// this into the bus on every step via
+/// [`MemoryBus::set_pmp`]).
+pub fn pmp_entries_from_csrs(csrs: &crate::csr::CsrFile) -> [PmpEntry; PMP_ENTRIES] {
+    let mut entries = [PmpEntry::OFF; PMP_ENTRIES];
+    for (i, entry) in entries.iter_mut().enumerate() {
+        *entry = PmpEntry {
+            cfg: csrs.pmp_cfg(i),
+            // Masked here as well as in the CSR write path: a
+            // raw snapshot restore could carry unmasked bits.
+            addr: csrs.raw(crate::csr::CSR_PMPADDR0 + i as u16) & crate::csr::PMPADDR_MASK,
+        };
+    }
+    entries
 }
 
 /// The memory bus: byte-addressable, little-endian, fault-returning.
@@ -141,6 +714,24 @@ pub trait MemoryBus {
         })
     }
 
+    /// Fetch one decoded block starting at `pc` into `out`
+    /// (Stage 6, block chaining). Default: build it on the spot
+    /// with [`build_block`] — no caching, so any bus is correct
+    /// even without a block table. [`FlatMemory`] and
+    /// [`Sv39Memory`] override this with their [`BlockCache`]:
+    /// a hit copies the cached block into `out` (marked
+    /// `cached`) instead of re-fetching and re-decoding every
+    /// instruction. The returned [`BlockInfo`] says whether
+    /// the block ends with a control transfer (chain to its
+    /// target) or a terminator (return to the dispatcher).
+    fn fetch_block(
+        &mut self,
+        pc: u64,
+        out: &mut [Decoded; BLOCK_INSTRS],
+    ) -> Result<BlockInfo, Trap> {
+        build_block(self, pc, out)
+    }
+
     /// FENCE.I: drop cached decoded instructions. Default: no-op —
     /// only a bus with a decode cache has anything to drop. A guest
     /// must execute FENCE.I after modifying code it may execute
@@ -157,6 +748,93 @@ pub trait MemoryBus {
     /// instruction (a CSR write, trap entry, or trap return) is
     /// visible to the next fetch.
     fn set_vm_state(&mut self, _satp: u64, _privilege: u64, _sum: bool, _mxr: bool) {}
+
+    /// Set the effective privilege for loads/stores (MPRV, mstatus
+    /// bit 17). The CPU calls this on every step after
+    /// `set_vm_state`, when MPRV is set in M-mode; the data
+    /// privilege then replaces the current privilege for
+    /// translation and permission checks on loads and stores
+    /// (never for fetches). Default: no-op — only translating
+    /// buses ([`Sv39Memory`]) use it, and `set_vm_state` resets
+    /// the data privilege to the current privilege, so a stale
+    /// MPRV can never leak into a later step.
+    fn set_data_privilege(&mut self, _privilege: u64) {}
+
+    /// Set the hypervisor translation state (H extension,
+    /// Stage 4): `hgatp` (the G-stage root, mode 0 = Bare,
+    /// 8 = Sv39x4, 9 = Sv48x4), `vsatp` (the VS-stage root,
+    /// used instead of `satp` when `virt` is true), and
+    /// whether the hart is currently virtualized (V=1, i.e.
+    /// VS/VU). `mxr_g` is the HS-level MXR bit: it makes
+    /// execute-only pages readable at the G-stage (and, with
+    /// `mxr` from `set_vm_state`, at the first stage too —
+    /// the two are separate because `vsstatus`.MXR only
+    /// overrides the first stage). Default: no-op — only
+    /// translating buses ([`Sv39Memory`]) use it. The CPU
+    /// calls this on every step, after `set_vm_state`.
+    fn set_hypervisor_state(&mut self, _hgatp: u64, _vsatp: u64, _virt: bool, _mxr_g: bool) {}
+
+    /// Set HLVX mode for the next load (H, Stage 4): loads check
+    /// execute permission instead of read, in both translation
+    /// stages. Default: no-op — only translating buses
+    /// ([`Sv39Memory`]) use it. The CPU sets it around an
+    /// HLVX load and clears it right after; `set_vm_state`
+    /// also clears it, so a trapped HLVX can never leak the
+    /// mode into the next step.
+    fn set_hlvx(&mut self, _hlvx: bool) {}
+
+    /// Set the pointer-masking mode (Supm/Ssnpm, `senvcfg`.PMM):
+    /// 0 = off, nonzero = mask the top 7 VA bits for S/U
+    /// translation. Default: no-op — only translating buses
+    /// ([`Sv39Memory`]) use it.
+    fn set_pmm(&mut self, _pmm: u64) {}
+
+    /// Push the PMP entries (Stage 8, from the CPU's
+    /// `pmpcfg`/`pmpaddr` CSRs — see
+    /// [`pmp_entries_from_csrs`]). Default: no-op — only
+    /// translating buses ([`Sv39Memory`]) enforce PMP; a flat
+    /// user-mode bus has no M-mode firmware to configure it,
+    /// and enforcing an all-OFF PMP there would deny every
+    /// U-mode access. The CPU calls this on every step, so a
+    /// PMP CSR write is visible to the next access.
+    fn set_pmp(&mut self, _entries: &[PmpEntry; PMP_ENTRIES]) {}
+
+    /// Enable or suppress PMP enforcement (Stage 8). The GDB
+    /// stub turns it off while it does its own memory
+    /// reads/writes (`m` / `M` / `X` packets): a debugger
+    /// access bypasses PMP, like a real debug module (the
+    /// physical `read_pa`/`write_pa` path bypasses the
+    /// translating bus entirely). Guest accesses always
+    /// enforce. Default: no-op.
+    fn set_pmp_enabled(&mut self, _enabled: bool) {}
+
+    /// Install the GDB watchpoints for this bus (Stage 7,
+    /// Z3/Z4). Replaces any previous set and clears a latched
+    /// hit, so re-installing the same list re-arms the
+    /// watchpoints. Default: no-op — only buses that
+    /// implement watchpoints ([`FlatMemory`], [`Sv39Memory`])
+    /// store them; a plain device bus never sees guest data
+    /// accesses through this trait.
+    fn set_watchpoints(&mut self, _wps: &[Watchpoint]) {}
+
+    /// The first watchpoint hit recorded since the last
+    /// [`MemoryBus::clear_watch_hit`] (or since the list was
+    /// installed), if any. Default: None.
+    fn watch_hit(&self) -> Option<WatchpointHit> {
+        None
+    }
+
+    /// Drop a latched watchpoint hit without changing the
+    /// installed list. Default: no-op.
+    fn clear_watch_hit(&mut self) {}
+
+    /// Enable or suppress watchpoint recording (Stage 7). The
+    /// GDB stub turns it off while it does its own memory
+    /// reads/writes (`m` / `M` / `X` packets): a debugger
+    /// access must not trip a watchpoint the guest set. Guest
+    /// instruction accesses always record (when a list is
+    /// installed). Default: no-op.
+    fn set_watchpoints_enabled(&mut self, _enabled: bool) {}
 
     /// Register an LR/SC reservation for `hart` at `addr` in the
     /// shared bus. Default: no-op — a private bus (e.g.
@@ -181,25 +859,106 @@ pub trait MemoryBus {
     /// Atomic read-modify-write (AMO.*): read the value at `addr`,
     /// apply `op` with `operand`, write the result back, and return
     /// the ORIGINAL value — atomically with respect to other harts.
-    /// `size` is 4 (W, 32-bit with sign extension) or 8 (D). Default:
-    /// plain read + compute + write — a private bus has one hart, so
+    /// `size` is 1 (B, Zabha), 2 (H, Zabha), 4 (W) or 8 (D); the
+    /// returned value is sign-extended for B/H/W. Default: plain
+    /// read + compute + write — a private bus has one hart, so
     /// nothing can interleave. A shared bus must hold its atomicity
     /// lock across the whole operation.
     fn amo(&mut self, addr: u64, size: u64, op: AmoOp, operand: u64) -> Result<u64, Trap> {
-        let (old, new_val) = if size == 4 {
-            let old32 = self.read_u32(addr)?;
-            let n32 = amo_apply32(op, old32, operand as u32);
-            (crate::decode::sext32(old32), n32 as u64)
-        } else {
-            let old = self.read_u64(addr)?;
-            (old, amo_apply64(op, old, operand))
+        let (old, new_val) = match size {
+            1 => {
+                let old8 = self.read_u8(addr)?;
+                (
+                    crate::decode::sext8(old8),
+                    amo_apply8(op, old8, operand as u8) as u64,
+                )
+            }
+            2 => {
+                let old16 = self.read_u16(addr)?;
+                (
+                    crate::decode::sext16(old16),
+                    amo_apply16(op, old16, operand as u16) as u64,
+                )
+            }
+            4 => {
+                let old32 = self.read_u32(addr)?;
+                let n32 = amo_apply32(op, old32, operand as u32);
+                (crate::decode::sext32(old32), n32 as u64)
+            }
+            _ => {
+                let old = self.read_u64(addr)?;
+                (old, amo_apply64(op, old, operand))
+            }
         };
-        if size == 4 {
-            self.write_u32(addr, new_val as u32)?;
-        } else {
-            self.write_u64(addr, new_val)?;
+        match size {
+            1 => self.write_u8(addr, new_val as u8)?,
+            2 => self.write_u16(addr, new_val as u16)?,
+            4 => self.write_u32(addr, new_val as u32)?,
+            _ => self.write_u64(addr, new_val)?,
         }
         Ok(old)
+    }
+
+    /// Atomic compare-and-swap (AMOCAS, Zacas): read the value at
+    /// `addr`; if it equals `compare`, store `swap`. Returns the
+    /// ORIGINAL value (sign-extended for B/H/W). `size` is 1 (B),
+    /// 2 (H), 4 (W) or 8 (D); the 128-bit form is [`MemoryBus::cas_q`].
+    /// Default: plain read + conditional write. A shared bus must
+    /// hold its atomicity lock across the whole operation.
+    fn cas(&mut self, addr: u64, size: u64, compare: u64, swap: u64) -> Result<u64, Trap> {
+        // Read the old value, compare only the low `size` bytes,
+        // and store `swap` (truncated to `size` bytes) on a match.
+        let (old, matched) = match size {
+            1 => {
+                let old8 = self.read_u8(addr)?;
+                (crate::decode::sext8(old8), old8 == compare as u8)
+            }
+            2 => {
+                let old16 = self.read_u16(addr)?;
+                (crate::decode::sext16(old16), old16 == compare as u16)
+            }
+            4 => {
+                let old32 = self.read_u32(addr)?;
+                (crate::decode::sext32(old32), old32 == compare as u32)
+            }
+            _ => {
+                let old = self.read_u64(addr)?;
+                (old, old == compare)
+            }
+        };
+        if matched {
+            match size {
+                1 => self.write_u8(addr, swap as u8)?,
+                2 => self.write_u16(addr, swap as u16)?,
+                4 => self.write_u32(addr, swap as u32)?,
+                _ => self.write_u64(addr, swap)?,
+            }
+        }
+        Ok(old)
+    }
+
+    /// Atomic compare-and-swap of a 128-bit value (AMOCAS.Q,
+    /// Zacas): read the 16 bytes at `addr` as two 64-bit halves;
+    /// if they equal (`compare_lo`, `compare_hi`), store
+    /// (`swap_lo`, `swap_hi`). Returns the original low half
+    /// (the caller reads the high half from the destination
+    /// register pair directly — see `Cpu::execute_amo`).
+    /// Default: two plain 64-bit reads + conditional writes.
+    fn cas_q(
+        &mut self,
+        addr: u64,
+        compare_lo: u64,
+        compare_hi: u64,
+        swap_lo: u64,
+        swap_hi: u64,
+    ) -> Result<(u64, u64), Trap> {
+        let old_lo = self.read_u64(addr)?;
+        let old_hi = self.read_u64(addr.wrapping_add(8))?;
+        if old_lo == compare_lo && old_hi == compare_hi {
+            self.write_u64(addr, swap_lo)?;
+            self.write_u64(addr.wrapping_add(8), swap_hi)?;
+        }
+        Ok((old_lo, old_hi))
     }
 
     /// Load-reserved: read the value at `addr` and register the
@@ -282,6 +1041,36 @@ pub enum AmoOp {
     Max,
     Minu,
     Maxu,
+}
+
+/// Apply an AMO operation to 8-bit operands (Zabha).
+pub fn amo_apply8(op: AmoOp, old: u8, operand: u8) -> u8 {
+    match op {
+        AmoOp::Add => old.wrapping_add(operand),
+        AmoOp::Swap => operand,
+        AmoOp::Xor => old ^ operand,
+        AmoOp::Or => old | operand,
+        AmoOp::And => old & operand,
+        AmoOp::Min => (old as i8).min(operand as i8) as u8,
+        AmoOp::Max => (old as i8).max(operand as i8) as u8,
+        AmoOp::Minu => old.min(operand),
+        AmoOp::Maxu => old.max(operand),
+    }
+}
+
+/// Apply an AMO operation to 16-bit operands (Zabha).
+pub fn amo_apply16(op: AmoOp, old: u16, operand: u16) -> u16 {
+    match op {
+        AmoOp::Add => old.wrapping_add(operand),
+        AmoOp::Swap => operand,
+        AmoOp::Xor => old ^ operand,
+        AmoOp::Or => old | operand,
+        AmoOp::And => old & operand,
+        AmoOp::Min => (old as i16).min(operand as i16) as u16,
+        AmoOp::Max => (old as i16).max(operand as i16) as u16,
+        AmoOp::Minu => old.min(operand),
+        AmoOp::Maxu => old.max(operand),
+    }
 }
 
 /// Apply an AMO operation to 32-bit operands.
@@ -369,6 +1158,20 @@ pub struct FlatMemory {
     base: u64,
     data: Vec<u8>,
     perms: Vec<Perms>,
+    /// Decoded-block table (Stage 6): VA == PA here, so the
+    /// tag is always 0 and a store bumps the epoch for the
+    /// page it wrote.
+    blocks: BlockCache,
+    /// GDB watchpoints (Stage 7, Z3/Z4): checked on every
+    /// successful data read/write through this bus. Fetches
+    /// bypass them (see `fetch_u16` / `fetch_u32`, which call
+    /// `load` directly instead of the noting read path).
+    watchpoints: Vec<Watchpoint>,
+    /// False while the GDB stub does its own memory access
+    /// (its reads/writes must not trip a watchpoint).
+    watch_enabled: bool,
+    /// First hit since install / last clear, if any.
+    watch_hit: Option<WatchpointHit>,
 }
 
 impl FlatMemory {
@@ -379,6 +1182,30 @@ impl FlatMemory {
             base,
             data: vec![0; size],
             perms: vec![Perms::RWX; pages],
+            blocks: BlockCache::new(),
+            watchpoints: Vec::new(),
+            watch_enabled: true,
+            watch_hit: None,
+        }
+    }
+
+    /// Record a data access against the installed watchpoints:
+    /// the first matching watchpoint latches a hit (later
+    /// accesses in the same step do not overwrite it). Called
+    /// only after the access succeeded, so a faulting access
+    /// never latches.
+    fn note_access(&mut self, addr: u64, len: u64, kind: WatchpointKind) {
+        if !self.watch_enabled || self.watch_hit.is_some() {
+            return;
+        }
+        for wp in &self.watchpoints {
+            if wp.matches(addr, len, kind) {
+                self.watch_hit = Some(WatchpointHit {
+                    addr: wp.addr,
+                    kind: wp.kind,
+                });
+                return;
+            }
         }
     }
 
@@ -410,11 +1237,15 @@ impl FlatMemory {
 
     /// Raw byte copy into the region, bypassing permissions (loader use).
     /// Returns false if any part lies outside the region.
+    /// A loader write may overwrite code a block was built from,
+    /// so it bumps the code generation (any cached block misses
+    /// and is rebuilt from the new bytes).
     pub fn write_bytes(&mut self, addr: u64, data: &[u8]) -> bool {
         let Some(off) = self.offset(addr, data.len() as u64) else {
             return false;
         };
         self.data[off..off + data.len()].copy_from_slice(data);
+        self.blocks.bump_gen();
         true
     }
 
@@ -497,41 +1328,81 @@ impl FlatMemory {
         self.check(addr, N as u64, true)?;
         let off = (addr - self.base) as usize;
         self.data[off..off + N].copy_from_slice(&bytes);
+        // A store may overwrite code: bump the epoch for the
+        // page(s) written, so any block built from those bytes
+        // misses and is rebuilt (see BlockCache).
+        self.blocks.bump_page(addr);
+        if N > 1 {
+            self.blocks.bump_page(addr.wrapping_add(N as u64 - 1));
+        }
         Ok(())
     }
 }
 
 impl MemoryBus for FlatMemory {
     fn read_u8(&mut self, addr: u64) -> Result<u8, Trap> {
-        Ok(self.load::<1>(addr)?[0])
+        let v = self.load::<1>(addr)?[0];
+        self.note_access(addr, 1, WatchpointKind::Read);
+        Ok(v)
     }
 
     fn read_u16(&mut self, addr: u64) -> Result<u16, Trap> {
-        Ok(u16::from_le_bytes(self.load::<2>(addr)?))
+        let v = u16::from_le_bytes(self.load::<2>(addr)?);
+        self.note_access(addr, 2, WatchpointKind::Read);
+        Ok(v)
     }
 
     fn read_u32(&mut self, addr: u64) -> Result<u32, Trap> {
-        Ok(u32::from_le_bytes(self.load::<4>(addr)?))
+        let v = u32::from_le_bytes(self.load::<4>(addr)?);
+        self.note_access(addr, 4, WatchpointKind::Read);
+        Ok(v)
     }
 
     fn read_u64(&mut self, addr: u64) -> Result<u64, Trap> {
-        Ok(u64::from_le_bytes(self.load::<8>(addr)?))
+        let v = u64::from_le_bytes(self.load::<8>(addr)?);
+        self.note_access(addr, 8, WatchpointKind::Read);
+        Ok(v)
     }
 
     fn write_u8(&mut self, addr: u64, value: u8) -> Result<(), Trap> {
-        self.store::<1>(addr, [value])
+        self.store::<1>(addr, [value])?;
+        self.note_access(addr, 1, WatchpointKind::Write);
+        Ok(())
     }
 
     fn write_u16(&mut self, addr: u64, value: u16) -> Result<(), Trap> {
-        self.store::<2>(addr, value.to_le_bytes())
+        self.store::<2>(addr, value.to_le_bytes())?;
+        self.note_access(addr, 2, WatchpointKind::Write);
+        Ok(())
     }
 
     fn write_u32(&mut self, addr: u64, value: u32) -> Result<(), Trap> {
-        self.store::<4>(addr, value.to_le_bytes())
+        self.store::<4>(addr, value.to_le_bytes())?;
+        self.note_access(addr, 4, WatchpointKind::Write);
+        Ok(())
     }
 
     fn write_u64(&mut self, addr: u64, value: u64) -> Result<(), Trap> {
-        self.store::<8>(addr, value.to_le_bytes())
+        self.store::<8>(addr, value.to_le_bytes())?;
+        self.note_access(addr, 8, WatchpointKind::Write);
+        Ok(())
+    }
+
+    fn set_watchpoints(&mut self, wps: &[Watchpoint]) {
+        self.watchpoints = wps.to_vec();
+        self.watch_hit = None;
+    }
+
+    fn watch_hit(&self) -> Option<WatchpointHit> {
+        self.watch_hit
+    }
+
+    fn clear_watch_hit(&mut self) {
+        self.watch_hit = None;
+    }
+
+    fn set_watchpoints_enabled(&mut self, enabled: bool) {
+        self.watch_enabled = enabled;
     }
 
     /// A fetch is not a load: an unmapped or misaligned fetch faults
@@ -542,25 +1413,33 @@ impl MemoryBus for FlatMemory {
     /// Permission is still the read permission — a fetch does not
     /// demand the exec bit here (unchanged from Round 1: code pages
     /// are mapped R+X by the loader, and user-mode behaviour is
-    /// identical).
+    /// identical). Fetches call `load` directly, not the noting
+    /// read path above: executing code at a watched address is
+    /// not a data access and must not trip a watchpoint. The
+    /// trap-kind remapping (load fault -> instruction fault)
+    /// from the old `read_u16`/`read_u32` path is preserved.
     fn fetch_u16(&mut self, addr: u64) -> Result<u16, Trap> {
-        self.read_u16(addr).map_err(|t| match t.kind {
-            TrapKind::LoadAccessFault => Trap::new(TrapKind::InstructionAccessFault, t.tval),
-            TrapKind::LoadAddressMisaligned => {
-                Trap::new(TrapKind::InstructionAddressMisaligned, t.tval)
-            }
-            _ => t,
-        })
+        self.load::<2>(addr)
+            .map(u16::from_le_bytes)
+            .map_err(|t| match t.kind {
+                TrapKind::LoadAccessFault => Trap::new(TrapKind::InstructionAccessFault, t.tval),
+                TrapKind::LoadAddressMisaligned => {
+                    Trap::new(TrapKind::InstructionAddressMisaligned, t.tval)
+                }
+                _ => t,
+            })
     }
 
     fn fetch_u32(&mut self, addr: u64) -> Result<u32, Trap> {
-        self.read_u32(addr).map_err(|t| match t.kind {
-            TrapKind::LoadAccessFault => Trap::new(TrapKind::InstructionAccessFault, t.tval),
-            TrapKind::LoadAddressMisaligned => {
-                Trap::new(TrapKind::InstructionAddressMisaligned, t.tval)
-            }
-            _ => t,
-        })
+        self.load::<4>(addr)
+            .map(u32::from_le_bytes)
+            .map_err(|t| match t.kind {
+                TrapKind::LoadAccessFault => Trap::new(TrapKind::InstructionAccessFault, t.tval),
+                TrapKind::LoadAddressMisaligned => {
+                    Trap::new(TrapKind::InstructionAddressMisaligned, t.tval)
+                }
+                _ => t,
+            })
     }
 
     /// RAM fast path: the same bounds + permission checks as a
@@ -583,7 +1462,52 @@ impl MemoryBus for FlatMemory {
         }
         let off = (addr - self.base) as usize;
         self.data[off..off + data.len()].copy_from_slice(data);
+        if !data.is_empty() {
+            self.blocks.bump_page(addr);
+            self.blocks
+                .bump_page(addr.wrapping_add(data.len() as u64 - 1));
+        }
         true
+    }
+
+    /// Decoded-block fetch with the block cache (Stage 6):
+    /// a hit copies the cached block (marked `cached`) and
+    /// returns it; a miss builds the block, caches it when
+    /// it has no fetch fault, and returns it.
+    fn fetch_block(
+        &mut self,
+        pc: u64,
+        out: &mut [Decoded; BLOCK_INSTRS],
+    ) -> Result<BlockInfo, Trap> {
+        if let Some((len, ends_control, ends_terminator, instrs)) = self.blocks.lookup(pc, pc, 0) {
+            for (i, d) in instrs.iter().take(len).enumerate() {
+                let mut d = *d;
+                d.cached = true;
+                out[i] = d;
+            }
+            return Ok(BlockInfo {
+                len,
+                ends_control,
+                ends_terminator,
+                fault: None,
+            });
+        }
+        let info = build_block(self, pc, out)?;
+        if info.fault.is_none() && info.len > 0 {
+            let mut bytes = 0u64;
+            for d in out.iter().take(info.len) {
+                bytes = bytes.wrapping_add(d.len);
+            }
+            let end_pc = pc.wrapping_add(bytes.wrapping_sub(out[info.len - 1].len));
+            self.blocks.insert(pc, pc, end_pc, 0, out, info);
+        }
+        Ok(info)
+    }
+
+    /// FENCE.I drops every cached block (the generation bump
+    /// makes every entry miss on its next lookup).
+    fn fence_i(&mut self) {
+        self.blocks.bump_gen();
     }
 }
 
@@ -594,6 +1518,10 @@ enum AccessKind {
     Load,
     Store,
     Fetch,
+    /// HLVX (H, Stage 4): a load that needs execute permission
+    /// in place of read, in both stages. Faults report as
+    /// load faults (13/15/21), never fetch faults.
+    Hlvx,
 }
 
 impl AccessKind {
@@ -603,6 +1531,18 @@ impl AccessKind {
             AccessKind::Load => TrapKind::LoadPageFault,
             AccessKind::Store => TrapKind::StorePageFault,
             AccessKind::Fetch => TrapKind::InstructionPageFault,
+            AccessKind::Hlvx => TrapKind::LoadPageFault,
+        }
+    }
+
+    /// The guest-page-fault kind for this access (a G-stage
+    /// fault, causes 20/21/23).
+    fn guest_page_fault(self) -> TrapKind {
+        match self {
+            AccessKind::Load => TrapKind::LoadGuestPageFault,
+            AccessKind::Store => TrapKind::StoreGuestPageFault,
+            AccessKind::Fetch => TrapKind::InstructionGuestPageFault,
+            AccessKind::Hlvx => TrapKind::LoadGuestPageFault,
         }
     }
 
@@ -613,6 +1553,7 @@ impl AccessKind {
             AccessKind::Load => TrapKind::LoadAccessFault,
             AccessKind::Store => TrapKind::StoreAccessFault,
             AccessKind::Fetch => TrapKind::InstructionAccessFault,
+            AccessKind::Hlvx => TrapKind::LoadAccessFault,
         }
     }
 
@@ -622,18 +1563,22 @@ impl AccessKind {
             AccessKind::Load => TrapKind::LoadAddressMisaligned,
             AccessKind::Store => TrapKind::StoreAddressMisaligned,
             AccessKind::Fetch => TrapKind::InstructionAddressMisaligned,
+            AccessKind::Hlvx => TrapKind::LoadAddressMisaligned,
         }
     }
 }
 
-/// One cached translation: a virtual page (4 KiB, 2 MiB, or
-/// 1 GiB) mapped to a physical page, under one root page table.
+/// One cached translation: a virtual page (4 KiB, 2 MiB, 1 GiB,
+/// or 512 GiB for Sv48) mapped to a physical page, under one root
+/// page table.
 ///
-/// The tag is (`root_ppn`, `va_base`, `page_size`): a `satp`
-/// switch to a different root simply misses, so no flush is
-/// needed on a CSR write — only SFENCE.VMA flushes (which the
-/// guest must issue after any page-table change, exactly as on
-/// real hardware). Permissions are NOT cached as a verdict: the
+/// The tag is (`root_ppn`, `va_base`, `page_size`) — plus, for
+/// the hypervisor (Stage 4), the G-stage root and the V bit:
+/// a `satp`/`vsatp`/`hgatp` switch to a different root simply
+/// misses, so no flush is needed on a CSR write — only
+/// SFENCE.VMA / HFENCE flushes (which the guest must issue
+/// after any page-table change, exactly as on real hardware).
+/// Permissions are NOT cached as a verdict: the
 /// leaf PTE's R/W/X/U bits are stored and re-checked per access
 /// kind on every hit, so a load-created entry still faults a
 /// fetch from a no-X page. The full leaf PTE and its address
@@ -642,8 +1587,13 @@ impl AccessKind {
 #[derive(Clone, Copy)]
 struct TlbEntry {
     valid: bool,
-    /// Root page-table PPN (satp PPN) this entry was walked under.
+    /// Root page-table PPN (satp/vsatp PPN) this entry was walked under.
     root_ppn: u64,
+    /// Hypervisor (Stage 4): the G-stage root PPN (hgatp) and
+    /// the V bit this entry was walked under. Two entries that
+    /// differ only in these are different translations.
+    hgatp_ppn: u64,
+    virt: bool,
     /// Page-aligned virtual base.
     va_base: u64,
     /// Page-aligned physical base.
@@ -652,11 +1602,14 @@ struct TlbEntry {
     page_size: u64,
     /// Leaf PTE permission bits (R=2, W=4, X=8, U=16).
     flags: u64,
-    /// Full leaf PTE value as read (A/D included after writeback).
-    pte: u64,
-    /// Physical address of the leaf PTE.
-    pte_addr: u64,
-    /// Whether the D bit is already set in the leaf PTE in RAM.
+    /// Hypervisor (Stage 4): true when the first stage was
+    /// Bare, so the entry's permissions were fully checked
+    /// against the G-stage leaf at walk time and no
+    /// first-stage U/SUM/MXR rules apply on a hit.
+    bare_first: bool,
+    /// Whether the D bit is already set in the leaf PTE in RAM
+    /// (Svade: a store through an entry with `dirty == false`
+    /// faults instead of setting D in RAM).
     dirty: bool,
 }
 
@@ -664,12 +1617,13 @@ impl TlbEntry {
     const INVALID: Self = Self {
         valid: false,
         root_ppn: 0,
+        hgatp_ppn: 0,
+        virt: false,
         va_base: 0,
         pa_base: 0,
         page_size: 0,
         flags: 0,
-        pte: 0,
-        pte_addr: 0,
+        bare_first: false,
         dirty: false,
     };
 }
@@ -710,11 +1664,12 @@ impl DecodeEntry {
 /// table is one array read + one tag compare on the hit path.
 const DCACHE_SIZE: usize = 1024;
 
-/// Sv39 translation over a physical bus.
+/// Sv39/Sv48 translation over a physical bus.
 ///
 /// `Sv39Memory<B>` wraps a physical [`MemoryBus`] and translates
-/// every access through the 3-level page tables named by `satp`
-/// (mode 8 = Sv39; mode 0 = Bare passthrough). The translation state
+/// every access through the page tables named by `satp` (mode 8 =
+/// Sv39, 3 levels; mode 9 = Sv48, 4 levels, opt-in — the default
+/// is Sv39; mode 0 = Bare passthrough). The translation state
 /// (satp, privilege, SUM/MXR) is pushed in by the CPU via
 /// [`MemoryBus::set_vm_state`] at the top of every step; until then
 /// the wrapper starts in Bare M-mode (identity, no translation).
@@ -727,7 +1682,25 @@ const DCACHE_SIZE: usize = 1024;
 /// carries the root PPN).
 ///
 /// Walk (ported from the proven core's `translate`, with the fixes
-/// and additions below):
+/// and additions below). Sv48 adds a fourth level (level 3, 512 GiB
+/// superpages) and a 48-bit canonical-address check; the level
+/// count comes from the satp mode, so the same code walks both.
+///
+/// Svnapot: a level-0 leaf PTE with N=1 (bit 63) is a 64 KiB NAPOT
+/// page, and only then: `ppn[3:0]` must be `0b1000`; any other
+/// NAPOT encoding, and N=1 above level 0, fault as a page fault.
+/// The 64 KiB page is cached in the TLB as one entry.
+/// Svpbmt: PBMT bits (61:62) are accepted and ignored — this
+/// machine has no caches and never speculates, so PMA, NC and IO
+/// all behave identically (plain memory), which is the correct
+/// observable behaviour here.
+/// Svade (Stage 6): a missing A bit faults (page fault) on any
+/// access, and a missing D bit faults on a store — the OS must set
+/// A/D in its PTEs (Linux handles A/D faults and sets the bits;
+/// this is the behaviour QEMU and real hardware show, not Svadu).
+/// The PTE is never written back by the walker: there is nothing
+/// to set anymore, so a fault is the only correct response to a
+/// clear A/D bit.
 /// * A PTE is invalid if V=0, or if W=1 but R=0 (reserved). A
 ///   non-leaf (pointer) PTE has R=W=X=0 and V=1 — that is VALID and
 ///   must descend, not fault (proven-core fix #17: the old check
@@ -740,9 +1713,9 @@ const DCACHE_SIZE: usize = 1024;
 ///   from a U page always faults); execute needs X; store needs W;
 ///   MXR allows loads from X pages. The proven core checked none of
 ///   the U/SUM/MXR rules.
-/// * A/D bits are set in the PTE on access (A on any access, D on
-///   stores) and written back through the bus; a missing A bit never
-///   faults (as in the proven core).
+/// * A/D bits (Svade): a clear A bit faults on any access and a
+///   clear D bit faults on a store, both as page faults with
+///   `tval` = the VA. The walker never writes A/D back.
 /// * A faulting PTE read, or a physical access that faults after
 ///   translation, becomes an access fault with `tval` = the faulting
 ///   virtual address; a bad PTE or permission becomes a page fault
@@ -751,10 +1724,54 @@ const DCACHE_SIZE: usize = 1024;
 pub struct Sv39Memory<B: MemoryBus> {
     inner: B,
     satp: u64,
+    /// Hypervisor (Stage 4): the G-stage root (`hgatp`,
+    /// mode 0 = Bare, 8 = Sv39x4, 9 = Sv48x4), the VS-stage
+    /// root (`vsatp`, used instead of `satp` when `virt`
+    /// is true), and whether the hart is virtualized (V=1).
+    /// Pushed in by the CPU via `set_hypervisor_state` on
+    /// every step, like `satp` via `set_vm_state`.
+    hgatp: u64,
+    vsatp: u64,
+    virt: bool,
+    /// HS-level MXR for the G-stage (see `set_hypervisor_state`):
+    /// the first stage uses `mxr` (VS MXR when virtualized),
+    /// the G-stage uses this (HS MXR).
+    mxr_g: bool,
+    /// HLVX mode (H, Stage 4): when set, loads translate with
+    /// [`AccessKind::Hlvx`] (execute permission in place of
+    /// read). Set by the CPU around an HLVX load, cleared by
+    /// `set_vm_state` at the next step.
+    hlvx: bool,
     /// WARL privilege encoding: 0 = U, 1 = S, 3 = M.
     privilege: u64,
+    /// Effective privilege for loads/stores. Normally equal to
+    /// `privilege`; when the CPU sets MPRV (mstatus bit 17) while
+    /// in M-mode, data accesses use MPP's privilege instead
+    /// (fetches never do). Pushed in by the CPU via
+    /// [`MemoryBus::set_data_privilege`] on every step; `set_vm_state`
+    /// resets it to `privilege`, so a stale MPRV can never leak
+    /// into a later step.
+    data_privilege: u64,
     sum: bool,
     mxr: bool,
+    /// Pointer-masking mode (Supm/Ssnpm, `senvcfg`.PMM bits
+    /// 33:32): 0 = off; nonzero = the top 7 VA bits are replaced
+    /// by bit 56 for S/U translation (M-mode is never masked).
+    /// Only PMM=1 is defined by the spec; any nonzero value
+    /// masks here (reserved values are not distinguished).
+    pmm: u64,
+    /// PMP entries pushed by the CPU (Stage 8), whether any
+    /// entries have ever been pushed (`pmp_configured`), and
+    /// whether enforcement is on (the GDB stub turns it off
+    /// for its own accesses — see
+    /// [`MemoryBus::set_pmp_enabled`]). Note the all-OFF table
+    /// is NOT "no PMP": once entries have been pushed, an
+    /// all-OFF table denies every S/U access (no matching
+    /// entry) while M-mode still passes — so the flag tracks
+    /// "pushed at least once", not "any entry is non-OFF".
+    pmp: [PmpEntry; PMP_ENTRIES],
+    pmp_configured: bool,
+    pmp_enabled: bool,
     /// Software TLB: one cached leaf translation per slot,
     /// direct-mapped by (4 KiB VPN, root PPN).
     tlb: [TlbEntry; TLB_SIZE],
@@ -769,6 +1786,21 @@ pub struct Sv39Memory<B: MemoryBus> {
     /// (the load path constructs it as a stack temporary).
     /// Heap-allocating it keeps the struct at ~8 KiB.
     dcache: Box<[DecodeEntry; DCACHE_SIZE]>,
+    /// Decoded-block table (Stage 6, block chaining): see
+    /// [`BlockCache`]. Per-hart, like the decode cache, and
+    /// invalidated by the same store / fence paths.
+    blocks: BlockCache,
+    /// GDB watchpoints (Stage 7, Z3/Z4), in guest virtual
+    /// addresses: checked on every successful data read/write
+    /// through this bus (the translated VA, before the PA is
+    /// used). Fetches bypass them — `fetch_u16`/`fetch_u32`/
+    /// `fetch_decoded` translate directly and never call the
+    /// noting read path.
+    watchpoints: Vec<Watchpoint>,
+    /// False while the GDB stub does its own memory access.
+    watch_enabled: bool,
+    /// First hit since install / last clear, if any.
+    watch_hit: Option<WatchpointHit>,
     /// Profiling counters (see `translate_stats`): every
     /// `translate()` call, and how many of them actually walked
     /// the page tables (a TLB hit counts in `translate_calls`
@@ -778,9 +1810,9 @@ pub struct Sv39Memory<B: MemoryBus> {
 }
 
 /// One level of a page-table walk, for GDB diagnostics: the
-/// level (2 = root, 0 = leaf level), the physical address the
-/// PTE was read from, the PTE value, and the VPN index used at
-/// that level.
+/// level (3 = root for Sv48, 2 = root for Sv39, 0 = leaf level),
+/// the physical address the PTE was read from, the PTE value,
+/// and the VPN index used at that level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PteStep {
     pub level: u8,
@@ -813,9 +1845,19 @@ impl<B: MemoryBus> Sv39Memory<B> {
         Self {
             inner,
             satp: 0,
+            hgatp: 0,
+            vsatp: 0,
+            virt: false,
+            mxr_g: false,
+            hlvx: false,
             privilege: 3,
+            data_privilege: 3,
             sum: false,
             mxr: false,
+            pmm: 0,
+            pmp: [PmpEntry::OFF; PMP_ENTRIES],
+            pmp_configured: false,
+            pmp_enabled: true,
             tlb: [TlbEntry::INVALID; TLB_SIZE],
             // Built on the heap via Vec (not `Box::new([..; N])`,
             // whose array literal is a stack temporary in debug
@@ -824,13 +1866,58 @@ impl<B: MemoryBus> Sv39Memory<B> {
                 .into_boxed_slice()
                 .try_into()
                 .expect("dcache is DCACHE_SIZE entries"),
+            blocks: BlockCache::new(),
+            watchpoints: Vec::new(),
+            watch_enabled: true,
+            watch_hit: None,
             translate_calls: 0,
             translate_walks: 0,
         }
     }
 
+    /// Record a data access against the installed watchpoints
+    /// (same rule as [`FlatMemory`]: first match latches, only
+    /// after the access succeeded, and only while enabled).
+    fn note_access(&mut self, addr: u64, len: u64, kind: WatchpointKind) {
+        if !self.watch_enabled || self.watch_hit.is_some() {
+            return;
+        }
+        for wp in &self.watchpoints {
+            if wp.matches(addr, len, kind) {
+                self.watch_hit = Some(WatchpointHit {
+                    addr: wp.addr,
+                    kind: wp.kind,
+                });
+                return;
+            }
+        }
+    }
+
+    /// Translation-state tag for the block cache (Stage 6):
+    /// the first-stage root in force, the G-stage root, the
+    /// privilege, virtualization, and pointer-masking mode.
+    /// A block built under any other tag misses.
+    fn block_tag(&self) -> u64 {
+        self.first_satp()
+            ^ self.hgatp.rotate_left(13)
+            ^ self.vsatp.rotate_left(26)
+            ^ (self.privilege << 40)
+            ^ ((self.virt as u64) << 48)
+            ^ (self.pmm << 52)
+    }
+
     /// Profiling counters: (translate calls, full page-table
     /// walks). The gap between them is the TLB hit count.
+    /// The access kind for a load on this bus: HLVX when the
+    /// CPU set HLVX mode, plain Load otherwise.
+    fn load_kind(&self) -> AccessKind {
+        if self.hlvx {
+            AccessKind::Hlvx
+        } else {
+            AccessKind::Load
+        }
+    }
+
     pub fn translate_stats(&self) -> (u64, u64) {
         (self.translate_calls, self.translate_walks)
     }
@@ -856,8 +1943,15 @@ impl<B: MemoryBus> Sv39Memory<B> {
     /// stopped. When translation is off the VA is physical and
     /// `bare` is true with no steps.
     pub fn walk_pte_chain(&mut self, va: u64) -> PteWalk {
-        let satp = self.satp;
-        if !self.vm_enabled() {
+        // Stage 4: walks the first stage in force (vsatp in
+        // VS/VU, satp otherwise). The returned `pa` is a
+        // guest-physical address when virtualized (the G-stage
+        // is not walked here); it is a host physical address
+        // otherwise.
+        let satp = self.first_satp();
+        // A data-address diagnostic, so it walks with the data
+        // privilege (MPRV), like `translate_va`.
+        if !self.vm_enabled(self.data_privilege) {
             return PteWalk {
                 va,
                 satp,
@@ -867,7 +1961,8 @@ impl<B: MemoryBus> Sv39Memory<B> {
                 fault: None,
             };
         }
-        if crate::decode::sext(va, 39) != va {
+        let va = self.masked_va(va, self.data_privilege);
+        if crate::decode::sext(va, self.va_bits()) != va {
             return PteWalk {
                 va,
                 satp,
@@ -879,9 +1974,14 @@ impl<B: MemoryBus> Sv39Memory<B> {
         }
         let ppn = self.root_ppn();
         let mut pte_addr = ppn * 4096;
-        let vpn = [(va >> 12) & 0x1ff, (va >> 21) & 0x1ff, (va >> 30) & 0x1ff];
+        let vpn = [
+            (va >> 12) & 0x1ff,
+            (va >> 21) & 0x1ff,
+            (va >> 30) & 0x1ff,
+            (va >> 39) & 0x1ff,
+        ];
         let mut steps = Vec::new();
-        let mut level = 2i32;
+        let mut level = self.top_level();
         loop {
             let addr = pte_addr + vpn[level as usize] * 8;
             let pte = match self.read_pte(addr) {
@@ -907,6 +2007,7 @@ impl<B: MemoryBus> Sv39Memory<B> {
             let r = pte & 2 != 0;
             let w = pte & 4 != 0;
             let x = pte & 8 != 0;
+            let n = pte & (1 << 63) != 0;
             if !v || (!r && w) {
                 return PteWalk {
                     va,
@@ -917,39 +2018,71 @@ impl<B: MemoryBus> Sv39Memory<B> {
                     fault: Some(format!("invalid PTE {pte:#x} at level {level}")),
                 };
             }
+            // Svnapot: N=1 is only valid on a level-0 leaf, with
+            // ppn[3:0] == 0b1000 (a 64 KiB region).
+            if n && (level != 0 || (pte >> 10) & 0xf != 0x8) {
+                return PteWalk {
+                    va,
+                    satp,
+                    bare: false,
+                    steps,
+                    pa: None,
+                    fault: Some(format!("invalid NAPOT PTE {pte:#x} at level {level}")),
+                };
+            }
             if r || x {
                 let ppn_leaf = (pte >> 10) & 0x00ff_ffff_ffff;
-                let (pa, _size) = match level {
-                    2 => {
-                        if ppn_leaf & 0x3ffff != 0 {
-                            return PteWalk {
-                                va,
-                                satp,
-                                bare: false,
-                                steps,
-                                pa: None,
-                                fault: Some("misaligned 1 GiB superpage".to_string()),
-                            };
+                let (pa, _size) = if n {
+                    (((ppn_leaf & !0xf) << 12) | (va & 0xffff), 0x1_0000u64)
+                } else {
+                    match level {
+                        3 => {
+                            if ppn_leaf & 0x7ffffff != 0 {
+                                return PteWalk {
+                                    va,
+                                    satp,
+                                    bare: false,
+                                    steps,
+                                    pa: None,
+                                    fault: Some("misaligned 512 GiB superpage".to_string()),
+                                };
+                            }
+                            (
+                                ((ppn_leaf & !0x7ffffff) << 12) | (va & 0x7fff_ffff_ffff),
+                                0x80_0000_0000u64,
+                            )
                         }
-                        (
-                            ((ppn_leaf & !0x3ffff) << 12) | (va & 0x3fff_ffff),
-                            0x4000_0000u64,
-                        )
-                    }
-                    1 => {
-                        if ppn_leaf & 0x1ff != 0 {
-                            return PteWalk {
-                                va,
-                                satp,
-                                bare: false,
-                                steps,
-                                pa: None,
-                                fault: Some("misaligned 2 MiB superpage".to_string()),
-                            };
+                        2 => {
+                            if ppn_leaf & 0x3ffff != 0 {
+                                return PteWalk {
+                                    va,
+                                    satp,
+                                    bare: false,
+                                    steps,
+                                    pa: None,
+                                    fault: Some("misaligned 1 GiB superpage".to_string()),
+                                };
+                            }
+                            (
+                                ((ppn_leaf & !0x3ffff) << 12) | (va & 0x3fff_ffff),
+                                0x4000_0000u64,
+                            )
                         }
-                        (((ppn_leaf & !0x1ff) << 12) | (va & 0x1f_ffff), 0x20_0000u64)
+                        1 => {
+                            if ppn_leaf & 0x1ff != 0 {
+                                return PteWalk {
+                                    va,
+                                    satp,
+                                    bare: false,
+                                    steps,
+                                    pa: None,
+                                    fault: Some("misaligned 2 MiB superpage".to_string()),
+                                };
+                            }
+                            (((ppn_leaf & !0x1ff) << 12) | (va & 0x1f_ffff), 0x20_0000u64)
+                        }
+                        _ => ((ppn_leaf << 12) | (va & 0xfff), 0x1000u64),
                     }
-                    _ => ((ppn_leaf << 12) | (va & 0xfff), 0x1000u64),
                 };
                 return PteWalk {
                     va,
@@ -975,24 +2108,39 @@ impl<B: MemoryBus> Sv39Memory<B> {
         }
     }
 
-    /// Root page-table PPN (satp bits [43:0]).
+    /// Root page-table PPN (first-stage satp/vsatp bits [43:0]).
     fn root_ppn(&self) -> u64 {
-        self.satp & 0x0000_00ff_ffff_ffff
+        self.first_satp() & 0x0000_00ff_ffff_ffff
+    }
+
+    /// G-stage root PPN (hgatp bits [43:0]); 0 when Bare.
+    fn hgatp_ppn(&self) -> u64 {
+        self.hgatp & 0x0000_00ff_ffff_ffff
     }
 
     /// Direct-mapped slot for a 4 KiB VPN under the current root.
     /// XOR-ing in the root PPN keeps two address spaces that map
-    /// the same VPN from colliding on the same slot.
+    /// the same VPN from colliding on the same slot; the G-stage
+    /// root is mixed in too, so a VS and an HS mapping of the
+    /// same VA do not collide.
     fn tlb_index(&self, va: u64) -> usize {
-        (((va >> 12) ^ self.root_ppn()) as usize) & (TLB_SIZE - 1)
+        (((va >> 12) ^ self.root_ppn() ^ self.hgatp_ppn()) as usize) & (TLB_SIZE - 1)
     }
 
     /// Permission check for a leaf PTE's flag bits, shared by the
     /// walk and the TLB hit path. Returns the page fault (with
-    /// `tval` = va) on violation.
+    /// `tval` = va) on violation. `eff_priv` is the effective
+    /// privilege for this access: the current privilege for a
+    /// fetch, the data privilege (MPRV) for a load or store.
+    // Eight parameters is the honest shape of this check: the
+    // access kind, the effective privilege, and the leaf PTE's
+    // R/W/X/U bits plus the faulting VA. Grouping them would
+    // hide what each call site is asserting.
+    #[allow(clippy::too_many_arguments)]
     fn check_perms(
         &self,
         kind: AccessKind,
+        eff_priv: u64,
         r: bool,
         w: bool,
         x: bool,
@@ -1006,10 +2154,10 @@ impl<B: MemoryBus> Sv39Memory<B> {
                 }
                 // S-mode may never fetch from a U page (SUM covers
                 // loads/stores only).
-                if self.privilege == 1 && u {
+                if eff_priv == 1 && u {
                     return Err(Trap::new(kind.page_fault(), va));
                 }
-                if self.privilege == 0 && !u {
+                if eff_priv == 0 && !u {
                     return Err(Trap::new(kind.page_fault(), va));
                 }
             }
@@ -1018,10 +2166,10 @@ impl<B: MemoryBus> Sv39Memory<B> {
                 if !r && !(x && self.mxr) {
                     return Err(Trap::new(kind.page_fault(), va));
                 }
-                if self.privilege == 0 && !u {
+                if eff_priv == 0 && !u {
                     return Err(Trap::new(kind.page_fault(), va));
                 }
-                if self.privilege == 1 && u && !self.sum {
+                if eff_priv == 1 && u && !self.sum {
                     return Err(Trap::new(kind.page_fault(), va));
                 }
             }
@@ -1029,13 +2177,89 @@ impl<B: MemoryBus> Sv39Memory<B> {
                 if !w {
                     return Err(Trap::new(kind.page_fault(), va));
                 }
-                if self.privilege == 0 && !u {
+                if eff_priv == 0 && !u {
                     return Err(Trap::new(kind.page_fault(), va));
                 }
-                if self.privilege == 1 && u && !self.sum {
+                if eff_priv == 1 && u && !self.sum {
                     return Err(Trap::new(kind.page_fault(), va));
                 }
             }
+            AccessKind::Hlvx => {
+                // HLVX needs execute permission in place of
+                // read, in this stage; the U/SUM rules are the
+                // load's (vsstatus.SUM is the pushed `sum` for
+                // guest accesses).
+                if !x {
+                    return Err(Trap::new(kind.page_fault(), va));
+                }
+                if eff_priv == 0 && !u {
+                    return Err(Trap::new(kind.page_fault(), va));
+                }
+                if eff_priv == 1 && u && !self.sum {
+                    return Err(Trap::new(kind.page_fault(), va));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Effective privilege for an access: the current privilege
+    /// for a fetch (MPRV never affects fetches), the data
+    /// privilege for a load or store.
+    fn eff_privilege(&self, kind: AccessKind) -> u64 {
+        if kind == AccessKind::Fetch {
+            self.privilege
+        } else {
+            self.data_privilege
+        }
+    }
+
+    /// PMP check for one physical address (Stage 8): the
+    /// access's first byte. `va` is the fault's `tval` (the
+    /// virtual address, as for page faults — never the PA).
+    /// A denial is an access fault for `kind` (instruction /
+    /// load / store), never a page fault.
+    fn check_pmp(&self, pa: u64, kind: AccessKind, eff: u64, va: u64) -> Result<(), Trap> {
+        if !self.pmp_configured || !self.pmp_enabled {
+            return Ok(());
+        }
+        if pmp_permits(&self.pmp, pa, kind, eff) {
+            Ok(())
+        } else {
+            Err(Trap::new(kind.access_fault(), va))
+        }
+    }
+
+    /// PMP check for a whole access `[pa, pa + len)` (Stage 8).
+    /// The entry covering the first byte usually covers the
+    /// whole access (PMP regions are large); only when the
+    /// access straddles a region boundary is every byte
+    /// checked in turn, so a load that touches a denied byte
+    /// faults even when its first byte is allowed.
+    fn check_pmp_range(
+        &self,
+        pa: u64,
+        len: u64,
+        kind: AccessKind,
+        eff: u64,
+        va: u64,
+    ) -> Result<(), Trap> {
+        if len <= 1 || !self.pmp_configured || !self.pmp_enabled {
+            return self.check_pmp(pa, kind, eff, va);
+        }
+        if let Some((lo, hi)) = pmp_match_range(&self.pmp, pa) {
+            if lo <= pa {
+                if let Some(end) = pa.checked_add(len) {
+                    if end <= hi {
+                        return self.check_pmp(pa, kind, eff, va);
+                    }
+                }
+            }
+        }
+        // Straddle (or no entry for the first byte): check
+        // every byte; the first denied byte faults.
+        for i in 0..len {
+            self.check_pmp(pa.wrapping_add(i), kind, eff, va)?;
         }
         Ok(())
     }
@@ -1047,7 +2271,11 @@ impl<B: MemoryBus> Sv39Memory<B> {
     fn tlb_lookup(&mut self, va: u64, kind: AccessKind) -> Result<Option<u64>, Trap> {
         let idx = self.tlb_index(va);
         let e = self.tlb[idx];
-        if !e.valid || e.root_ppn != self.root_ppn() {
+        if !e.valid
+            || e.root_ppn != self.root_ppn()
+            || e.hgatp_ppn != self.hgatp_ppn()
+            || e.virt != self.virt
+        {
             return Ok(None);
         }
         if va < e.va_base || va >= e.va_base + e.page_size {
@@ -1057,18 +2285,18 @@ impl<B: MemoryBus> Sv39Memory<B> {
         let w = e.flags & 4 != 0;
         let x = e.flags & 8 != 0;
         let u = e.flags & 16 != 0;
-        self.check_perms(kind, r, w, x, u, va)?;
-        // A store through an entry whose PTE has no D bit yet
-        // must set it in RAM (the kernel uses D to know the page
-        // is dirty). The entry was created by a load/fetch, which
-        // sets A only.
+        // A Bare first stage has no first-stage PTE, so no
+        // first-stage U/SUM/MXR rules apply on a hit — the
+        // G-stage permission was fully checked at walk time.
+        if !e.bare_first {
+            self.check_perms(kind, self.eff_privilege(kind), r, w, x, u, va)?;
+        }
+        // Svade: an entry only exists because its PTE had A set
+        // (and D, for a store) when it was walked — but a load
+        // creates an entry with D clear, so a later store through
+        // that entry must fault, not set D in RAM.
         if kind == AccessKind::Store && !e.dirty {
-            let new_pte = e.pte | 0x80;
-            if !self.inner.write_ram(e.pte_addr, &new_pte.to_le_bytes()) {
-                let _ = self.inner.write_u64(e.pte_addr, new_pte);
-            }
-            self.tlb[idx].pte = new_pte;
-            self.tlb[idx].dirty = true;
+            return Err(Trap::new(kind.page_fault(), va));
         }
         Ok(Some(e.pa_base + (va - e.va_base)))
     }
@@ -1080,21 +2308,22 @@ impl<B: MemoryBus> Sv39Memory<B> {
         pa: u64,
         page_size: u64,
         flags: u64,
-        pte: u64,
-        pte_addr: u64,
+        dirty: bool,
+        bare_first: bool,
     ) {
         let idx = self.tlb_index(va);
         let mask = !(page_size - 1);
         self.tlb[idx] = TlbEntry {
             valid: true,
             root_ppn: self.root_ppn(),
+            hgatp_ppn: self.hgatp_ppn(),
+            virt: self.virt,
             va_base: va & mask,
             pa_base: pa & mask,
             page_size,
             flags,
-            pte,
-            pte_addr,
-            dirty: pte & 0x80 != 0,
+            bare_first,
+            dirty,
         };
     }
 
@@ -1111,7 +2340,12 @@ impl<B: MemoryBus> Sv39Memory<B> {
     fn dcache_lookup(&self, pa: u64) -> Option<Decoded> {
         let e = self.dcache[((pa >> 1) as usize) & (DCACHE_SIZE - 1)];
         if e.valid && e.pa == pa {
-            Some(Decoded { instr: e.instr, raw: e.raw, len: e.len as u64, cached: true })
+            Some(Decoded {
+                instr: e.instr,
+                raw: e.raw,
+                len: e.len as u64,
+                cached: true,
+            })
         } else {
             None
         }
@@ -1121,7 +2355,13 @@ impl<B: MemoryBus> Sv39Memory<B> {
     /// physical address.
     fn dcache_insert(&mut self, pa: u64, instr: crate::decode::Instruction, raw: u32, len: u64) {
         let idx = ((pa >> 1) as usize) & (DCACHE_SIZE - 1);
-        self.dcache[idx] = DecodeEntry { valid: true, pa, instr, raw, len: len as u8 };
+        self.dcache[idx] = DecodeEntry {
+            valid: true,
+            pa,
+            instr,
+            raw,
+            len: len as u8,
+        };
     }
 
     /// Drop cached decodes overlapping the written physical
@@ -1133,6 +2373,13 @@ impl<B: MemoryBus> Sv39Memory<B> {
     /// halfword slots; each slot is checked by tag, so unrelated
     /// entries sharing a slot index are untouched.
     fn dcache_invalidate_range(&mut self, pa: u64, len: u64) {
+        // A store to this range may overwrite code: bump the
+        // block-cache epoch for the page(s) written, so any
+        // block built from those bytes misses and is rebuilt.
+        self.blocks.bump_page(pa);
+        if len > 1 {
+            self.blocks.bump_page(pa.wrapping_add(len - 1));
+        }
         let mut chunk = pa & !1;
         let end = pa.wrapping_add(len);
         while chunk < end {
@@ -1160,6 +2407,7 @@ impl<B: MemoryBus> Sv39Memory<B> {
     pub fn invalidate_caches(&mut self) {
         self.tlb_flush();
         self.dcache_flush();
+        self.blocks.flush();
     }
 
     /// The wrapped physical bus.
@@ -1172,8 +2420,80 @@ impl<B: MemoryBus> Sv39Memory<B> {
         self.inner
     }
 
-    fn vm_enabled(&self) -> bool {
-        self.privilege != 3 && (self.satp >> 60) & 0xf == 8
+    fn vm_enabled(&self, privilege: u64) -> bool {
+        privilege != 3 && matches!((self.first_satp() >> 60) & 0xf, 8 | 9)
+    }
+
+    /// The first-stage root in force: `vsatp` when virtualized
+    /// (VS/VU), `satp` otherwise (HS/M). (Stage 4.)
+    fn first_satp(&self) -> u64 {
+        if self.virt {
+            self.vsatp
+        } else {
+            self.satp
+        }
+    }
+
+    /// G-stage (second-stage) mode from `hgatp`: 0 = Bare,
+    /// 8 = Sv39x4, 9 = Sv48x4. Anything else is treated as
+    /// Bare here; the CSR write is WARL and only accepts
+    /// 0/8/9, so no other mode can be stored.
+    fn gstage_mode(&self) -> u64 {
+        (self.hgatp >> 60) & 0xf
+    }
+
+    /// Whether the G-stage is enabled for this access: the
+    /// hart is virtualized (V=1 — two-stage translation is
+    /// off when V=0, per the ratified H spec's privilege-mode
+    /// table, so HS-mode accesses are NOT G-stage translated)
+    /// and not in M-mode, and `hgatp` names a mode.
+    fn gstage_enabled(&self, privilege: u64) -> bool {
+        self.virt && privilege != 3 && matches!(self.gstage_mode(), 8 | 9)
+    }
+
+    /// Canonical guest-physical width: 41 bits for Sv39x4,
+    /// 50 for Sv48x4.
+    fn gpa_bits(&self) -> u32 {
+        if self.gstage_mode() == 9 {
+            50
+        } else {
+            41
+        }
+    }
+
+    /// Top page-table level for the current satp mode: 2 for Sv39,
+    /// 3 for Sv48.
+    fn top_level(&self) -> i32 {
+        if (self.first_satp() >> 60) & 0xf == 9 {
+            3
+        } else {
+            2
+        }
+    }
+
+    /// Apply pointer masking (Supm/Ssnpm) to a VA: when PMM is
+    /// nonzero and the current privilege is S or U, the top 7 VA
+    /// bits are replaced by bit 56 (i.e. the address is
+    /// sign-extended from bit 56). M-mode is never masked, and
+    /// PMM=0 leaves the VA unchanged. Applied before the
+    /// canonical-address check and the walk, so a masked VA can
+    /// never fault for its tag bits alone.
+    fn masked_va(&self, va: u64, privilege: u64) -> u64 {
+        if self.pmm != 0 && privilege != 3 {
+            crate::decode::sext(va, 57)
+        } else {
+            va
+        }
+    }
+
+    /// Canonical VA width for the current satp mode: 39 for Sv39,
+    /// 48 for Sv48.
+    fn va_bits(&self) -> u32 {
+        if (self.first_satp() >> 60) & 0xf == 9 {
+            48
+        } else {
+            39
+        }
     }
 
     /// Alignment check on the virtual address, before translation
@@ -1196,6 +2516,143 @@ impl<B: MemoryBus> Sv39Memory<B> {
         self.inner.read_u64(addr)
     }
 
+    /// Read one first-stage PTE, whose address is a guest-
+    /// physical address: translate it through the G-stage
+    /// first (when enabled), then read it from physical RAM.
+    /// A G-stage fault here is a guest-page fault for the
+    /// original access `kind`, with `tval` = the PTE's GPA.
+    /// (Stage 4. `for_pte` PTE reads check G-stage load
+    /// permission; the fault kind stays the original kind.)
+    fn read_pte_gpa(&mut self, gpa: u64, kind: AccessKind) -> Result<u64, Trap> {
+        if !self.gstage_enabled(self.eff_privilege(kind)) {
+            return self.read_pte(gpa);
+        }
+        let (pa, _, _) = self.translate_gpa(gpa, kind, true)?;
+        self.read_pte(pa)
+            .map_err(|_| Trap::new(kind.access_fault(), gpa))
+    }
+
+    /// Translate a guest-physical address through the G-stage
+    /// (`hgatp`, Sv39x4/Sv48x4) to a host physical address.
+    /// Returns `(pa, page_size, dirty)`. Faults are guest-page
+    /// faults with `tval` = the faulting GPA. When `for_pte`
+    /// is true the access is a first-stage PTE read, so G-stage
+    /// load permission (R, or X with HS-level MXR) is checked
+    /// instead of `kind`'s own permission, and the U rule does
+    /// not apply. Otherwise the U rule is absolute: at the
+    /// G-stage the current privilege is always taken to be
+    /// U-mode, so a G-stage leaf must have its U bit set.
+    fn translate_gpa(
+        &mut self,
+        gpa: u64,
+        kind: AccessKind,
+        for_pte: bool,
+    ) -> Result<(u64, u64, bool), Trap> {
+        if crate::decode::sext(gpa, self.gpa_bits()) != gpa {
+            return Err(Trap::new(kind.guest_page_fault(), gpa));
+        }
+        self.translate_walks += 1;
+        let ppn = self.hgatp & 0x0000_00ff_ffff_ffff;
+        let mut pte_addr = ppn * 4096;
+        // Sv39x4/Sv48x4: the top-level index is 11 bits (the
+        // extra 2 GPA bits live there), the lower levels 9.
+        let top = if self.gstage_mode() == 9 { 3 } else { 2 };
+        let vpn = [
+            (gpa >> 12) & 0x1ff,
+            (gpa >> 21) & 0x1ff,
+            (gpa >> 30) & 0x7ff,
+            (gpa >> 39) & 0x7ff,
+        ];
+        let mut level = top;
+        loop {
+            let pte = match self.read_pte(pte_addr + vpn[level as usize] * 8) {
+                Ok(p) => p,
+                Err(_) => return Err(Trap::new(kind.access_fault(), gpa)),
+            };
+            let v = pte & 1 != 0;
+            let r = pte & 2 != 0;
+            let w = pte & 4 != 0;
+            let x = pte & 8 != 0;
+            let u = pte & 16 != 0;
+            if !v || (!r && w) {
+                return Err(Trap::new(kind.guest_page_fault(), gpa));
+            }
+            let n = pte & (1 << 63) != 0;
+            if n && (level != 0 || (pte >> 10) & 0xf != 0x8) {
+                return Err(Trap::new(kind.guest_page_fault(), gpa));
+            }
+            if r || x {
+                let ppn_leaf = (pte >> 10) & 0x00ff_ffff_ffff;
+                let (pa, page_size) = if n {
+                    (((ppn_leaf & !0xf) << 12) | (gpa & 0xffff), 0x1_0000u64)
+                } else {
+                    match level {
+                        3 => {
+                            if ppn_leaf & 0x7ffffff != 0 {
+                                return Err(Trap::new(kind.guest_page_fault(), gpa));
+                            }
+                            (
+                                ((ppn_leaf & !0x7ffffff) << 12) | (gpa & 0x7fff_ffff_ffff),
+                                0x80_0000_0000u64,
+                            )
+                        }
+                        2 => {
+                            if ppn_leaf & 0x3ffff != 0 {
+                                return Err(Trap::new(kind.guest_page_fault(), gpa));
+                            }
+                            (
+                                ((ppn_leaf & !0x3ffff) << 12) | (gpa & 0x3fff_ffff),
+                                0x4000_0000u64,
+                            )
+                        }
+                        1 => {
+                            if ppn_leaf & 0x1ff != 0 {
+                                return Err(Trap::new(kind.guest_page_fault(), gpa));
+                            }
+                            (
+                                ((ppn_leaf & !0x1ff) << 12) | (gpa & 0x1f_ffff),
+                                0x20_0000u64,
+                            )
+                        }
+                        _ => ((ppn_leaf << 12) | (gpa & 0xfff), 0x1000u64),
+                    }
+                };
+                // G-stage permission: PTE-reads check load
+                // permission (R, or X with HS-level MXR);
+                // otherwise the access kind's own (fetch X,
+                // load R/MXR, store W), where the MXR that
+                // applies at the G-stage is the HS-level one.
+                // A G-stage leaf must have its U bit set:
+                // at this stage the privilege is always
+                // taken to be U-mode.
+                let perm_ok = if for_pte {
+                    r || (x && self.mxr_g)
+                } else {
+                    match kind {
+                        AccessKind::Fetch => x,
+                        AccessKind::Load => r || (x && self.mxr_g),
+                        AccessKind::Store => w,
+                        AccessKind::Hlvx => x,
+                    }
+                };
+                if !perm_ok || (!for_pte && !u) {
+                    return Err(Trap::new(kind.guest_page_fault(), gpa));
+                }
+                let a = pte & 0x40 != 0;
+                let d = pte & 0x80 != 0;
+                if !a || (kind == AccessKind::Store && !for_pte && !d) {
+                    return Err(Trap::new(kind.guest_page_fault(), gpa));
+                }
+                return Ok((pa, page_size, d));
+            }
+            if level == 0 {
+                return Err(Trap::new(kind.guest_page_fault(), gpa));
+            }
+            pte_addr = ((pte >> 10) & 0x00ff_ffff_ffff) * 4096;
+            level -= 1;
+        }
+    }
+
     /// Read one instruction halfword at a physical address: RAM
     /// fast path first, ordinary bus fetch second. `va` is the
     /// virtual address the fault reports, when the physical
@@ -1212,29 +2669,122 @@ impl<B: MemoryBus> Sv39Memory<B> {
 
     /// Translate `va` for `kind`, or return the page fault.
     /// A TLB hit returns the translated address without walking;
-    /// a miss walks the 3-level page tables and caches the leaf.
+    /// a miss walks the page tables (3 levels for Sv39, 4 for
+    /// Sv48) and caches the leaf.
+    ///
+    /// Hypervisor (Stage 4): with virtualization (V=1) the
+    /// walk is two-stage. The first stage uses `vsatp`
+    /// (VS/VU) and produces a guest-physical address; the
+    /// second stage uses `hgatp` (Sv39x4/Sv48x4) and produces
+    /// the host physical address. When V=0 there is no
+    /// G-stage: HS-mode uses `satp` directly to a host
+    /// physical address, exactly as before. A first-stage
+    /// fault is a VS/HS page fault (`tval` = VA); a
+    /// second-stage fault is a guest-page fault (`tval` =
+    /// GPA). When the first stage is Bare the VA is already
+    /// a GPA and only the G-stage runs. M-mode never
+    /// translates.
     fn translate(&mut self, va: u64, kind: AccessKind) -> Result<u64, Trap> {
         self.translate_calls += 1;
-        if !self.vm_enabled() {
-            return Ok(va);
+        // MPRV: a load/store in M-mode with MPRV set translates
+        // as the MPP privilege; a fetch always uses the current
+        // privilege.
+        let eff = self.eff_privilege(kind);
+        let g_enabled = self.gstage_enabled(eff);
+        let first_enabled = self.vm_enabled(eff);
+        if eff == 3 || (!first_enabled && !g_enabled) {
+            // Bare / M-mode: the VA is the PA, but PMP still
+            // applies — locked entries constrain M-mode, and
+            // S/U with satp=Bare are physical accesses too.
+            let pa = va;
+            self.check_pmp(pa, kind, eff, va)?;
+            return Ok(pa);
         }
+        let va = self.masked_va(va, eff);
         if let Some(pa) = self.tlb_lookup(va, kind)? {
+            self.check_pmp(pa, kind, eff, va)?;
             return Ok(pa);
         }
         self.translate_walks += 1;
-        // Sv39 canonical-address check: bits [63:39] must equal bit 38.
-        if crate::decode::sext(va, 39) != va {
+        // First stage: either walk it, or (Bare) take the VA
+        // as the GPA. The G-stage then translates the GPA.
+        let (gpa, vs_size, vs_flags, vs_dirty) = if !first_enabled {
+            (va, u64::MAX, 0x1eu64, true)
+        } else {
+            self.walk_first_stage(va, kind, eff)?
+        };
+        if !g_enabled {
+            let (pa, page_size) = (gpa, vs_size);
+            self.tlb_insert(va, pa, page_size, vs_flags, vs_dirty, !first_enabled);
+            self.check_pmp(pa, kind, eff, va)?;
+            return Ok(pa);
+        }
+        let (pa, g_size, g_dirty) = self.translate_gpa(gpa, kind, false)?;
+        let page_size = vs_size.min(g_size);
+        // The combined entry's PA base must be aligned to the
+        // combined page size: `pa` already carries the offset
+        // within the G-stage page, and `tlb_insert` masks both
+        // bases to `page_size`.
+        self.tlb_insert(
+            va,
+            pa,
+            page_size,
+            vs_flags,
+            vs_dirty && g_dirty,
+            !first_enabled,
+        );
+        // PMP checks the final host PA (after both stages),
+        // at the guest's effective privilege.
+        self.check_pmp(pa, kind, eff, va)?;
+        Ok(pa)
+    }
+
+    /// Walk the first stage (VS-stage when virtualized, HS-stage
+    /// otherwise) for `va`. Returns `(gpa, page_size, flags,
+    /// dirty)` — the guest-physical address, the first-stage
+    /// page size, the leaf PTE's R/W/X/U flag bits (0x1e mask),
+    /// and whether its D bit was set.
+    /// Faults are first-stage page faults with `tval` = VA.
+    /// First-stage PTE reads go through the G-stage (see
+    /// `read_pte_gpa`).
+    fn walk_first_stage(
+        &mut self,
+        va: u64,
+        kind: AccessKind,
+        eff: u64,
+    ) -> Result<(u64, u64, u64, bool), Trap> {
+        // Canonical-address check: bits above the VA width must
+        // equal the top VA bit (39 for Sv39, 48 for Sv48).
+        if crate::decode::sext(va, self.va_bits()) != va {
             return Err(Trap::new(kind.page_fault(), va));
         }
-        // Sv39: 3 levels, 9 bits each, 4 KiB pages.
-        let ppn = self.satp & 0x0000_00ff_ffff_ffff;
+        // 9 bits per level, 4 KiB pages.
+        let ppn = self.first_satp() & 0x0000_00ff_ffff_ffff;
         let mut pte_addr = ppn * 4096;
-        let vpn = [(va >> 12) & 0x1ff, (va >> 21) & 0x1ff, (va >> 30) & 0x1ff];
-        let mut level = 2i32;
+        let vpn = [
+            (va >> 12) & 0x1ff,
+            (va >> 21) & 0x1ff,
+            (va >> 30) & 0x1ff,
+            (va >> 39) & 0x1ff,
+        ];
+        let mut level = self.top_level();
         loop {
-            let pte = match self.read_pte(pte_addr + vpn[level as usize] * 8) {
+            let pte = match self.read_pte_gpa(pte_addr + vpn[level as usize] * 8, kind) {
                 Ok(p) => p,
-                Err(_) => return Err(Trap::new(kind.access_fault(), va)),
+                Err(t) => {
+                    // A G-stage fault from the PTE read already
+                    // carries the guest-page-fault kind; a plain
+                    // physical PTE-read failure is an access fault.
+                    if matches!(
+                        t.kind,
+                        TrapKind::InstructionGuestPageFault
+                            | TrapKind::LoadGuestPageFault
+                            | TrapKind::StoreGuestPageFault
+                    ) {
+                        return Err(t);
+                    }
+                    return Err(Trap::new(kind.access_fault(), va));
+                }
             };
             let v = pte & 1 != 0;
             let r = pte & 2 != 0;
@@ -1246,42 +2796,61 @@ impl<B: MemoryBus> Sv39Memory<B> {
             if !v || (!r && w) {
                 return Err(Trap::new(kind.page_fault(), va));
             }
+            // Svnapot: N=1 is only valid on a level-0 leaf, with
+            // ppn[3:0] == 0b1000 (a 64 KiB region).
+            let n = pte & (1 << 63) != 0;
+            if n && (level != 0 || (pte >> 10) & 0xf != 0x8) {
+                return Err(Trap::new(kind.page_fault(), va));
+            }
             if r || x {
                 // Leaf PTE.
                 let ppn_leaf = (pte >> 10) & 0x00ff_ffff_ffff;
-                let (pa, page_size) = match level {
-                    2 => {
-                        // 1 GiB superpage: low 18 PPN bits must be 0.
-                        if ppn_leaf & 0x3ffff != 0 {
-                            return Err(Trap::new(kind.page_fault(), va));
+                let (pa, page_size) = if n {
+                    (((ppn_leaf & !0xf) << 12) | (va & 0xffff), 0x1_0000u64)
+                } else {
+                    match level {
+                        3 => {
+                            // 512 GiB superpage (Sv48 only): low 27 PPN
+                            // bits must be 0.
+                            if ppn_leaf & 0x7ffffff != 0 {
+                                return Err(Trap::new(kind.page_fault(), va));
+                            }
+                            (
+                                ((ppn_leaf & !0x7ffffff) << 12) | (va & 0x7fff_ffff_ffff),
+                                0x80_0000_0000u64,
+                            )
                         }
-                        (
-                            ((ppn_leaf & !0x3ffff) << 12) | (va & 0x3fff_ffff),
-                            0x4000_0000u64,
-                        )
-                    }
-                    1 => {
-                        // 2 MiB superpage: low 9 PPN bits must be 0.
-                        if ppn_leaf & 0x1ff != 0 {
-                            return Err(Trap::new(kind.page_fault(), va));
+                        2 => {
+                            // 1 GiB superpage: low 18 PPN bits must be 0.
+                            if ppn_leaf & 0x3ffff != 0 {
+                                return Err(Trap::new(kind.page_fault(), va));
+                            }
+                            (
+                                ((ppn_leaf & !0x3ffff) << 12) | (va & 0x3fff_ffff),
+                                0x4000_0000u64,
+                            )
                         }
-                        (((ppn_leaf & !0x1ff) << 12) | (va & 0x1f_ffff), 0x20_0000u64)
+                        1 => {
+                            // 2 MiB superpage: low 9 PPN bits must be 0.
+                            if ppn_leaf & 0x1ff != 0 {
+                                return Err(Trap::new(kind.page_fault(), va));
+                            }
+                            (((ppn_leaf & !0x1ff) << 12) | (va & 0x1f_ffff), 0x20_0000u64)
+                        }
+                        _ => ((ppn_leaf << 12) | (va & 0xfff), 0x1000u64),
                     }
-                    _ => ((ppn_leaf << 12) | (va & 0xfff), 0x1000u64),
                 };
                 // Permission checks (same rules as the TLB hit path).
-                self.check_perms(kind, r, w, x, u, va)?;
-                // A/D bits: set them (never fault on a missing A bit).
-                let leaf_pte_addr = pte_addr + vpn[level as usize] * 8;
-                let mut new_pte = pte | 0x40;
-                if kind == AccessKind::Store {
-                    new_pte |= 0x80;
+                self.check_perms(kind, eff, r, w, x, u, va)?;
+                // Svade: a clear A bit faults on any access, a
+                // clear D bit faults on a store. The PTE is never
+                // written back — the OS sets A/D itself.
+                let a = pte & 0x40 != 0;
+                let d = pte & 0x80 != 0;
+                if !a || (kind == AccessKind::Store && !d) {
+                    return Err(Trap::new(kind.page_fault(), va));
                 }
-                if new_pte != pte && !self.inner.write_ram(leaf_pte_addr, &new_pte.to_le_bytes()) {
-                    let _ = self.inner.write_u64(leaf_pte_addr, new_pte);
-                }
-                self.tlb_insert(va, pa, page_size, pte & 0x1e, new_pte, leaf_pte_addr);
-                return Ok(pa);
+                return Ok((pa, page_size, pte & 0x1e, d));
             }
             // Non-leaf: descend; a non-leaf at level 0 is a fault.
             if level == 0 {
@@ -1299,47 +2868,88 @@ impl<B: MemoryBus> MemoryBus for Sv39Memory<B> {
         let pa = self.translate(addr, AccessKind::Load)?;
         let mut buf = [0u8; 1];
         if self.inner.read_ram(pa, &mut buf) {
+            self.note_access(addr, 1, WatchpointKind::Read);
             return Ok(buf[0]);
         }
-        self.inner
+        let v = self
+            .inner
             .read_u8(pa)
-            .map_err(|_| Trap::new(TrapKind::LoadAccessFault, addr))
+            .map_err(|_| Trap::new(TrapKind::LoadAccessFault, addr))?;
+        self.note_access(addr, 1, WatchpointKind::Read);
+        Ok(v)
     }
 
     fn read_u16(&mut self, addr: u64) -> Result<u16, Trap> {
-        self.check_align(addr, 2, AccessKind::Load)?;
-        let pa = self.translate(addr, AccessKind::Load)?;
+        // Zicclsm (RVA22): a misaligned load is handled in
+        // hardware, byte by byte — each byte translated
+        // separately, so an access crossing a page boundary
+        // faults only if one of its pages is unmapped or
+        // unpermitted. (Stage 2: the old code faulted with
+        // LoadAddressMisaligned, failing riscv-tests ma_data.)
+        if !addr.is_multiple_of(2) {
+            let lo = self.read_u8(addr)? as u16;
+            let hi = self.read_u8(addr.wrapping_add(1))? as u16;
+            return Ok(lo | (hi << 8));
+        }
+        let pa = self.translate(addr, self.load_kind())?;
+        self.check_pmp_range(pa, 2, self.load_kind(), self.data_privilege, addr)?;
         let mut buf = [0u8; 2];
         if self.inner.read_ram(pa, &mut buf) {
+            self.note_access(addr, 2, WatchpointKind::Read);
             return Ok(u16::from_le_bytes(buf));
         }
-        self.inner
+        let v = self
+            .inner
             .read_u16(pa)
-            .map_err(|_| Trap::new(TrapKind::LoadAccessFault, addr))
+            .map_err(|_| Trap::new(TrapKind::LoadAccessFault, addr))?;
+        self.note_access(addr, 2, WatchpointKind::Read);
+        Ok(v)
     }
 
     fn read_u32(&mut self, addr: u64) -> Result<u32, Trap> {
-        self.check_align(addr, 4, AccessKind::Load)?;
-        let pa = self.translate(addr, AccessKind::Load)?;
+        if !addr.is_multiple_of(4) {
+            let mut v = 0u32;
+            for i in 0..4u64 {
+                v |= (self.read_u8(addr.wrapping_add(i))? as u32) << (i * 8);
+            }
+            return Ok(v);
+        }
+        let pa = self.translate(addr, self.load_kind())?;
+        self.check_pmp_range(pa, 4, self.load_kind(), self.data_privilege, addr)?;
         let mut buf = [0u8; 4];
         if self.inner.read_ram(pa, &mut buf) {
+            self.note_access(addr, 4, WatchpointKind::Read);
             return Ok(u32::from_le_bytes(buf));
         }
-        self.inner
+        let v = self
+            .inner
             .read_u32(pa)
-            .map_err(|_| Trap::new(TrapKind::LoadAccessFault, addr))
+            .map_err(|_| Trap::new(TrapKind::LoadAccessFault, addr))?;
+        self.note_access(addr, 4, WatchpointKind::Read);
+        Ok(v)
     }
 
     fn read_u64(&mut self, addr: u64) -> Result<u64, Trap> {
-        self.check_align(addr, 8, AccessKind::Load)?;
-        let pa = self.translate(addr, AccessKind::Load)?;
+        if !addr.is_multiple_of(8) {
+            let mut v = 0u64;
+            for i in 0..8u64 {
+                v |= (self.read_u8(addr.wrapping_add(i))? as u64) << (i * 8);
+            }
+            return Ok(v);
+        }
+        let pa = self.translate(addr, self.load_kind())?;
+        self.check_pmp_range(pa, 8, self.load_kind(), self.data_privilege, addr)?;
         let mut buf = [0u8; 8];
         if self.inner.read_ram(pa, &mut buf) {
+            self.note_access(addr, 8, WatchpointKind::Read);
             return Ok(u64::from_le_bytes(buf));
         }
-        self.inner
+        let v = self
+            .inner
             .read_u64(pa)
-            .map_err(|_| Trap::new(TrapKind::LoadAccessFault, addr))
+            .map_err(|_| Trap::new(TrapKind::LoadAccessFault, addr))?;
+        self.note_access(addr, 8, WatchpointKind::Read);
+        Ok(v)
     }
 
     fn write_u8(&mut self, addr: u64, value: u8) -> Result<(), Trap> {
@@ -1347,47 +2957,101 @@ impl<B: MemoryBus> MemoryBus for Sv39Memory<B> {
         let pa = self.translate(addr, AccessKind::Store)?;
         self.dcache_invalidate_range(pa, 1);
         if self.inner.write_ram(pa, &[value]) {
+            self.note_access(addr, 1, WatchpointKind::Write);
             return Ok(());
         }
         self.inner
             .write_u8(pa, value)
-            .map_err(|_| Trap::new(TrapKind::StoreAccessFault, addr))
+            .map_err(|_| Trap::new(TrapKind::StoreAccessFault, addr))?;
+        self.note_access(addr, 1, WatchpointKind::Write);
+        Ok(())
     }
 
     fn write_u16(&mut self, addr: u64, value: u16) -> Result<(), Trap> {
-        self.check_align(addr, 2, AccessKind::Store)?;
+        // Zicclsm: a misaligned store is handled in hardware,
+        // byte by byte (each byte invalidates its decode cache
+        // entry via write_u8). Not atomic across a page boundary
+        // — a fault on a later byte leaves the earlier bytes
+        // written, matching real hardware's split transactions.
+        if !addr.is_multiple_of(2) {
+            let bytes = value.to_le_bytes();
+            self.write_u8(addr, bytes[0])?;
+            self.write_u8(addr.wrapping_add(1), bytes[1])?;
+            return Ok(());
+        }
         let pa = self.translate(addr, AccessKind::Store)?;
+        self.check_pmp_range(pa, 2, AccessKind::Store, self.data_privilege, addr)?;
         self.dcache_invalidate_range(pa, 2);
         if self.inner.write_ram(pa, &value.to_le_bytes()) {
+            self.note_access(addr, 2, WatchpointKind::Write);
             return Ok(());
         }
         self.inner
             .write_u16(pa, value)
-            .map_err(|_| Trap::new(TrapKind::StoreAccessFault, addr))
+            .map_err(|_| Trap::new(TrapKind::StoreAccessFault, addr))?;
+        self.note_access(addr, 2, WatchpointKind::Write);
+        Ok(())
     }
 
     fn write_u32(&mut self, addr: u64, value: u32) -> Result<(), Trap> {
-        self.check_align(addr, 4, AccessKind::Store)?;
+        if !addr.is_multiple_of(4) {
+            let bytes = value.to_le_bytes();
+            for (i, b) in bytes.iter().enumerate() {
+                self.write_u8(addr.wrapping_add(i as u64), *b)?;
+            }
+            return Ok(());
+        }
         let pa = self.translate(addr, AccessKind::Store)?;
+        self.check_pmp_range(pa, 4, AccessKind::Store, self.data_privilege, addr)?;
         self.dcache_invalidate_range(pa, 4);
         if self.inner.write_ram(pa, &value.to_le_bytes()) {
+            self.note_access(addr, 4, WatchpointKind::Write);
             return Ok(());
         }
         self.inner
             .write_u32(pa, value)
-            .map_err(|_| Trap::new(TrapKind::StoreAccessFault, addr))
+            .map_err(|_| Trap::new(TrapKind::StoreAccessFault, addr))?;
+        self.note_access(addr, 4, WatchpointKind::Write);
+        Ok(())
     }
 
     fn write_u64(&mut self, addr: u64, value: u64) -> Result<(), Trap> {
-        self.check_align(addr, 8, AccessKind::Store)?;
+        if !addr.is_multiple_of(8) {
+            let bytes = value.to_le_bytes();
+            for (i, b) in bytes.iter().enumerate() {
+                self.write_u8(addr.wrapping_add(i as u64), *b)?;
+            }
+            return Ok(());
+        }
         let pa = self.translate(addr, AccessKind::Store)?;
+        self.check_pmp_range(pa, 8, AccessKind::Store, self.data_privilege, addr)?;
         self.dcache_invalidate_range(pa, 8);
         if self.inner.write_ram(pa, &value.to_le_bytes()) {
+            self.note_access(addr, 8, WatchpointKind::Write);
             return Ok(());
         }
         self.inner
             .write_u64(pa, value)
-            .map_err(|_| Trap::new(TrapKind::StoreAccessFault, addr))
+            .map_err(|_| Trap::new(TrapKind::StoreAccessFault, addr))?;
+        self.note_access(addr, 8, WatchpointKind::Write);
+        Ok(())
+    }
+
+    fn set_watchpoints(&mut self, wps: &[Watchpoint]) {
+        self.watchpoints = wps.to_vec();
+        self.watch_hit = None;
+    }
+
+    fn watch_hit(&self) -> Option<WatchpointHit> {
+        self.watch_hit
+    }
+
+    fn clear_watch_hit(&mut self) {
+        self.watch_hit = None;
+    }
+
+    fn set_watchpoints_enabled(&mut self, enabled: bool) {
+        self.watch_enabled = enabled;
     }
 
     /// Fetch translates with the fetch permission check (X required)
@@ -1395,6 +3059,7 @@ impl<B: MemoryBus> MemoryBus for Sv39Memory<B> {
     fn fetch_u16(&mut self, addr: u64) -> Result<u16, Trap> {
         self.check_align(addr, 2, AccessKind::Fetch)?;
         let pa = self.translate(addr, AccessKind::Fetch)?;
+        self.check_pmp_range(pa, 2, AccessKind::Fetch, self.privilege, addr)?;
         let mut buf = [0u8; 2];
         if self.inner.read_ram(pa, &mut buf) {
             return Ok(u16::from_le_bytes(buf));
@@ -1407,6 +3072,7 @@ impl<B: MemoryBus> MemoryBus for Sv39Memory<B> {
     fn fetch_u32(&mut self, addr: u64) -> Result<u32, Trap> {
         self.check_align(addr, 4, AccessKind::Fetch)?;
         let pa = self.translate(addr, AccessKind::Fetch)?;
+        self.check_pmp_range(pa, 4, AccessKind::Fetch, self.privilege, addr)?;
         let mut buf = [0u8; 4];
         if self.inner.read_ram(pa, &mut buf) {
             return Ok(u32::from_le_bytes(buf));
@@ -1457,24 +3123,131 @@ impl<B: MemoryBus> MemoryBus for Sv39Memory<B> {
         })
     }
 
+    /// Decoded-block fetch with the block cache (Stage 6):
+    /// a hit copies the cached block (marked `cached`) and
+    /// returns it; a miss builds the block, caches it when
+    /// it has no fetch fault, and returns it. The block is
+    /// keyed by (VA start, PA start, translation tag), so a
+    /// remapped VA or a different root / privilege misses.
+    fn fetch_block(
+        &mut self,
+        pc: u64,
+        out: &mut [Decoded; BLOCK_INSTRS],
+    ) -> Result<BlockInfo, Trap> {
+        let tag = self.block_tag();
+        let pa = self.translate(pc, AccessKind::Fetch)?;
+        if let Some((len, ends_control, ends_terminator, instrs)) = self.blocks.lookup(pc, pa, tag)
+        {
+            for (i, d) in instrs.iter().take(len).enumerate() {
+                let mut d = *d;
+                d.cached = true;
+                out[i] = d;
+            }
+            return Ok(BlockInfo {
+                len,
+                ends_control,
+                ends_terminator,
+                fault: None,
+            });
+        }
+        let info = build_block(self, pc, out)?;
+        if info.fault.is_none() && info.len > 0 {
+            let mut bytes = 0u64;
+            let mut last_pc = pc;
+            for d in out.iter().take(info.len) {
+                last_pc = pc.wrapping_add(bytes);
+                bytes = bytes.wrapping_add(d.len);
+            }
+            let end_pa = self.translate(last_pc, AccessKind::Fetch).unwrap_or(pa);
+            self.blocks.insert(pc, pa, end_pa, tag, out, info);
+        }
+        Ok(info)
+    }
+
     /// FENCE.I drops every cached decode (see `fence_i`).
     fn fence_i(&mut self) {
         self.dcache_flush();
+        self.blocks.bump_gen();
     }
 
     /// SFENCE.VMA flushes the TLB. The operands only narrow the
     /// flush on real hardware; a full flush is always correct,
     /// and the guest must issue the fence after any page-table
     /// change (RustOS fences on every satp switch; Linux too).
+    /// It also bumps the block generation: a remapped page
+    /// must never serve a block built under the old mapping.
     fn sfence_vma(&mut self, _va: Option<u64>, _asid: Option<u64>) {
         self.tlb_flush();
+        self.blocks.bump_gen();
     }
 
     fn set_vm_state(&mut self, satp: u64, privilege: u64, sum: bool, mxr: bool) {
+        if satp != self.satp {
+            self.blocks.bump_gen();
+        }
         self.satp = satp;
         self.privilege = privilege;
+        // No MPRV until the CPU pushes one (next call, same step).
+        self.data_privilege = privilege;
         self.sum = sum;
         self.mxr = mxr;
+        // A trapped HLVX must not leak its mode into the next step.
+        self.hlvx = false;
+    }
+
+    fn set_hlvx(&mut self, hlvx: bool) {
+        self.hlvx = hlvx;
+    }
+
+    /// Hypervisor state (Stage 4): the TLB was built under the
+    /// old roots / V bit, so any change flushes it — the flush
+    /// is cheap and only happens on a CSR write, trap, or
+    /// return, never in the hot loop (the CPU pushes the same
+    /// values every step).
+    fn set_hypervisor_state(&mut self, hgatp: u64, vsatp: u64, virt: bool, mxr_g: bool) {
+        if hgatp != self.hgatp || vsatp != self.vsatp || virt != self.virt {
+            self.tlb_flush();
+            self.blocks.bump_gen();
+        }
+        self.hgatp = hgatp;
+        self.vsatp = vsatp;
+        self.virt = virt;
+        self.mxr_g = mxr_g;
+    }
+
+    fn set_data_privilege(&mut self, privilege: u64) {
+        self.data_privilege = privilege;
+    }
+
+    fn set_pmm(&mut self, pmm: u64) {
+        if pmm != self.pmm {
+            // The TLB was built under the old masking.
+            self.tlb_flush();
+            self.blocks.bump_gen();
+        }
+        self.pmm = pmm;
+    }
+
+    /// PMP entries, pushed by the CPU on every step (Stage 8).
+    /// A change can flip a cached translation from allowed to
+    /// denied (or back) — the TLB caches translations without
+    /// a PMP verdict, so it is flushed, along with the decode
+    /// cache and the block table, exactly as a satp change
+    /// does. Unchanged entries cost one array comparison.
+    fn set_pmp(&mut self, entries: &[PmpEntry; PMP_ENTRIES]) {
+        // Marking "configured" even when the table is all-OFF
+        // matters: all-OFF denies S/U (see the field docs).
+        self.pmp_configured = true;
+        if *entries != self.pmp {
+            self.pmp = *entries;
+            self.tlb_flush();
+            self.dcache_flush();
+            self.blocks.bump_gen();
+        }
+    }
+
+    fn set_pmp_enabled(&mut self, enabled: bool) {
+        self.pmp_enabled = enabled;
     }
 
     /// LR/SC reservations are a property of the shared physical
@@ -1502,6 +3275,7 @@ impl<B: MemoryBus> MemoryBus for Sv39Memory<B> {
     fn amo(&mut self, addr: u64, size: u64, op: AmoOp, operand: u64) -> Result<u64, Trap> {
         self.check_align(addr, size, AccessKind::Store)?;
         let pa = self.translate(addr, AccessKind::Store)?;
+        self.check_pmp_range(pa, size, AccessKind::Store, self.data_privilege, addr)?;
         // An AMO writes `size` bytes: any cached decode of those
         // bytes is stale (a guest AMO-ing its own code is unusual,
         // but the invalidation costs one tag check per halfword).
@@ -1514,6 +3288,7 @@ impl<B: MemoryBus> MemoryBus for Sv39Memory<B> {
     fn lr(&mut self, hart: usize, addr: u64, size: u64) -> Result<u64, Trap> {
         self.check_align(addr, size, AccessKind::Store)?;
         let pa = self.translate(addr, AccessKind::Store)?;
+        self.check_pmp_range(pa, size, AccessKind::Store, self.data_privilege, addr)?;
         self.inner
             .lr(hart, pa, size)
             .map_err(|t| Trap::new(t.kind, addr))
@@ -1522,6 +3297,7 @@ impl<B: MemoryBus> MemoryBus for Sv39Memory<B> {
     fn sc(&mut self, hart: usize, addr: u64, size: u64, value: u64) -> Result<bool, Trap> {
         self.check_align(addr, size, AccessKind::Store)?;
         let pa = self.translate(addr, AccessKind::Store)?;
+        self.check_pmp_range(pa, size, AccessKind::Store, self.data_privilege, addr)?;
         // A successful SC writes `size` bytes (see `amo`); a
         // failed SC writes nothing, so invalidating here drops at
         // most one stale entry per halfword touched.
@@ -1647,6 +3423,8 @@ mod tests {
     const PTE_W: u64 = 4;
     const PTE_X: u64 = 8;
     const PTE_U: u64 = 16;
+    const PTE_A: u64 = 0x40;
+    const PTE_D: u64 = 0x80;
 
     fn pte(ppn: u64, flags: u64) -> u64 {
         (ppn << 10) | flags
@@ -1665,7 +3443,9 @@ mod tests {
     ///   @0x8000, leaf at L1[0])
     /// * VA 0xc000_0000: 1 GiB superpage, PPN 0 (leaf at root[3])
     ///
-    /// PTEs start with A=D=0. satp = Sv39, root PPN 3.
+    /// Leaf PTEs carry A (and D on writable pages), as a Svade
+    /// OS sets them at map time. The Svade tests below build
+    /// their own tables with A/D clear. satp = Sv39, root PPN 3.
     fn sv39_setup() -> Sv39Memory<FlatMemory> {
         let mut phys = FlatMemory::new(0, 0x10000);
         let w = |m: &mut FlatMemory, addr: u64, v: u64| {
@@ -1677,24 +3457,36 @@ mod tests {
         w(
             &mut phys,
             0x3018,
-            pte(0, PTE_V | PTE_R | PTE_W | PTE_X | PTE_U),
+            pte(0, PTE_V | PTE_R | PTE_W | PTE_X | PTE_U | PTE_A | PTE_D),
         ); // root[3] 1 GiB leaf
         w(&mut phys, 0x4000, pte(5, PTE_V)); // L1[0] -> L0
         w(
             &mut phys,
             0x5008,
-            pte(1, PTE_V | PTE_R | PTE_W | PTE_X | PTE_U),
+            pte(1, PTE_V | PTE_R | PTE_W | PTE_X | PTE_U | PTE_A | PTE_D),
         ); // L0[1]
-        w(&mut phys, 0x5010, pte(2, PTE_V | PTE_R | PTE_W | PTE_U)); // L0[2] no X
-        w(&mut phys, 0x5018, pte(9, PTE_V | PTE_R | PTE_U)); // L0[3] no W
-        w(&mut phys, 0x5020, pte(10, PTE_V | PTE_X | PTE_U)); // L0[4] X-only
-        w(&mut phys, 0x5028, pte(11, PTE_V | PTE_R | PTE_W)); // L0[5] no U
+        w(
+            &mut phys,
+            0x5010,
+            pte(2, PTE_V | PTE_R | PTE_W | PTE_U | PTE_A | PTE_D),
+        ); // L0[2] no X
+        w(&mut phys, 0x5018, pte(9, PTE_V | PTE_R | PTE_U | PTE_A)); // L0[3] no W
+        w(&mut phys, 0x5020, pte(10, PTE_V | PTE_X | PTE_U | PTE_A)); // L0[4] X-only
+        w(
+            &mut phys,
+            0x5028,
+            pte(11, PTE_V | PTE_R | PTE_W | PTE_A | PTE_D),
+        ); // L0[5] no U
         w(&mut phys, 0x6000, pte(7, PTE_V)); // L1b[0] -> L0b
-        w(&mut phys, 0x7000, pte(2, PTE_V | PTE_R | PTE_W | PTE_U)); // L0b[0]
+        w(
+            &mut phys,
+            0x7000,
+            pte(2, PTE_V | PTE_R | PTE_W | PTE_U | PTE_A | PTE_D),
+        ); // L0b[0]
         w(
             &mut phys,
             0x8000,
-            pte(0, PTE_V | PTE_R | PTE_W | PTE_X | PTE_U),
+            pte(0, PTE_V | PTE_R | PTE_W | PTE_X | PTE_U | PTE_A | PTE_D),
         ); // L1c[0] 2 MiB leaf
         Sv39Memory::new(phys)
     }
@@ -1720,6 +3512,79 @@ mod tests {
     }
 
     #[test]
+    fn mprv_m_mode_load_uses_mpp_privilege() {
+        // sv39_setup: VA 0x1000 -> PA 0x1000, a U page
+        // (V|R|W|X|U); VA 0x5000 -> PA 0xb000, an S page
+        // (V|R|W, no U). (Stage 2: MPRV was unimplemented —
+        // an M-mode guest with MPRV=1/MPP=S stored to a
+        // virtual address bare, which broke riscv-tests napot
+        // and si dirty.)
+        let mut mem = sv39_setup();
+        mem.write_u8(0x1000, 0x42).unwrap();
+        mem.write_u8(0xb000, 0x77).unwrap();
+        // M-mode, no MPRV: bare — the load reads the physical byte.
+        mem.set_vm_state(sv39_satp(), 3, false, false);
+        assert_eq!(mem.read_u8(0x1000), Ok(0x42));
+        // MPRV, MPP=S: the same load now translates as S-mode.
+        // A U page without SUM faults as a page fault, while the
+        // S page reads fine.
+        mem.set_data_privilege(1);
+        assert_eq!(
+            mem.read_u8(0x1000),
+            Err(Trap::new(TrapKind::LoadPageFault, 0x1000))
+        );
+        assert_eq!(mem.read_u8(0x5000), Ok(0x77));
+        // With SUM set, S-mode may read the U page.
+        mem.set_vm_state(sv39_satp(), 3, true, false);
+        mem.set_data_privilege(1);
+        assert_eq!(mem.read_u8(0x1000), Ok(0x42));
+        // Fetches never use the data privilege: the fetch is
+        // still bare M-mode, so it reads the physical bytes
+        // (a translated S-mode fetch from a U page would fault).
+        assert_eq!(mem.fetch_u32(0x1000), Ok(0x42));
+        // MPP=U: U may read its own page but not the S page.
+        mem.set_data_privilege(0);
+        assert_eq!(mem.read_u8(0x1000), Ok(0x42));
+        assert_eq!(
+            mem.read_u8(0x5000),
+            Err(Trap::new(TrapKind::LoadPageFault, 0x5000))
+        );
+        // set_vm_state resets the data privilege to the current
+        // privilege, so a stale MPRV never leaks into a later step.
+        mem.set_vm_state(sv39_satp(), 3, false, false);
+        assert_eq!(mem.read_u8(0x1000), Ok(0x42));
+    }
+
+    #[test]
+    fn misaligned_load_store_round_trip() {
+        // Zicclsm (Stage 2): misaligned loads/stores are handled
+        // in hardware, byte by byte — riscv-tests ma_data. (The
+        // old code faulted with an address-misaligned trap.)
+        // sv39_setup: VA 0x1000 -> PA 0x1000, a U page; run as U.
+        let mut mem = sv39_setup();
+        mem.set_vm_state(sv39_satp(), 0, false, false);
+        mem.write_u64(0x1000, 0x0807_0605_0403_0201).unwrap();
+        // Bytes at 0x1001.. are 02 03 04 05 06 07 08.
+        assert_eq!(mem.read_u16(0x1001), Ok(0x0302));
+        assert_eq!(mem.read_u32(0x1001), Ok(0x0504_0302));
+        assert_eq!(mem.read_u64(0x1001), Ok(0x0008_0706_0504_0302));
+        // A misaligned store writes exactly its bytes.
+        mem.write_u32(0x1003, 0xAABB_CCDD).unwrap();
+        assert_eq!(mem.read_u64(0x1000), Ok(0x08AA_BBCC_DD03_0201));
+        // A misaligned access crossing a page boundary (VA 0x1ffc
+        // spans the 0x1000 and 0x2000 pages) assembles both sides.
+        mem.write_u64(0x1ff8, 0x1111_1111_1111_1111).unwrap();
+        mem.write_u64(0x2000, 0x2222_2222_2222_2222).unwrap();
+        assert_eq!(mem.read_u64(0x1ffc), Ok(0x2222_2222_1111_1111));
+        // AMOs still fault on a misaligned address (the spec
+        // requires natural alignment for atomics).
+        assert_eq!(
+            mem.amo(0x1001, 4, AmoOp::Add, 1),
+            Err(Trap::new(TrapKind::StoreAddressMisaligned, 0x1001))
+        );
+    }
+
+    #[test]
     fn sv39_three_level_walk_round_trip() {
         let mut mem = sv39_setup();
         mem.set_vm_state(sv39_satp(), 0, false, false); // U-mode, Sv39
@@ -1734,6 +3599,123 @@ mod tests {
         assert_eq!(
             mem.read_u64(0x0),
             Err(Trap::new(TrapKind::LoadPageFault, 0x0))
+        );
+    }
+
+    #[test]
+    fn sv48_four_level_walk_and_512gib_superpage() {
+        // A 4-level table: root @0x3000, L2 @0x4000, L1 @0x5000,
+        // L0 @0x6000. VA 0x1000 -> PA 0x1000 (vpn[3..0] = 0,0,0,1);
+        // root[1] is a 512 GiB leaf (PPN 0, RWXU).
+        let mut phys = FlatMemory::new(0, 0x10000);
+        let w = |m: &mut FlatMemory, addr: u64, v: u64| {
+            m.write_u64(addr, v).unwrap();
+        };
+        w(&mut phys, 0x3000, pte(4, PTE_V)); // root[0] -> L2
+        w(
+            &mut phys,
+            0x3008,
+            pte(0, PTE_V | PTE_R | PTE_W | PTE_X | PTE_U | PTE_A | PTE_D),
+        ); // root[1] 512 GiB leaf
+        w(&mut phys, 0x4000, pte(5, PTE_V)); // L2[0] -> L1
+        w(&mut phys, 0x5000, pte(6, PTE_V)); // L1[0] -> L0
+        w(
+            &mut phys,
+            0x6008,
+            pte(1, PTE_V | PTE_R | PTE_W | PTE_X | PTE_U | PTE_A | PTE_D),
+        ); // L0[1]
+        let mut mem = Sv39Memory::new(phys);
+        mem.set_vm_state((9u64 << 60) | 3, 0, false, false); // U-mode, Sv48
+        assert_eq!(mem.write_u64(0x1000, 0x1122_3344_5566_7788), Ok(()));
+        assert_eq!(mem.read_u64(0x1000), Ok(0x1122_3344_5566_7788));
+        // The walk really is 4 levels.
+        let walk = mem.walk_pte_chain(0x1000);
+        assert_eq!(walk.steps.len(), 4);
+        assert_eq!(walk.steps[0].level, 3);
+        assert_eq!(walk.pa, Some(0x1000));
+        // 512 GiB leaf: VA 0x8000_0000_00 (vpn[3] = 1) -> PA 0x8000_0000_00.
+        let walk = mem.walk_pte_chain(0x80_0000_0000);
+        assert_eq!(walk.steps.len(), 1);
+        assert_eq!(walk.steps[0].level, 3);
+        assert_eq!(walk.pa, Some(0x80_0000_0000));
+        // 48-bit canonical check: bit 48 set is non-canonical.
+        assert_eq!(
+            mem.read_u64(0x0001_0000_0000_0000),
+            Err(Trap::new(TrapKind::LoadPageFault, 0x0001_0000_0000_0000))
+        );
+    }
+
+    #[test]
+    fn sv39_napot_64kib_page() {
+        // Level-0 leaf with N=1 and ppn[3:0] == 0b1000 is a 64 KiB
+        // NAPOT page: the low 16 VA bits pass through, the PPN's
+        // low 4 bits are dropped. Any other NAPOT encoding faults.
+        let mut phys = FlatMemory::new(0, 0x10000);
+        let w = |m: &mut FlatMemory, addr: u64, v: u64| {
+            m.write_u64(addr, v).unwrap();
+        };
+        w(&mut phys, 0x3000, pte(4, PTE_V)); // root[0] -> L1
+        w(&mut phys, 0x4000, pte(5, PTE_V)); // L1[0] -> L0
+        w(
+            &mut phys,
+            0x5008,
+            pte(0x8, PTE_V | PTE_R | PTE_W | PTE_X | PTE_U | PTE_A | PTE_D) | (1 << 63),
+        ); // L0[1] NAPOT 64 KiB, base PA 0
+        w(
+            &mut phys,
+            0x5010,
+            pte(0x0, PTE_V | PTE_R | PTE_W | PTE_X | PTE_U) | (1 << 63),
+        ); // L0[2] NAPOT with ppn[3:0] == 0: reserved, must fault
+        let mut mem = Sv39Memory::new(phys);
+        mem.set_vm_state((8u64 << 60) | 3, 0, false, false); // U-mode, Sv39
+        assert_eq!(mem.write_u64(0x1000, 0x55), Ok(()));
+        assert_eq!(mem.inner().read_u64(0x1000), Ok(0x55));
+        // Same PTE, another offset in the 64 KiB region.
+        assert_eq!(mem.write_u64(0x1f00, 0x66), Ok(()));
+        assert_eq!(mem.inner().read_u64(0x1f00), Ok(0x66));
+        let walk = mem.walk_pte_chain(0x1000);
+        assert_eq!(walk.pa, Some(0x1000));
+        assert_eq!(
+            mem.read_u64(0x2000),
+            Err(Trap::new(TrapKind::LoadPageFault, 0x2000))
+        );
+    }
+
+    #[test]
+    fn sv39_pointer_masking_ignores_tag_bits() {
+        // Supm/Ssnpm: with PMM=1 in U-mode, the top 7 VA bits
+        // are replaced by bit 56 before translation, so a tagged
+        // pointer reaches the same page as the untagged one.
+        // With PMM=0 the same tagged VA is non-canonical and
+        // faults.
+        let mut phys = FlatMemory::new(0, 0x10000);
+        let w = |m: &mut FlatMemory, addr: u64, v: u64| {
+            m.write_u64(addr, v).unwrap();
+        };
+        w(&mut phys, 0x3000, pte(4, PTE_V)); // root[0] -> L1
+        w(&mut phys, 0x4000, pte(5, PTE_V)); // L1[0] -> L0
+        w(
+            &mut phys,
+            0x5008,
+            pte(0x1, PTE_V | PTE_R | PTE_W | PTE_X | PTE_U | PTE_A | PTE_D),
+        ); // L0[1] -> PA 0x1000
+        let mut mem = Sv39Memory::new(phys);
+        mem.set_vm_state((8u64 << 60) | 3, 0, false, false); // U-mode, Sv39
+        let tagged = (0x2au64 << 57) | 0x1000; // tag 0x2a, bit 56 = 0
+        assert_eq!(
+            mem.read_u64(tagged),
+            Err(Trap::new(TrapKind::LoadPageFault, tagged))
+        );
+        mem.set_pmm(1);
+        assert_eq!(mem.write_u64(tagged, 0x77), Ok(()));
+        assert_eq!(mem.inner().read_u64(0x1000), Ok(0x77));
+        assert_eq!(mem.read_u64(0x1000), Ok(0x77));
+        let walk = mem.walk_pte_chain(tagged);
+        assert_eq!(walk.pa, Some(0x1000));
+        mem.set_pmm(0);
+        assert_eq!(
+            mem.read_u64(tagged),
+            Err(Trap::new(TrapKind::LoadPageFault, tagged))
         );
     }
 
@@ -1829,16 +3811,16 @@ mod tests {
     }
 
     #[test]
-    fn sv39_ad_bits_written_back() {
+    fn sv39_ad_bits_not_written_back() {
+        // Svade replaced the old Svadu writeback: the walker
+        // never sets A/D in RAM. L0[1] (VA 0x1000) starts with
+        // A and D already set (as a Svade OS sets them), and
+        // accesses leave the PTE byte-identical.
         let mut mem = sv39_setup();
         mem.set_vm_state(sv39_satp(), 0, false, false);
-        // L0[1] (VA 0x1000) starts with A=D=0.
         let pte_addr = 0x5008;
-        assert_eq!(mem.inner().read_u64(pte_addr), Ok(0x41f));
-        // A load sets A, not D.
+        assert_eq!(mem.inner().read_u64(pte_addr), Ok(0x41f | 0x40 | 0x80));
         assert_eq!(mem.read_u64(0x1000), Ok(0));
-        assert_eq!(mem.inner().read_u64(pte_addr), Ok(0x41f | 0x40));
-        // A store sets D too.
         assert_eq!(mem.write_u64(0x1000, 1), Ok(()));
         assert_eq!(mem.inner().read_u64(pte_addr), Ok(0x41f | 0x40 | 0x80));
     }
@@ -1891,14 +3873,19 @@ mod tests {
     fn sv39_misaligned_va_reports_va_tval() {
         let mut mem = sv39_setup();
         mem.set_vm_state(sv39_satp(), 0, false, false);
-        // Misaligned through a mapped VA: tval is the VA, not the PA.
+        // Misaligned loads/stores are handled in hardware now
+        // (Zicclsm, Stage 2), so a misaligned access through a
+        // mapped VA succeeds — but when one does fault, tval is
+        // the VA, not the PA. An AMO still faults on misalignment:
         assert_eq!(
-            mem.read_u32(0x4000_0002),
-            Err(Trap::new(TrapKind::LoadAddressMisaligned, 0x4000_0002))
+            mem.amo(0x4000_0002, 4, AmoOp::Add, 1),
+            Err(Trap::new(TrapKind::StoreAddressMisaligned, 0x4000_0002))
         );
+        // And a misaligned load whose later bytes fall in an
+        // unmapped page faults on the faulting byte's VA.
         assert_eq!(
-            mem.write_u64(0x4000_0004, 1),
-            Err(Trap::new(TrapKind::StoreAddressMisaligned, 0x4000_0004))
+            mem.read_u32(0x4000_0ffe),
+            Err(Trap::new(TrapKind::LoadPageFault, 0x4000_1000))
         );
     }
 
@@ -1986,25 +3973,82 @@ mod tests {
         assert_eq!(mem.translate_stats(), (6, 3));
     }
 
+    /// A one-page Sv39 table whose leaf PTE has the given A/D
+    /// bits (all other bits: V|R|W|X|U, PPN 1). Used by the
+    /// Svade tests, which need A/D clear where `sv39_setup`
+    /// sets them.
+    fn svade_setup(a: bool, d: bool) -> Sv39Memory<FlatMemory> {
+        let mut phys = FlatMemory::new(0, 0x10000);
+        let w = |m: &mut FlatMemory, addr: u64, v: u64| {
+            m.write_u64(addr, v).unwrap();
+        };
+        w(&mut phys, 0x3000, pte(4, PTE_V)); // root[0] -> L1
+        w(&mut phys, 0x4000, pte(5, PTE_V)); // L1[0] -> L0
+        let mut flags = PTE_V | PTE_R | PTE_W | PTE_X | PTE_U;
+        if a {
+            flags |= PTE_A;
+        }
+        if d {
+            flags |= PTE_D;
+        }
+        w(&mut phys, 0x5008, pte(1, flags)); // L0[1]
+        let mut mem = Sv39Memory::new(phys);
+        mem.set_vm_state(sv39_satp(), 0, false, false); // U-mode
+        mem
+    }
+
     #[test]
-    fn sv39_tlb_store_sets_dirty_on_hit() {
-        let mut mem = sv39_setup();
-        mem.set_vm_state(sv39_satp(), 0, false, false);
-        // L0[1] (VA 0x1000) starts with A=D=0.
-        let pte_addr = 0x5008;
-        assert_eq!(mem.inner().read_u64(pte_addr), Ok(0x41f));
-        // A load sets A only and creates the entry.
+    fn svade_missing_a_faults_on_load_and_store() {
+        let mut mem = svade_setup(false, false);
+        // A clear A bit faults as a page fault (not a silent
+        // Svadu set), on loads and on stores, and the PTE is
+        // left untouched — no writeback.
+        assert_eq!(
+            mem.read_u64(0x1000),
+            Err(Trap::new(TrapKind::LoadPageFault, 0x1000))
+        );
+        assert_eq!(
+            mem.write_u64(0x1000, 1),
+            Err(Trap::new(TrapKind::StorePageFault, 0x1000))
+        );
+        assert_eq!(mem.inner().read_u64(0x5008), Ok(0x41f));
+    }
+
+    #[test]
+    fn svade_missing_d_faults_on_store_but_not_load() {
+        let mut mem = svade_setup(true, false);
+        // A set, D clear: loads work, stores fault.
         assert_eq!(mem.read_u64(0x1000), Ok(0));
-        assert_eq!(mem.inner().read_u64(pte_addr), Ok(0x41f | 0x40));
+        assert_eq!(
+            mem.write_u64(0x1000, 1),
+            Err(Trap::new(TrapKind::StorePageFault, 0x1000))
+        );
+        assert_eq!(mem.inner().read_u64(0x5008), Ok(0x41f | 0x40));
+    }
+
+    #[test]
+    fn svade_store_through_tlb_hit_with_d_clear_faults() {
+        let mut mem = svade_setup(true, false);
+        // The load walks once and caches the entry (A set,
+        // D clear); the store through the hit must still fault
+        // — the TLB must not set D in RAM the way Svadu did.
+        assert_eq!(mem.read_u64(0x1000), Ok(0));
         assert_eq!(mem.translate_stats(), (1, 1));
-        // A store through the hit sets D in the PTE — without a
-        // second walk (the entry tracks the D state).
-        assert_eq!(mem.write_u64(0x1000, 1), Ok(()));
-        assert_eq!(mem.inner().read_u64(pte_addr), Ok(0x41f | 0x40 | 0x80));
+        assert_eq!(
+            mem.write_u64(0x1000, 1),
+            Err(Trap::new(TrapKind::StorePageFault, 0x1000))
+        );
         assert_eq!(mem.translate_stats(), (2, 1));
-        // A further store is a plain hit: no writeback, no walk.
-        assert_eq!(mem.write_u64(0x1000, 2), Ok(()));
-        assert_eq!(mem.translate_stats(), (3, 1));
+        assert_eq!(mem.inner().read_u64(0x5008), Ok(0x41f | 0x40));
+    }
+
+    #[test]
+    fn svade_a_and_d_set_accesses_succeed() {
+        let mut mem = svade_setup(true, true);
+        assert_eq!(mem.write_u64(0x1000, 0x1122_3344_5566_7788), Ok(()));
+        assert_eq!(mem.read_u64(0x1000), Ok(0x1122_3344_5566_7788));
+        // And a store after a load is a plain TLB hit.
+        assert_eq!(mem.translate_stats(), (2, 1));
     }
 
     #[test]
@@ -2021,7 +4065,10 @@ mod tests {
         // stale entry still answers (hardware semantics: the guest
         // must fence after a page-table change).
         mem.inner()
-            .write_u64(0x5008, pte(2, PTE_V | PTE_R | PTE_W | PTE_X | PTE_U))
+            .write_u64(
+                0x5008,
+                pte(2, PTE_V | PTE_R | PTE_W | PTE_X | PTE_U | PTE_A | PTE_D),
+            )
             .unwrap();
         assert_eq!(mem.read_u64(0x1000), Ok(0xaaaa));
         assert_eq!(mem.translate_stats(), (2, 1));
@@ -2044,8 +4091,11 @@ mod tests {
         let phys = mem.inner();
         phys.write_u64(0x9000, pte(0xa, PTE_V)).unwrap(); // root2[0] -> L1
         phys.write_u64(0xa000, pte(0xb, PTE_V)).unwrap(); // L1[0] -> L0
-        phys.write_u64(0xb008, pte(2, PTE_V | PTE_R | PTE_W | PTE_X | PTE_U)) // L0[1] -> PA 0x2000.
-            .unwrap();
+        phys.write_u64(
+            0xb008,
+            pte(2, PTE_V | PTE_R | PTE_W | PTE_X | PTE_U | PTE_A | PTE_D),
+        ) // L0[1] -> PA 0x2000.
+        .unwrap();
 
         // Switch satp: the old entry is tagged with the old root,
         // so the load misses and walks the new tables.
@@ -2093,6 +4143,134 @@ mod tests {
         assert_eq!(second.instr, first.instr);
         assert_eq!(second.raw, first.raw);
         assert_eq!(second.len, first.len);
+    }
+
+    // Stage 7: GDB watchpoints (Z3/Z4) in the memory path.
+    // VA 0x1000 -> PA 0x1000 (R/W/X/U) in `sv39_setup`.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn watchpoint_matches_overlap_and_kind() {
+        let wp = Watchpoint {
+            addr: 0x1000,
+            len: 4,
+            kind: WatchpointKind::Write,
+        };
+        assert!(wp.matches(0x1002, 4, WatchpointKind::Write));
+        assert!(wp.matches(0x1000, 4, WatchpointKind::Access));
+        assert!(!wp.matches(0x1004, 4, WatchpointKind::Write));
+        assert!(!wp.matches(0x1000, 4, WatchpointKind::Read));
+        assert!(!wp.matches(0x1000, 0, WatchpointKind::Write));
+        let zero = Watchpoint {
+            addr: 0x1000,
+            len: 0,
+            kind: WatchpointKind::Access,
+        };
+        assert!(!zero.matches(0x1000, 4, WatchpointKind::Access));
+    }
+
+    #[test]
+    fn flat_watchpoint_write_hit_and_read_miss() {
+        let mut m = FlatMemory::new(0, 0x10000);
+        m.set_watchpoints(&[Watchpoint {
+            addr: 0x2000,
+            len: 8,
+            kind: WatchpointKind::Write,
+        }]);
+        assert_eq!(m.watch_hit(), None);
+        // A read of a write watchpoint does not fire.
+        assert_eq!(m.read_u64(0x2000), Ok(0));
+        assert_eq!(m.watch_hit(), None);
+        // A write inside the range fires, reporting the
+        // watchpoint's own address.
+        m.write_u32(0x2004, 42).unwrap();
+        assert_eq!(
+            m.watch_hit(),
+            Some(WatchpointHit {
+                addr: 0x2000,
+                kind: WatchpointKind::Write
+            })
+        );
+        // The first hit latches: a second access does not
+        // overwrite it, and re-installing clears it.
+        m.write_u32(0x2000, 1).unwrap();
+        assert_eq!(
+            m.watch_hit(),
+            Some(WatchpointHit {
+                addr: 0x2000,
+                kind: WatchpointKind::Write
+            })
+        );
+        m.clear_watch_hit();
+        assert_eq!(m.watch_hit(), None);
+        m.set_watchpoints(&[]);
+        m.write_u32(0x2000, 1).unwrap();
+        assert_eq!(m.watch_hit(), None);
+    }
+
+    #[test]
+    fn flat_watchpoint_fetch_does_not_fire() {
+        let mut m = FlatMemory::new(0, 0x10000);
+        m.set_watchpoints(&[Watchpoint {
+            addr: 0x1000,
+            len: 4,
+            kind: WatchpointKind::Read,
+        }]);
+        // Executing code at a watched address is not a data
+        // read: the fetch path must not trip the watchpoint.
+        assert!(m.fetch_u32(0x1000).is_ok());
+        assert_eq!(m.watch_hit(), None);
+        // The same bytes read as data do trip it.
+        assert!(m.read_u32(0x1000).is_ok());
+        assert!(m.watch_hit().is_some());
+    }
+
+    #[test]
+    fn flat_watchpoint_suppressed_for_debugger_access() {
+        let mut m = FlatMemory::new(0, 0x10000);
+        m.set_watchpoints(&[Watchpoint {
+            addr: 0x2000,
+            len: 4,
+            kind: WatchpointKind::Write,
+        }]);
+        m.set_watchpoints_enabled(false);
+        m.write_u32(0x2000, 1).unwrap();
+        assert_eq!(m.watch_hit(), None);
+        m.set_watchpoints_enabled(true);
+        m.write_u32(0x2000, 1).unwrap();
+        assert!(m.watch_hit().is_some());
+    }
+
+    #[test]
+    fn sv39_watchpoint_uses_virtual_address() {
+        let mut mem = sv39_setup();
+        // U-mode: the mapped pages are U pages, and S-mode
+        // without SUM would fault on them.
+        mem.set_vm_state(sv39_satp(), 0, false, false);
+        // VA 0x4000_0000 maps to PA 0x2000; the watchpoint is
+        // on the VA, so a store through the mapping fires it.
+        mem.set_watchpoints(&[Watchpoint {
+            addr: 0x4000_0000,
+            len: 4,
+            kind: WatchpointKind::Write,
+        }]);
+        mem.write_u32(0x4000_0000, 7).unwrap();
+        assert_eq!(
+            mem.watch_hit(),
+            Some(WatchpointHit {
+                addr: 0x4000_0000,
+                kind: WatchpointKind::Write
+            })
+        );
+        // A faulting access (read-only page VA 0x3000) does
+        // not latch a hit.
+        mem.set_watchpoints(&[Watchpoint {
+            addr: 0x3000,
+            len: 4,
+            kind: WatchpointKind::Write,
+        }]);
+        assert!(mem.write_u32(0x3000, 7).is_err());
+        assert_eq!(mem.watch_hit(), None);
     }
 
     #[test]
@@ -2203,6 +4381,103 @@ mod tests {
         mem.set_vm_state((8u64 << 60) | 9, 0, false, false);
         mem.set_vm_state(sv39_satp(), 0, false, false);
         assert!(mem.fetch_decoded(0x1000).unwrap().cached);
+    }
+
+    // ------------------------------------------------------------------
+    // Stage 6: decoded-block table + block chaining.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn fetch_block_caches_and_store_invalidates_flat() {
+        // addi x1, x1, 1; addi x1, x1, 1; jal x0, 0 (self-loop).
+        let mut mem = mem();
+        let code = [0x0010_8093u32, 0x0010_8093, 0x0000_006f];
+        let mut bytes = Vec::new();
+        for w in code {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        assert!(mem.write_bytes(0x1000, &bytes));
+        let mut out = [Decoded {
+            instr: crate::decode::Instruction::Illegal(0),
+            raw: 0,
+            len: 2,
+            cached: false,
+        }; BLOCK_INSTRS];
+        // First fetch builds the block: 3 instrs, ends in a
+        // control transfer, none cached.
+        let info = mem.fetch_block(0x1000, &mut out).expect("block fetches");
+        assert_eq!(info.len, 3);
+        assert!(info.ends_control);
+        assert!(!info.ends_terminator);
+        assert!(info.fault.is_none());
+        assert!(!out[0].cached);
+        assert_eq!(out[0].raw, 0x0010_8093);
+        // Second fetch is a block-cache hit: all cached.
+        let info2 = mem.fetch_block(0x1000, &mut out).expect("block fetches");
+        assert_eq!(info2.len, 3);
+        assert!(out[0].cached);
+        assert!(out[2].cached);
+        // A store overwriting the first instruction invalidates
+        // the block: the next fetch rebuilds it from the new
+        // bytes (addi x1, x1, 2), not cached.
+        assert_eq!(mem.write_u32(0x1000, 0x0020_8093), Ok(()));
+        let info3 = mem.fetch_block(0x1000, &mut out).expect("block fetches");
+        assert_eq!(info3.len, 3);
+        assert!(!out[0].cached);
+        assert_eq!(out[0].raw, 0x0020_8093);
+        // FENCE.I also drops the block.
+        let _ = mem.fetch_block(0x1000, &mut out).expect("block fetches");
+        mem.fence_i();
+        let _ = mem.fetch_block(0x1000, &mut out).expect("block fetches");
+        assert!(!out[0].cached);
+    }
+
+    #[test]
+    fn fetch_block_caches_and_store_invalidates_sv39() {
+        // Same program, through Sv39 translation (VA 0x1000
+        // -> PA 0x1000 in sv39_setup): the store goes through
+        // the translating path, so its PA-page epoch bump must
+        // invalidate the block just as the flat path does.
+        let mut mem = sv39_setup();
+        mem.set_vm_state(sv39_satp(), 0, false, false);
+        mem.inner().write_u32(0x1000, 0x0010_8093).unwrap();
+        mem.inner().write_u32(0x1004, 0x0010_8093).unwrap();
+        mem.inner().write_u32(0x1008, 0x0000_006f).unwrap();
+        let mut out = [Decoded {
+            instr: crate::decode::Instruction::Illegal(0),
+            raw: 0,
+            len: 2,
+            cached: false,
+        }; BLOCK_INSTRS];
+        let info = mem.fetch_block(0x1000, &mut out).expect("block fetches");
+        assert_eq!(info.len, 3);
+        assert!(info.ends_control);
+        let info2 = mem.fetch_block(0x1000, &mut out).expect("block fetches");
+        assert_eq!(info2.len, 3);
+        assert!(out[0].cached);
+        assert_eq!(mem.write_u32(0x1000, 0x0020_8093), Ok(()));
+        let info3 = mem.fetch_block(0x1000, &mut out).expect("block fetches");
+        assert_eq!(info3.len, 3);
+        assert!(!out[0].cached);
+        assert_eq!(out[0].raw, 0x0020_8093);
+        // SFENCE.VMA also drops the block (generation bump):
+        // remap VA 0x1000 to PA 0x2000 (L0[1] at 0x5008),
+        // put different code there (addi x1, x1, 3), fence,
+        // and the next fetch must return the NEW code — a
+        // stale block would still return 0x0020_8093.
+        mem.inner().write_u32(0x2000, 0x0030_8093).unwrap();
+        mem.inner().write_u32(0x2004, 0x0030_8093).unwrap();
+        mem.inner().write_u32(0x2008, 0x0000_006f).unwrap();
+        mem.inner()
+            .write_u64(
+                0x5008,
+                pte(2, PTE_V | PTE_R | PTE_W | PTE_X | PTE_U | PTE_A | PTE_D),
+            )
+            .unwrap();
+        mem.sfence_vma(None, None);
+        let info4 = mem.fetch_block(0x1000, &mut out).expect("block fetches");
+        assert_eq!(info4.len, 3);
+        assert_eq!(out[0].raw, 0x0030_8093);
     }
 
     // ------------------------------------------------------------------
@@ -2334,5 +4609,471 @@ mod tests {
         assert!(walk.bare);
         assert_eq!(walk.pa, Some(0x8000_1234));
         assert_eq!(walk.steps.len(), 0);
+    }
+
+    // Hypervisor two-stage translation (H, Stage 4). The
+    // VS-stage tables are `sv39_setup`'s (vsatp Sv39, root
+    // PPN 3): VA 0x1000 -> GPA 0x1000, a U page RWXU. The
+    // G-stage (hgatp Sv39x4, root PPN 12) maps GPA 0x1000 ->
+    // PA 0x2000 and identity-maps the VS-stage table pages
+    // (GPA 0x3000/0x4000/0x5000 -> the same PA), so the
+    // VS-stage PTE reads translate through it too.
+    fn two_stage_setup() -> Sv39Memory<FlatMemory> {
+        let mut mem = sv39_setup();
+        let w = |m: &mut Sv39Memory<FlatMemory>, addr: u64, v: u64| {
+            m.inner().write_u64(addr, v).unwrap();
+        };
+        // G root @0xc000 (16 KiB, 11-bit top index): [0] -> L1 @0xd000.
+        w(&mut mem, 0xc000, pte(13, PTE_V));
+        // G L1 @0xd000: [0] -> L0 @0xe000.
+        w(&mut mem, 0xd000, pte(14, PTE_V));
+        // G L0 @0xe000: [1] data GPA 0x1000 -> PA 0x2000;
+        // [3]/[4]/[5] identity-map the VS table pages.
+        let leaf = PTE_V | PTE_R | PTE_W | PTE_X | PTE_U | PTE_A | PTE_D;
+        w(&mut mem, 0xe008, pte(2, leaf));
+        w(&mut mem, 0xe018, pte(3, leaf));
+        w(&mut mem, 0xe020, pte(4, leaf));
+        w(&mut mem, 0xe028, pte(5, leaf));
+        mem
+    }
+
+    fn vs_satp() -> u64 {
+        (8u64 << 60) | 3
+    }
+
+    fn hgatp_sv39x4() -> u64 {
+        (8u64 << 60) | 12
+    }
+
+    fn enter_vs(mem: &mut Sv39Memory<FlatMemory>) {
+        // VS-mode (S privilege) with the guest's SUM set, so
+        // the guest kernel may touch its U pages — the usual
+        // guest setup.
+        mem.set_vm_state(vs_satp(), 1, true, false);
+        mem.set_data_privilege(1);
+        mem.set_hypervisor_state(hgatp_sv39x4(), vs_satp(), true, false);
+    }
+
+    #[test]
+    fn two_stage_translation_vs_plus_g_stage() {
+        let mut mem = two_stage_setup();
+        enter_vs(&mut mem);
+        // VA 0x1000 -> GPA 0x1000 -> PA 0x2000.
+        assert_eq!(mem.write_u64(0x1000, 0x1122_3344_5566_7788), Ok(()));
+        assert_eq!(mem.inner().read_u64(0x2000), Ok(0x1122_3344_5566_7788));
+        assert_eq!(mem.read_u64(0x1000), Ok(0x1122_3344_5566_7788));
+        // The identity-mapped GPA is NOT where the data went.
+        assert_eq!(mem.inner().read_u64(0x1000), Ok(0));
+    }
+
+    #[test]
+    fn two_stage_hgatp_bare_is_identity() {
+        let mut mem = two_stage_setup();
+        // hgatp Bare: no G-stage, VA 0x1000 -> GPA 0x1000 = PA.
+        mem.set_vm_state(vs_satp(), 1, true, false);
+        mem.set_data_privilege(1);
+        mem.set_hypervisor_state(0, vs_satp(), true, false);
+        assert_eq!(mem.write_u64(0x1000, 0x42), Ok(()));
+        assert_eq!(mem.inner().read_u64(0x1000), Ok(0x42));
+    }
+
+    #[test]
+    fn two_stage_hs_mode_has_no_g_stage() {
+        // Two-stage translation is off when V=0: HS-mode uses
+        // satp directly to a host physical address, even with
+        // hgatp naming a mode.
+        let mut mem = two_stage_setup();
+        mem.set_vm_state(sv39_satp(), 1, true, false);
+        mem.set_data_privilege(1);
+        mem.set_hypervisor_state(hgatp_sv39x4(), vs_satp(), false, false);
+        assert_eq!(mem.write_u64(0x1000, 0x42), Ok(()));
+        assert_eq!(mem.inner().read_u64(0x1000), Ok(0x42));
+        assert_eq!(mem.inner().read_u64(0x2000), Ok(0));
+    }
+
+    #[test]
+    fn two_stage_first_stage_fault_is_page_fault() {
+        let mut mem = two_stage_setup();
+        enter_vs(&mut mem);
+        // VA 0x0 is unmapped in the VS-stage: a plain page
+        // fault with tval = the VA, not a guest-page fault.
+        assert_eq!(
+            mem.read_u64(0x0),
+            Err(Trap::new(TrapKind::LoadPageFault, 0x0))
+        );
+    }
+
+    #[test]
+    fn two_stage_g_stage_fault_is_guest_page_fault() {
+        let mut mem = two_stage_setup();
+        enter_vs(&mut mem);
+        // Break the G-stage mapping for the data page: the
+        // VS-stage walk succeeds to GPA 0x1000, then the
+        // G-stage faults — a guest-page fault, tval = GPA.
+        mem.inner().write_u64(0xe008, 0).unwrap();
+        mem.sfence_vma(None, None);
+        assert_eq!(
+            mem.read_u64(0x1000),
+            Err(Trap::new(TrapKind::LoadGuestPageFault, 0x1000))
+        );
+        // A store faults the same way, as a store guest-page fault.
+        assert_eq!(
+            mem.write_u64(0x1000, 1),
+            Err(Trap::new(TrapKind::StoreGuestPageFault, 0x1000))
+        );
+    }
+
+    #[test]
+    fn two_stage_g_stage_leaf_needs_u_bit() {
+        // At the G-stage the privilege is always taken to be
+        // U-mode, so a G-stage leaf without U faults even for
+        // a VS-mode (S-level) access.
+        let mut mem = two_stage_setup();
+        enter_vs(&mut mem);
+        let no_u = PTE_V | PTE_R | PTE_W | PTE_X | PTE_A | PTE_D;
+        mem.inner().write_u64(0xe008, pte(2, no_u)).unwrap();
+        mem.sfence_vma(None, None);
+        assert_eq!(
+            mem.read_u64(0x1000),
+            Err(Trap::new(TrapKind::LoadGuestPageFault, 0x1000))
+        );
+    }
+
+    #[test]
+    fn two_stage_gpa_above_width_is_guest_page_fault() {
+        let mut mem = two_stage_setup();
+        enter_vs(&mut mem);
+        // Map a VA to a GPA above the Sv39x4 41-bit width: the
+        // VS-stage leaf for VA 0x2000 points at PPN 0x2000_0000
+        // (GPA 0x200_0000_0000, bit 41 set).
+        let wide = pte(0x2000_0000, PTE_V | PTE_R | PTE_W | PTE_U | PTE_A | PTE_D);
+        mem.inner().write_u64(0x5010, wide).unwrap();
+        mem.sfence_vma(None, None);
+        assert_eq!(
+            mem.read_u64(0x2000),
+            Err(Trap::new(TrapKind::LoadGuestPageFault, 0x200_0000_0000))
+        );
+    }
+
+    #[test]
+    fn hfence_flushes_after_g_stage_change() {
+        let mut mem = two_stage_setup();
+        enter_vs(&mut mem);
+        assert_eq!(mem.write_u64(0x1000, 0xaa), Ok(()));
+        assert_eq!(mem.inner().read_u64(0x2000), Ok(0xaa));
+        // Re-point the G-stage leaf at PA 0x9000 (a free page;
+        // write a marker there first via the physical side).
+        mem.inner().write_u64(0x9000, 0xbb).unwrap();
+        let leaf = PTE_V | PTE_R | PTE_W | PTE_X | PTE_U | PTE_A | PTE_D;
+        mem.inner().write_u64(0xe008, pte(9, leaf)).unwrap();
+        // The TLB still serves the old mapping until fenced.
+        assert_eq!(mem.read_u64(0x1000), Ok(0xaa));
+        mem.sfence_vma(None, None);
+        assert_eq!(mem.read_u64(0x1000), Ok(0xbb));
+    }
+
+    #[test]
+    fn tlb_tags_virt_and_roots() {
+        // A TLB entry built in VS-mode must not serve an
+        // HS-mode access to the same VA, and vice versa.
+        let mut mem = two_stage_setup();
+        enter_vs(&mut mem);
+        assert_eq!(mem.write_u64(0x1000, 0xaa), Ok(()));
+        // Switch to HS-mode (V=0, satp = the same root): the
+        // VA now maps to PA 0x1000, not the guest's 0x2000.
+        mem.set_vm_state(sv39_satp(), 1, true, false);
+        mem.set_data_privilege(1);
+        mem.set_hypervisor_state(hgatp_sv39x4(), vs_satp(), false, false);
+        assert_eq!(mem.read_u64(0x1000), Ok(0));
+        assert_eq!(mem.write_u64(0x1000, 0xcc), Ok(()));
+        assert_eq!(mem.inner().read_u64(0x1000), Ok(0xcc));
+        assert_eq!(mem.inner().read_u64(0x2000), Ok(0xaa));
+        // Back to VS-mode: the guest mapping is intact.
+        enter_vs(&mut mem);
+        assert_eq!(mem.read_u64(0x1000), Ok(0xaa));
+    }
+
+    #[test]
+    fn sv48x4_g_stage() {
+        // hgatp Sv48x4 (mode 9): 50-bit GPAs, 4-level G-stage.
+        // vsatp Bare, so the VA is already the GPA.
+        let mut phys = FlatMemory::new(0, 0x10000);
+        let w = |m: &mut FlatMemory, addr: u64, v: u64| {
+            m.write_u64(addr, v).unwrap();
+        };
+        // G root @0xc000: [0] -> L2 @0xd000; L2 @0xd000: [0] ->
+        // L1 @0xe000; L1 @0xe000: [0] -> L0 @0xf000; L0 @0xf000:
+        // [1] GPA 0x1000 -> PA 0x2000.
+        w(&mut phys, 0xc000, pte(13, PTE_V));
+        w(&mut phys, 0xd000, pte(14, PTE_V));
+        w(&mut phys, 0xe000, pte(15, PTE_V));
+        let leaf = PTE_V | PTE_R | PTE_W | PTE_X | PTE_U | PTE_A | PTE_D;
+        w(&mut phys, 0xf008, pte(2, leaf));
+        let mut mem = Sv39Memory::new(phys);
+        let hgatp = (9u64 << 60) | 12;
+        mem.set_vm_state(0, 1, false, false);
+        mem.set_data_privilege(1);
+        mem.set_hypervisor_state(hgatp, 0, true, false);
+        assert_eq!(mem.write_u64(0x1000, 0x77), Ok(()));
+        assert_eq!(mem.inner().read_u64(0x2000), Ok(0x77));
+        assert_eq!(mem.read_u64(0x1000), Ok(0x77));
+    }
+
+    #[test]
+    fn hlvx_needs_execute_permission() {
+        // HLVX mode: loads check X instead of R, in both
+        // stages. VA 0x4000 is an X-only U page; VA 0x2000
+        // is R|W with no X. Run as U so the U pages are
+        // accessible without SUM.
+        let mut mem = sv39_setup();
+        mem.set_vm_state(sv39_satp(), 0, false, false);
+        mem.set_data_privilege(0);
+        // Plain loads: X-only faults, R|W reads.
+        assert_eq!(
+            mem.read_u16(0x4000),
+            Err(Trap::new(TrapKind::LoadPageFault, 0x4000))
+        );
+        assert_eq!(mem.read_u16(0x2000), Ok(0));
+        // HLVX mode: X-only reads, R|W faults.
+        mem.set_hlvx(true);
+        assert_eq!(mem.read_u16(0x4000), Ok(0));
+        assert_eq!(
+            mem.read_u16(0x2000),
+            Err(Trap::new(TrapKind::LoadPageFault, 0x2000))
+        );
+        mem.set_hlvx(false);
+        assert_eq!(mem.read_u16(0x2000), Ok(0));
+    }
+
+    // ------------------------------------------------------------------
+    // Stage 8: PMP
+    // ------------------------------------------------------------------
+
+    /// One `pmpcfg` byte: L, A (mode), R/W/X.
+    fn pmp_cfg(locked: bool, mode: u8, rwx: u8) -> u8 {
+        ((locked as u8) << 7) | (mode << 3) | rwx
+    }
+
+    /// A PMP table from (cfg, addr) pairs for entries 0..n;
+    /// the rest are OFF.
+    fn pmp_table(pairs: &[(u8, u64)]) -> [PmpEntry; PMP_ENTRIES] {
+        let mut entries = [PmpEntry::OFF; PMP_ENTRIES];
+        for (i, &(cfg, addr)) in pairs.iter().enumerate() {
+            entries[i] = PmpEntry { cfg, addr };
+        }
+        entries
+    }
+
+    /// Bare (satp=0) translating memory over 64 KiB of RAM at 0.
+    fn pmp_mem() -> Sv39Memory<FlatMemory> {
+        Sv39Memory::new(FlatMemory::new(0, 0x10000))
+    }
+
+    #[test]
+    fn pmp_matching_tor_napot_na4() {
+        // TOR [0x2000, 0x3000): entry 0 holds the lower bound,
+        // entry 1 (TOR) the upper bound.
+        let entries = pmp_table(&[
+            (pmp_cfg(false, 0, 0), 0x800),   // entry 0: OFF, addr 0x2000
+            (pmp_cfg(false, 1, 0x7), 0xc00), // entry 1: TOR to 0x3000
+        ]);
+        assert_eq!(pmp_match_range(&entries, 0x1fff), None);
+        assert_eq!(pmp_match_range(&entries, 0x2000), Some((0x2000, 0x3000)));
+        assert_eq!(pmp_match_range(&entries, 0x2fff), Some((0x2000, 0x3000)));
+        assert_eq!(pmp_match_range(&entries, 0x3000), None);
+        // NAPOT 4 KiB at 0x4000: pmpaddr = (0x4000>>2) | 0x1ff.
+        let entries = pmp_table(&[(pmp_cfg(false, 3, 0x7), 0x11ff)]);
+        assert_eq!(pmp_match_range(&entries, 0x4000), Some((0x4000, 0x5000)));
+        assert_eq!(pmp_match_range(&entries, 0x4fff), Some((0x4000, 0x5000)));
+        assert_eq!(pmp_match_range(&entries, 0x5000), None);
+        // NA4 at 0x6000: exactly one 4-byte word.
+        let entries = pmp_table(&[(pmp_cfg(false, 2, 0x7), 0x1800)]);
+        assert_eq!(pmp_match_range(&entries, 0x6000), Some((0x6000, 0x6004)));
+        assert_eq!(pmp_match_range(&entries, 0x6004), None);
+        // OFF never matches.
+        let entries = pmp_table(&[(pmp_cfg(false, 0, 0x7), 0x1000)]);
+        assert_eq!(pmp_match_range(&entries, 0x4000), None);
+    }
+
+    #[test]
+    fn pmp_no_match_denies_s_u_allows_m() {
+        // All entries OFF: S/U accesses fault, M-mode passes.
+        let mut mem = pmp_mem();
+        mem.set_vm_state(0, 1, false, false); // Bare, S-mode
+        mem.set_pmp(&pmp_table(&[]));
+        assert_eq!(
+            mem.read_u8(0x1000),
+            Err(Trap::new(TrapKind::LoadAccessFault, 0x1000))
+        );
+        assert_eq!(
+            mem.write_u8(0x1000, 1),
+            Err(Trap::new(TrapKind::StoreAccessFault, 0x1000))
+        );
+        assert_eq!(
+            mem.fetch_u16(0x1000),
+            Err(Trap::new(TrapKind::InstructionAccessFault, 0x1000))
+        );
+        // U-mode is denied the same way.
+        mem.set_vm_state(0, 0, false, false);
+        assert_eq!(
+            mem.read_u8(0x1000),
+            Err(Trap::new(TrapKind::LoadAccessFault, 0x1000))
+        );
+        // M-mode bypasses the (empty) PMP entirely.
+        mem.set_vm_state(0, 3, false, false);
+        assert_eq!(mem.read_u8(0x1000), Ok(0));
+        assert_eq!(mem.write_u8(0x1000, 0x42), Ok(()));
+        assert_eq!(mem.read_u8(0x1000), Ok(0x42));
+    }
+
+    #[test]
+    fn pmp_firmware_grant_allows_s() {
+        // The firmware grant: one unlocked NAPOT RWX entry over
+        // the whole address space.
+        let mut mem = pmp_mem();
+        let grant = pmp_table(&[(pmp_cfg(false, 3, 0x7), crate::csr::PMPADDR_MASK)]);
+        mem.set_pmp(&grant);
+        mem.set_vm_state(0, 1, false, false); // Bare, S-mode
+        assert_eq!(mem.read_u8(0x1000), Ok(0));
+        assert_eq!(mem.write_u8(0x1000, 0x42), Ok(()));
+        assert_eq!(mem.fetch_u16(0x1000), Ok(0x42));
+    }
+
+    #[test]
+    fn pmp_permissions_and_lowest_match_wins() {
+        // Entry 0: NAPOT 4 KiB at 0x2000, read-only.
+        let mut mem = pmp_mem();
+        mem.set_pmp(&pmp_table(&[(pmp_cfg(false, 3, 0x1), 0x9ff)]));
+        mem.set_vm_state(0, 1, false, false); // Bare, S-mode
+        assert_eq!(mem.read_u8(0x2000), Ok(0));
+        assert_eq!(
+            mem.write_u8(0x2000, 1),
+            Err(Trap::new(TrapKind::StoreAccessFault, 0x2000))
+        );
+        assert_eq!(
+            mem.fetch_u16(0x2000),
+            Err(Trap::new(TrapKind::InstructionAccessFault, 0x2000))
+        );
+        // A wider RWX entry at index 1 does NOT override the
+        // read-only entry at index 0: lowest match wins.
+        mem.set_pmp(&pmp_table(&[
+            (pmp_cfg(false, 3, 0x1), 0x9ff),
+            (pmp_cfg(false, 3, 0x7), 0x9ff),
+        ]));
+        assert_eq!(
+            mem.write_u8(0x2000, 1),
+            Err(Trap::new(TrapKind::StoreAccessFault, 0x2000))
+        );
+        // Reversed: RWX at index 0 wins over R-only at index 1.
+        mem.set_pmp(&pmp_table(&[
+            (pmp_cfg(false, 3, 0x7), 0x9ff),
+            (pmp_cfg(false, 3, 0x1), 0x9ff),
+        ]));
+        assert_eq!(mem.write_u8(0x2000, 1), Ok(()));
+        // Locked entry, read-only: M-mode is denied too.
+        mem.set_pmp(&pmp_table(&[(pmp_cfg(true, 3, 0x1), 0x9ff)]));
+        mem.set_vm_state(0, 3, false, false); // M-mode
+        assert_eq!(mem.read_u8(0x2000), Ok(1));
+        assert_eq!(
+            mem.write_u8(0x2000, 2),
+            Err(Trap::new(TrapKind::StoreAccessFault, 0x2000))
+        );
+        // Same entry unlocked: M-mode bypasses it.
+        mem.set_pmp(&pmp_table(&[(pmp_cfg(false, 3, 0x1), 0x9ff)]));
+        assert_eq!(mem.write_u8(0x2000, 2), Ok(()));
+    }
+
+    #[test]
+    fn pmp_straddling_access_faults() {
+        // Entry 0: NA4 RW at 0x6000 — exactly 4 bytes. An
+        // 8-byte load starting there touches denied bytes.
+        let mut mem = pmp_mem();
+        mem.set_pmp(&pmp_table(&[(pmp_cfg(false, 2, 0x3), 0x1800)]));
+        mem.set_vm_state(0, 1, false, false); // Bare, S-mode
+        assert_eq!(mem.read_u32(0x6000), Ok(0));
+        assert_eq!(
+            mem.read_u64(0x6000),
+            Err(Trap::new(TrapKind::LoadAccessFault, 0x6000))
+        );
+        assert_eq!(
+            mem.write_u64(0x6000, 0),
+            Err(Trap::new(TrapKind::StoreAccessFault, 0x6000))
+        );
+    }
+
+    #[test]
+    fn pmp_change_flushes_tlb() {
+        // Translated S-mode load, cached in the TLB; then a
+        // PMP change denies the page. No SFENCE is issued —
+        // the PMP change itself must flush the TLB.
+        let mut mem = sv39_setup();
+        // U-mode: sv39_setup's page is a U page, so S-mode
+        // without SUM would page-fault before PMP is reached.
+        mem.set_vm_state(sv39_satp(), 0, false, false);
+        assert_eq!(mem.read_u8(0x1000), Ok(0));
+        // Deny everything for S/U: NAPOT, no permissions.
+        mem.set_pmp(&pmp_table(&[(
+            pmp_cfg(false, 3, 0x0),
+            crate::csr::PMPADDR_MASK,
+        )]));
+        assert_eq!(
+            mem.read_u8(0x1000),
+            Err(Trap::new(TrapKind::LoadAccessFault, 0x1000))
+        );
+        assert_eq!(
+            mem.fetch_u16(0x1000),
+            Err(Trap::new(TrapKind::InstructionAccessFault, 0x1000))
+        );
+    }
+
+    #[test]
+    fn pmp_disabled_bypasses_for_gdb() {
+        // The GDB bypass: with enforcement off, a deny-all
+        // PMP config does not fault the debugger's access.
+        let mut mem = pmp_mem();
+        mem.set_pmp(&pmp_table(&[(
+            pmp_cfg(false, 3, 0x0),
+            crate::csr::PMPADDR_MASK,
+        )]));
+        mem.set_vm_state(0, 1, false, false); // Bare, S-mode
+        assert_eq!(
+            mem.read_u8(0x1000),
+            Err(Trap::new(TrapKind::LoadAccessFault, 0x1000))
+        );
+        mem.set_pmp_enabled(false);
+        assert_eq!(mem.read_u8(0x1000), Ok(0));
+        mem.set_pmp_enabled(true);
+        assert_eq!(
+            mem.read_u8(0x1000),
+            Err(Trap::new(TrapKind::LoadAccessFault, 0x1000))
+        );
+    }
+
+    #[test]
+    fn pmp_entries_from_csrs_roundtrip() {
+        // The CPU's push path: pmpcfg0/pmpcfg2 + pmpaddr0-15
+        // become the bus's entry table, in order.
+        let mut csrs = crate::csr::CsrFile::new();
+        csrs.write(crate::csr::CSR_PMPCFG0, 0x1f);
+        csrs.write(crate::csr::CSR_PMPCFG2, 0x19);
+        csrs.write(crate::csr::CSR_PMPADDR0, 0x1234);
+        csrs.write(crate::csr::CSR_PMPADDR0 + 8, 0x5678);
+        let entries = pmp_entries_from_csrs(&csrs);
+        assert_eq!(
+            entries[0],
+            PmpEntry {
+                cfg: 0x1f,
+                addr: 0x1234
+            }
+        );
+        assert_eq!(entries[1], PmpEntry::OFF);
+        assert_eq!(
+            entries[8],
+            PmpEntry {
+                cfg: 0x19,
+                addr: 0x5678
+            }
+        );
+        assert_eq!(entries[15], PmpEntry::OFF);
     }
 }

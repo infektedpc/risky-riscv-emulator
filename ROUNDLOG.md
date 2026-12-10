@@ -1543,3 +1543,2125 @@ compiles.
 - `translate_calls` / `translate_walks` are not snapshotted
   (only `decode_calls` is), so `--stats` after a restore differs
   from a control run by the cold-cache re-walks (see above).
+
+## Tier 2 — Stage 3 — GDB binary memory writes (X) (2026-12-09)
+
+GDB Stage 1 left `X` binary-memory writes explicitly unimplemented
+(`gdb.rs` limits: "no `X` binary-memory writes"). Stage 3 adds them,
+as the first concrete step after Stage 2 snapshots. No Tier 3 was
+defined in the docs, so this is filed as Tier 2 Stage 3, not a new
+tier. Work done locally only, not pushed.
+
+**Change (`crates/rv-devices/src/gdb.rs`).** `X addr,length:data`
+writes through Sv39 translation, same target as `M`, with GDB's
+escaped binary payload (`0x7d` + byte^`0x20` escapes `$`, `#`, `}`,
+and `0x7d` itself). Length is decimal, same convention as the
+existing `M` handler in this file. Reply `OK` on success, `E01`
+on a parse error, a length mismatch, a trailing escape, a length
+over 65536, or a target error.
+
+The packet reader had to change first: it converted every payload
+with `String::from_utf8_lossy`, which mangles non-UTF-8 binary
+data. `Incoming::Packet` is now raw `Vec<u8>`; `handle_query`
+takes `&[u8]`, handles `X` from the raw bytes before any lossy
+conversion, and converts the remaining text packets the old way.
+New helpers: `encode_packet_bytes`, `unescape_binary`,
+`escape_binary` (the last two are `pub` for the tests).
+
+**Also fixed in this batch.** README typo: `risky-ricv-emulator`
+(missing the `s` in riscv) corrected to `risky-riscv-emulator`
+in the title and the clone URL.
+
+**Verification**
+
+- Baseline before this change, `cargo test --workspace
+  --no-fail-fast` (2026-12-09, Rust 1.100.1): **346 passed,
+  4 failed**. All 4 failures are pre-existing and environmental:
+  they need the sibling repo `riscv-emulator-android/sample/hello/hello.elf`,
+  which is not in this clone — `rv-cli` system tests (2) and
+  `rv-devices` system tests (2). No code change in this batch
+  touches those paths.
+- `cargo test -p rv-devices --lib gdb`: **10 passed, 0 failed**,
+  including the 2 new tests: `binary_escape_round_trip`
+  (plain bytes, escaped `$ # } 0x7d 0x00 0xff`, trailing-escape
+  rejection) and `gdb_x_binary_write` (plain non-UTF-8 write +
+  read-back via `m`, escaped write + read-back, length mismatch /
+  bad address / trailing escape / out-of-range all `E01`).
+- Full workspace re-run after the change, `cargo test
+  --workspace --no-fail-fast`: **348 passed, 4 failed** —
+  the same 4 pre-existing missing-ELF failures, no new
+  failures. `rv-devices` went from 99 to 101 passed (the 2
+  new GDB tests).
+- `cargo fmt --check`: fails with 47 diffs, the same count
+  recorded for Stage 2, none of them in `gdb.rs` — this
+  change is fmt-clean. The diffs are pre-existing elsewhere
+  (`rv-core`, `bus.rs`, `sbi.rs`, `system.rs`, `virtio.rs`).
+- `cargo clippy -p rv-devices --all-targets`: exit 0, no
+  warnings in `gdb.rs`. The lib warnings are pre-existing
+  elsewhere (`bus.rs` collapsible_if, `Clint`
+  new_without_default); the test warnings are duplicates
+  of the 2 pre-existing `system.rs` warnings (`unused
+  variable off` at 2912, `unused_mut` at 3144). Note:
+  `rustfmt`/`clippy` were not in the minimal rustup
+  install at first; they were added with `rustup component
+  add rustfmt clippy` (rustfmt 1.11.0, clippy 0.1.100).
+
+**Known limits (still open)**
+
+- Watchpoints (`Z2`/`Z3`/`Z4`) are still refused (`E01`):
+  they need CPU memory-access hooks, which do not exist yet.
+- GDB detach (`D`) still ends the run; reverse execution and
+  non-stop mode are still unimplemented.
+- Snapshots are still sequential-mode only; snapshot files are
+  still ~134 MiB uncompressed.
+
+## Tier 2 — Stage 4 — ISA baseline: B, Sstc, Sv48, and the RVA22/RVA23 small items (2026-12-09/10)
+
+This batch implements the Tier 1 ISA baseline from the research
+page plus the remaining RVA22 items and the small RVA23 items, in
+the order Erin set: B, Sstc, Sv48, then Zicbom/Zicbop/Zicboz,
+Zfhmin, Zicond, Svinval, Svade/Svadu, Svpbmt, Svnapot, then Zfa,
+Zimop/Zcmop, Zcb, Zawrs, Supm/Ssnpm, Sscofpmf (cheap part). V
+(vector) and H (hypervisor) are explicitly deferred — nothing in
+this batch implements them, and neither is advertised.
+
+**B (Zba/Zbb/Zbs) + Zicond** — `crates/rv-core/src/decode.rs`,
+`cpu.rs`. All 41 B instructions plus `czero.eqz`/`czero.nez`:
+decode + execute + unit tests. Encodings verified against the
+B v1.0.0 spec and the ISA Explorer match/mask table (including
+`.w` variants, `sh*add.uw`, `slli.uw`, `clz/ctz/cpop`,
+`rol/ror`, `sext/zext`, `bclr/bext/binv/bset` and immediate
+forms). Reserved encodings trap as IllegalInstruction
+(`zext.h` with rs2 != 0, `clz` rs2=3, `orc.b` rs2 != 7,
+`rev8` rs2 != 24, ...).
+
+**Sstc** — `crates/rv-core/src/csr.rs`, `cpu.rs`,
+`crates/rv-devices/src/sbi.rs`. `stimecmp` CSR (0x14D, reset
+`u64::MAX` = never pending); STIP is derived in
+`effective_mip` and in CSR reads of `mip`/`sip` when
+`time >= stimecmp`, and STIP is read-only in `mip` writes.
+SBI TIME now also writes `stimecmp`, so SBI and Sstc stay
+aligned. The `menvcfg.STCE` / `mcounteren.TM` gate is NOT
+enforced (deliberate: the emulator's firmware leaves those
+bits clear and Linux expects to use `stimecmp` anyway).
+Note: `vstimecmp` is 0x24D (hypervisor only), not 0x15D —
+0x15D is `stimecmph` (RV32 only) and is not implemented.
+
+**Sv48 (opt-in, default Sv39)** — `crates/rv-core/src/csr.rs`,
+`mmu.rs`. `satp` WARL now accepts modes 0/8/9 (Sv57 still
+rejected); the walker is generic over levels (top level 3 for
+Sv48, 512 GiB superpages), canonical check via the VA width.
+DTB `mmu-type` stays `riscv,sv39`.
+
+**Zicbom/Zicbop/Zicboz** — `decode.rs`, `cpu.rs`. CBO
+(MISC-MEM funct3 2, funct7 0/1/2/4): clean/flush/inval are
+NOPs except the address is still translated (a bad address
+faults); `cbo.zero` really zeroes a 64-byte block (the block
+size advertised in the DTB). Prefetch (Zicbop) needs no
+decode: an ORI hint to x0 already executes as a no-op.
+
+**Zfhmin** — `decode.rs`, `cpu.rs`. FLH/FSH, FMV.X.H/FMV.H.X,
+FCVT.S.H/H.S/D.H/H.D, with half values NaN-boxed in the FP
+registers and manual f16<->f32 conversion. This required
+fixing a pre-existing FCVT encoding swap in the decoder and
+executors (the old code had float<->int and FP-to-FP arms
+backwards: FCVT.W.S is funct7 0x60, not 0x20; FCVT.S.W is
+0x68, not 0x60; 0x20/0x21/0x22 are FP-to-FP to S/D/H). The
+`rv-linux-user` corpus programs in `testelf.rs` were written
+against the old wrong encodings and are fixed in this batch
+too (fcvt.w.s 0x20 -> 0x60, fcvt.w.d 0x21 -> 0x61,
+fcvt.s.d 0x22 rs2=1 -> 0x20 rs2=1, fcvt.d.s 0x23 rs2=0 ->
+0x21 rs2=0) — without that fix the corpus F/D programs
+trapped as IllegalInstruction. Why Linux still booted with
+the swap is not established; the kernel's FP conversion use
+in the boot path is presumably minimal.
+
+**Svinval (corrected)** — `decode.rs`. The earlier Svinval
+decode in this repo was wrong: it mapped funct7 0x0d to
+SFENCE.INVAL.IR and missed SINVAL.VMA entirely, so a real
+guest's `sinval.vma` / `sfence.inval.ir` trapped as illegal.
+Verified against the ISA Explorer match/mask table: SINVAL.VMA
+is funct7 0x0b (match 0x16000073), SFENCE.W.INVAL is funct7
+0x0c rs2=0 (0x18000073), SFENCE.INVAL.IR is funct7 0x0c rs2=1
+(0x18100073); funct7 0x0d is reserved. All three reuse the
+SfenceVma execution path (TLB flush, S/M-mode only).
+
+**Svnapot / Svpbmt** — `mmu.rs`. Svnapot: N=1 only on a
+level-0 leaf with ppn[3:0] == 0b1000 (a 64 KiB page); any
+other NAPOT encoding faults. Svpbmt: PBMT bits 61:62 are
+accepted and ignored — the machine has no caches and never
+speculates, so PMA/NC/IO all behave identically as plain
+memory. Svade is NOT implemented (Svadu behaviour: a missing
+A bit is set, never faulted) and is not advertised.
+
+**Zfa** — `decode.rs`, `cpu.rs`. FMINM/FMAXM (.S/.D/.H),
+FROUND/FROUNDNX (.S/.D/.H), FLEQ/FLTQ (.S/.D/.H),
+FCVTMOD.W.D, FLI.S/D/H with the spec constant tables.
+This also fixed a latent FLE/FLT bug: FLT/FLE are *signaling*
+comparisons (NV on any NaN input, quiet or signaling); the
+old code only set NV for signaling NaNs. FEQ and the quiet
+FLEQ/FLTQ forms set NV only for signaling NaNs. The FLI.D
+table is the FLI.S values as f64, except index 1 which is the
+f64 min normal (2^-1022); FLI.H index 29 is +inf (65536 is
+not representable in half).
+
+**Zimop / Zcmop** — `decode.rs`, `cpu.rs`. MOP.R.n / MOP.RR.n
+(SYSTEM funct3 4, funct7 bit 6 set, bits [4:3] clear) write 0
+to x[rd]. C.MOP.n (c.lui xn, 0 with n odd) expands to a NOP
+(ADDI x0, x0, 0).
+
+**Zcb** — `decode.rs` (`expand_compressed`). c.lbu/c.lh/c.lhu/
+c.sb/c.sh (quadrant 0 funct3 4) and c.mul, c.zext.b/h/w,
+c.sext.b/h, c.not (quadrant 1 CA format). Encodings verified
+against the ISA Explorer match/mask table.
+
+**Zawrs** — `decode.rs`. WRS.NTO (funct12 0x00d) and WRS.STO
+(funct12 0x01d) execute as WFI. Note the earlier note in this
+file was wrong on two counts: the encodings are funct12, not
+funct7 0x0d/0x0e, and there is no overlap with
+SFENCE.INVAL.IR (funct12 0x181).
+
+**Supm/Ssnpm** — `mmu.rs`, `cpu.rs`, `csr.rs`. `senvcfg`.PMM
+(bits 33:32) is pushed to the bus each step via the new
+`MemoryBus::set_pmm`; when nonzero and the privilege is S or
+U, the top 7 VA bits are replaced by bit 56 (`sext(va, 57)`)
+before the canonical check and the walk (M-mode is never
+masked; the TLB is flushed when PMM changes). `menvcfg`.PMM
+is M-mode only and is not applied.
+
+**Sscofpmf (cheap part only)** — `csr.rs`. `scountovf`
+(0xDA0) reads 0, writes ignored; `mcountinhibit` exists as
+plain storage. Full HPM support (`mhpmevent` etc.) is owed
+and `sscofpmf` is NOT advertised.
+
+**DTB / README** — `crates/rv-devices/src/dtb.rs`, `README.md`.
+`riscv,isa-extensions` now lists exactly what is implemented:
+zba, zbb, zbs, zicbom, zicbop, zicboz, zicond, zicsr,
+zifencei, zicntr, zfhmin, zfa, zcb, zimop, zcmop, zawrs,
+sstc, sv48, svadu, svinval, svnapot, svpbmt, supm, ssnpm.
+`riscv,isa` stays `rv64imafdc`; `mmu-type` stays
+`riscv,sv39`. Not advertised: V, H, Sv57, Svade.
+
+**Verification**
+
+- `cargo test -p rv-core --lib`: **165 passed, 0 failed**
+  (147 at the start of this batch + 18 new: B/Zicond/CBO/
+  Zfhmin/Sstc/Sv48/Svnapot/Supm tests, Zfa tests, Zimop test,
+  Svinval/Zawrs decode test, Zcb/Zcmop expansion test, and
+  the FLE/FLT signalling fixes in the comparison tests).
+- `cargo test -p rv-devices --lib`: **102 passed, 2 failed** —
+  the same 2 pre-existing missing-hello-ELF failures.
+- `cargo test -p rv-linux-user --test corpus`: **12 passed,
+  0 failed** (after the testelf FCVT encoding fix above).
+- Full workspace, `cargo test --workspace --no-fail-fast`
+  (2026-12-10, Rust 1.100.1): **367 passed, 4 failed** — the
+  same 4 pre-existing missing-ELF failures (2 rv-cli + 2
+  rv-devices system tests). Baseline before this batch was
+  348 passed, 4 failed.
+- `cargo fmt --check`: the rv-core files touched are now
+  fmt-clean (running rustfmt on the crate root also cleaned
+  pre-existing diffs in those files, so the rv-core diff
+  carries some formatting-only reflows). Remaining diffs are
+  pre-existing in rv-devices files not touched here (`bus.rs`,
+  `system.rs`, `virtio.rs`, `sbi.rs`). `dtb.rs` is fmt-clean.
+- `cargo clippy -p rv-core -p rv-devices --all-targets`:
+  only the pre-existing warnings remain (`mmu.rs` doc list,
+  `bus.rs` collapsible_if, `Clint` new_without_default,
+  `system.rs` unused `off` at 2912 and `unused_mut` at 3144).
+  New clippy warnings this batch introduced and then fixed:
+  OR-pattern ranges, one redundant `u32` cast, and
+  no-effect `(0 << n)` shifts in test encodings.
+
+**Per-profile status (RVA22 / RVA23)**
+
+- RVA22-complete now: B (Zba/Zbb/Zbs), Sstc, Sv48 (optional
+  in the profile, but done), Zicbom/Zicbop/Zicboz, Zfhmin,
+  Zicond, Svinval, Svnapot, Svpbmt, Zihintpause (was already
+  correct: PAUSE decodes as Fence, a NOP), and Svadu behaviour
+  (a missing A bit is set, never faulted). Note the profile
+  mandates Svade, not Svadu — see below.
+- RVA22 still missing: Svade (mandatory in RVA22S64 — the
+  A-bit fault is still not raised); Sscounterenw (`scounteren`
+  CSR — not implemented); Zihpm (no HPM counters beyond
+  cycle/time/instret); Zkt (a hardware timing property, not
+  really an emulator feature — not claimed). Zacas/Zabha were
+  not re-verified against the profile table in this batch;
+  treat them as owed until checked.
+- RVA23-complete now, beyond RVA22: Zfa, Zimop, Zcmop, Zcb,
+  Zawrs, Supm, Ssnpm, Sscofpmf (cheap part only — `scountovf`
+  reads 0; full HPM support is still owed, and Sscofpmf is
+  mandatory in RVA23).
+- RVA23 still missing: V (vector, RVV 1.0 — large, queued
+  next), H (hypervisor — after V), Zacas, Zabha (not
+  attempted), plus the RVA22 gaps above. Neither V nor H is
+  advertised in the DTB or misa.
+
+**Known limits (still open)**
+
+- V and H are not implemented at all.
+- virtio-net is not implemented.
+- Watchpoints (`Z2`/`Z3`/`Z4`) are still refused (`E01`).
+- GDB detach (`D`) still ends the run; reverse execution and
+  non-stop mode are still unimplemented.
+- Snapshots are still sequential-mode only; snapshot files are
+  still ~134 MiB uncompressed.
+- No real QEMU / real vmlinux boot proof on Joel's box yet
+  (nothing in this batch changes the boot path, but the
+  corrected Svinval/FCVT encodings and the new DTB
+  advertisement change what a guest kernel sees, so the next
+  on-box boot is the real test).
+
+## Tier 2 — Stage 5 — Spec versions stated: --version (2026-12-10)
+
+The research behind the ISA baseline (RVA20 retroactively
+standardised from RV64GC; RVA23 v1.0 ratified October 2024;
+privileged manual now at 1.13) pointed out a gap: risky
+nowhere stated which privileged version it implements, and
+OpenSBI/Linux read the privileged behaviour and change what
+they do. This batch fixes the gap by stating the audited
+versions, honestly — it implements no new ISA feature.
+
+**Audit (from the code, not from the profile tables).**
+Unprivileged: RV64GC (`rv64imafdc`, `misa` A/C/D/F/I/M/S/U)
+plus B, Zicond, Zfhmin, Zfa, Zcb, Zimop/Zcmop, Zawrs,
+Zicbom/Zicbop/Zicboz — no V, no H. Privileged: a 1.12 core
+with selected features that became mandatory in 1.13
+(Sstc, Svnapot, Supm/Ssnpm). Not full 1.13: Svade is
+missing (a missing A bit never faults — Svadu behaviour),
+Sscounterenw is not implemented, there are no HPM counters
+beyond cycle/time/instret (Zihpm), and there is no H and no
+Sv57. `menvcfg`/`senvcfg` exist as plain storage (with
+`senvcfg`.PMM applied); `scountovf` reads 0. SBI: BASE
+`get_spec_version` reports 2.0, but only a subset is
+implemented — BASE, TIME, DBCN, HSM, IPI, RFNC, plus
+legacy putchar/getchar. Not implemented: SRST, SUSP, PMU,
+NACL, STA, CPPC, and none of SBI 3.0 (MPXY, SSE, DBTR,
+FWFT). RVA22 is incomplete (missing Svade, Sscounterenw,
+Zihpm, Zkt, Zacas/Zabha); RVA23 is incomplete (missing V,
+H, plus the RVA22 gaps). Neither profile is claimed.
+
+**Change.** `crates/rv-core/src/versions.rs` (new) is the
+single source of truth for these versions, re-exported from
+`rv-core/src/lib.rs` and used by the CLI. `rv64-emu
+--version` prints the emulator version, ISA baseline +
+extensions, privileged spec (with the not-full-1.13
+caveat), SBI spec (subset only) and implemented/not
+implemented lists, and the RVA22/RVA23 status, then exits
+0; it needs no program and works alongside other flags.
+`--version` is in the `--help` text. README gains a "Spec
+versions" section with the same audited statements,
+including what is NOT implemented; it also notes the
+Ubuntu 26.04 / RVA23 mapping as an unverified
+secondary-source claim, not a verified fact. `dtb.rs`
+module docs now note the DTB states only the ISA (there
+is no standard DTB property for the privileged version)
+and point at `--version` / README instead. Also fixed a
+leftover typo in the README clone instructions (`cd
+risky-ricv-emulator` -> `cd risky-riscv-emulator`).
+
+**Verification**
+
+- Full workspace, `cargo test --workspace --no-fail-fast`
+  (2026-12-10, Rust 1.100.1): **369 passed, 4 failed** —
+  367 before this batch + 2 new tests, and the same 4
+  pre-existing missing-hello-ELF failures (2 rv-cli + 2
+  rv-devices system tests).
+- `cargo test -p rv-core --lib`: **166 passed, 0 failed**
+  (165 before + 1 new `versions` test).
+- `cargo test -p rv-cli`: bin tests **5 passed** (4 before
+  + 1 new `version_option_parses`); the full rv-cli suite
+  is 22 passed, 2 failed (the same 2 pre-existing
+  missing-ELF failures).
+- `cargo build -p rv-cli` then
+  `./target/debug/rv64-emu --version` exits 0 and prints
+  exactly:
+  ```
+  rv64-emu 0.1.0
+  ISA: RV64GC (rv64imafdc) + zba, zbb, zbs, zicbom, zicbop, zicboz, zicond, zicsr, zifencei, zicntr, zfhmin, zfa, zcb, zimop, zcmop, zawrs, sstc, sv48, svadu, svinval, svnapot, svpbmt, supm, ssnpm
+  Privileged spec: 1.12 core, with selected 1.13 features (Sstc, Svnapot, Supm/Ssnpm) (not full privileged 1.13: no Svade, no Sscounterenw, no HPM counters (Zihpm), no H, no Sv57)
+  SBI: 2.0 as reported by BASE get_spec_version (subset only, not full SBI 2.0, not SBI 3.0)
+  SBI implemented: BASE, TIME, DBCN, HSM, IPI, RFNC, legacy putchar/getchar
+  SBI not implemented: SRST, SUSP, PMU, NACL, STA, CPPC, and SBI 3.0 (MPXY, SSE, DBTR, FWFT)
+  Profiles: RVA22: incomplete (missing Svade, Sscounterenw, Zihpm, Zkt, Zacas/Zabha); RVA23: incomplete (missing V, H, plus the RVA22 gaps)
+  ```
+- `cargo fmt --check`: 44 diffs total, none in the files
+  touched here (`versions.rs`, `lib.rs`, `main.rs`,
+  `dtb.rs` are fmt-clean; rustfmt fixed 2 diffs I
+  introduced in `versions.rs`/`lib.rs`). The 44 are
+  pre-existing in files not touched here.
+- `cargo clippy -p rv-core -p rv-cli --all-targets`:
+  exit 0, no warnings in `versions.rs` or `main.rs`. Only
+  the pre-existing warnings remain (`mmu.rs` doc list,
+  `bus.rs` collapsible_if, `Clint` new_without_default).
+
+## Tier 2 — Stage 6 — Remaining RVA22 gaps: Svade, Sscounterenw, Zihpm, Zacas/Zabha, full Sscofpmf/HPM (2026-12-10)
+
+Stage 4 left RVA22 incomplete in five places; this batch
+closes every one that is implementable in software. RVA22
+is now complete except Zkt, which is not claimed (see
+below). RVA23 is still missing V and H, plus Zkt.
+
+**Profile audit first.** RVA22S64 mandatory, from the
+RVA22 profile and the binutils profile table: RVA22U64
+(I/M/A/F/D/C, Zicsr, Zicntr, Zihpm, Ziccif, Ziccrse,
+Ziccamoa, Zicclsm, Zic64b, Za64rs, Zihintpause, Zba, Zbb,
+Zbs, Zicbom, Zicbop, Zicboz, Zfhmin, Zkt) plus Zifencei,
+Ss1p12, Ssccptr, Sscounterenw, Sstvala, Sstvecd, Svade,
+Svbare, Svinval, Svpbmt. Verified in code during this
+stage: `take_trap` writes `*tval` on every synchronous
+exception and `*tvec` uses base `&!0x3`, so Sstvecd is
+already implemented in behaviour. Sstvala holds for
+page/access/misaligned/breakpoint/illegal-from-decode
+paths — except the CSR privilege/read-only illegal path
+reports the CSR address as `tval` (existing tests
+explicitly assert tval == 0xc00 etc.), which does not
+meet Sstvala's strict wording; Sstvala is therefore NOT
+advertised in the DTB, and fixing that tval is owed
+(it needs a deliberate decision and test updates).
+Ssccptr holds by construction (flat coherent RAM:
+page-table reads are ordinary RAM reads). Zic64b /
+Za64rs / Ziccif / Ziccrse / Ziccamoa / Zicclsm are
+memory-model properties satisfied by the flat-RAM model
+(no caches, 64-byte CBO blocks, exact-address reservation
+set, aligned accesses atomic) — documented, not features
+to implement.
+
+**Svade (`crates/rv-core/src/mmu.rs`).** The walker used
+to set A/D bits in the PTE on access (Svadu, never
+faulting). Now: a clear A bit faults as a page fault on
+any access (load/store/fetch, correct cause via
+`AccessKind::page_fault()`), a clear D bit faults as a
+store page fault; the PTE is never written back. TLB hit
+path: a store through an entry created by a load (A set,
+D clear) now faults instead of setting D in RAM. The
+TLB no longer needs the leaf PTE or its address, so
+`TlbEntry` lost its `pte`/`pte_addr` fields (that also
+fixed a clippy dead-field warning). Fixtures updated:
+`sv39_setup()` leaf PTEs now carry A (and D on writable
+pages), as a Svade OS sets them at map time; Sv48 test
+leaves likewise; `cpu_sv39()` leaf PTEs in `cpu.rs` now
+carry A|D. Tests that rewrote leaf PTEs directly had A|D
+added. Risk: this changes what a guest kernel sees —
+Linux handles A/D faults and sets the bits, but on-box
+QEMU boot is the real test; RustOS's page-table
+behaviour is not verified in this repo.
+
+**Zihpm / Sscounterenw / Sscofpmf (`crates/rv-core/src/csr.rs`,
+`cpu.rs`).** `mhpmcounter3-31` (0xB03-0xB1F) are M-mode
+read/write storage; `mhpmevent3-31` (0x323-0x33F) plain
+storage; `hpmcounter3-31` (0xC03-0xC1F) read back the
+matching M counter. Counters are non-counting storage:
+they hold whatever software writes and never increment,
+so `scountovf` (0xDA0) reads 0 (a counter never
+overflows) and the LCOF interrupt (mip bit 13) never
+fires. `mcountinhibit` (0x320) is plain storage;
+inhibiting a non-counting counter is a no-op.
+`cycle`/`time`/`instret` stay live. Counter-enable
+gating in `Cpu::execute_csr`: counter CSRs 0xC00-0xC1F,
+privilege M never gated; S-mode requires the bit in
+`mcounteren`; U-mode requires the bit in both
+`mcounteren` and `scounteren` (bit n = counter n: CY=0,
+TM=1, IR=2, HPMn=n), else illegal instruction.
+`mcounteren` resets to all-ones (platform choice, as in
+OpenSBI, so S-mode reads work without firmware setup);
+`scounteren` resets to 0. Both writes are masked to 32
+bits (WARL). No boot/handoff code anywhere sets
+`mcounteren` — that is why the reset-to-all-ones choice
+was made; otherwise S-mode counter reads (e.g. Linux
+reading `time`) would fault. `scounteren` was already
+plain storage writable in S-mode, so Sscounterenw is
+satisfied once the counters exist and the bits are
+writable.
+
+**Zacas / Zabha (`crates/rv-core/src/decode.rs`,
+`cpu.rs`, `mmu.rs`, `crates/rv-devices/src/bus.rs`,
+`crates/rv-core/src/lib.rs`).** Encodings verified
+against the ratified Zacas 1.0.0 and Zabha 1.0 specs:
+AMOCAS.W/D/Q use funct5=5, funct3 2/3/4; `rd` is the
+compare value (in) and old value (out), `rs2` is the
+swap value, `rs1` is the address. RV64 W compares low
+32 bits and sign-extends the loaded value to `rd`. Q
+uses register pairs (rd/rd+1, rs2/rs2+1), even-numbered
+required, odd is reserved; x0 pair reads as zero
+(compare/swap) or discards the whole result (rd). Zabha
+AMO.[B|H] use funct3 0/1, same funct5 ops as W/D,
+sign-extend `rd`, ignore upper bits of `rs2`;
+AMOCAS.[B|H] likewise. Zabha omits B/H LR/SC. All
+AMO/LR/SC/AMOCAS require natural alignment; misaligned
+faults as Store/AMO address misaligned (cause 6).
+`decode.rs` 0x2f arm: funct3 0=B, 1=H, 2=W, 3=D, 4=Q
+(AMOCAS only); funct5 0/1/4/8/12/16/20/24/28 = AMO ops
+(funct3 0-3), 2=LR, 3=SC (funct3 2-3 only), 5=AMOCAS
+(funct3 0-4). `mmu.rs`: `amo_apply8`/`amo_apply16`;
+default `MemoryBus::amo` handles sizes 1, 2, 4, 8 with
+sign extension; `MemoryBus::cas` (sizes 1/2/4/8, compare
+low bytes only, store `swap` truncated on match) and
+`MemoryBus::cas_q` (128-bit, two u64 halves). Note:
+`Sv39Memory` does not override `amo`/`cas`, so in
+system mode these go through the default translated
+read/write path, not the `SharedBus` atomic override —
+the same pre-existing property as AMO, not expanded
+here. `bus.rs` (`SharedBus`): `amo` extended to sizes
+1/2 (RAM path under the atomics lock via `load_u8`/
+`read_u16`/`store_u8`/`write_u16`; MMIO via ordinary
+path); `cas` and `cas_q` overrides with the same
+locking on RAM and ordinary-path fallback on MMIO.
+`cpu.rs` `execute_amo` restructured: size from funct3
+(0->1, 1->2, 2->4, 3->8, 4->16); LR/SC only W/D; AMOCAS
+funct5=5 with Q pair handling (even check, x0-pair
+rules, reservation cleared only on a successful swap);
+AMO ops use `bus.amo` for all widths. A successful CAS
+clears the LR/SC reservation if it names that address.
+
+**Zkt — not claimed.** It is a hardware
+data-independent-timing property that a software emulator
+cannot claim; host timing varies. It is the one honest
+remaining RVA22 gap.
+
+**DTB / versions / README.** `crates/rv-devices/src/dtb.rs`:
+`riscv,isa-extensions` now lists zba, zbb, zbs, zicbom,
+zicbop, zicboz, zicond, zicsr, zifencei, zicntr, zfhmin,
+zfa, zcb, zimop, zcmop, zawrs, zacas, zabha, sstc,
+ssccptr, sstvecd, sscounterenw, zihpm, sv48, svade,
+svinval, svnapot, svpbmt, supm, ssnpm; `svadu` removed.
+Module docs state explicitly: no V, no H, no Sv57, no
+Zkt, and no Sstvala in the DTB yet. `versions.rs`:
+ISA_EXTENSIONS matches the DTB; PRIVILEGED_NOT_IMPLEMENTED
+now reads "no H, no Sv57, HPM counters are non-counting
+storage (Zihpm), Zkt not claimed"; RVA_STATUS is
+"RVA22: complete except Zkt; RVA23: incomplete (missing
+V, H, plus Zkt)". README Status and Spec versions sections
+updated to match, including the by-construction
+properties (Ssccptr, Zic64b, Za64rs, Ziccif/Ziccrse/
+Ziccamoa/Zicclsm) and the Sstvala tval caveat.
+
+**Tests.** New: mmu Svade — 4 tests (missing A faults
+on load and store with PTE untouched; missing D faults
+on store but not load; store through a TLB hit with D
+clear faults, no walk, PTE unchanged; A+D set accesses
+succeed) plus `sv39_ad_bits_not_written_back` (renamed
+from `sv39_ad_bits_written_back`, PTE byte-identical
+after accesses); csr `hpm_counters_are_storage_with_
+shadow_reads` and `counter_enables_reset_and_mask`; cpu
+`counter_enable_gating`, `amo_ops_bh_sign_extend`,
+`amocas_wd_success_and_failure`,
+`amocas_q_pair_and_odd_reg_illegal`; decode
+`amo_decode_bh_and_amocas` updated/extended. Test bugs
+found and fixed during the run: one AMO test used the
+wrong base register (`addi x11, x0, 0x10` should have
+been `addi x11, x10, 0x10`), and an intermediate-memory
+assertion was wrong (final mem byte is 0x7f after the
+swap, not 0x81 after the add). Five mmu and three cpu
+test failures during the Svade fixture updates were all
+fixture PTEs missing A|D, fixed the same way.
+
+**Verification**
+
+- Full workspace, `cargo test --workspace --no-fail-fast`
+  (2026-12-10, Rust 1.100.1): **378 passed, 4 failed** —
+  369 before this batch + 9 new tests, and the same 4
+  pre-existing missing-hello-ELF failures (2 rv-cli + 2
+  rv-devices system tests).
+- `cargo test -p rv-core --lib`: **175 passed, 0 failed**
+  (166 before + 9 new).
+- `cargo test -p rv-devices --lib`: **102 passed, 2
+  failed** — the 2 failures are the same pre-existing
+  missing-hello-ELF system tests.
+- `cargo build -p rv-cli` then
+  `./target/debug/rv64-emu --version` exits 0 and prints
+  exactly:
+  ```
+  rv64-emu 0.1.0
+  ISA: RV64GC (rv64imafdc) + zba, zbb, zbs, zicbom, zicbop, zicboz, zicond, zicsr, zifencei, zicntr, zfhmin, zfa, zcb, zimop, zcmop, zawrs, zacas, zabha, sstc, ssccptr, sstvecd, sscounterenw, zihpm, sv48, svade, svinval, svnapot, svpbmt, supm, ssnpm
+  Privileged spec: 1.12 core, with selected 1.13 features (Sstc, Svnapot, Supm/Ssnpm) (not full privileged 1.13: no H, no Sv57, HPM counters are non-counting storage (Zihpm), Zkt not claimed (hardware timing property))
+  SBI: 2.0 as reported by BASE get_spec_version (subset only, not full SBI 2.0, not SBI 3.0)
+  SBI implemented: BASE, TIME, DBCN, HSM, IPI, RFNC, legacy putchar/getchar
+  SBI not implemented: SRST, SUSP, PMU, NACL, STA, CPPC, and SBI 3.0 (MPXY, SSE, DBTR, FWFT)
+  Profiles: RVA22: complete except Zkt (hardware timing property, not claimed); RVA23: incomplete (missing V, H, plus Zkt)
+  ```
+- `cargo fmt --check`: 37 diffs total, none in the files
+  touched here (rustfmt was run on cpu.rs, csr.rs,
+  decode.rs, lib.rs, mmu.rs, versions.rs, bus.rs,
+  dtb.rs — all fmt-clean). The 37 are pre-existing in
+  `sbi.rs` (2), `system.rs` (22), `virtio.rs` (13).
+  Down from 44 at Stage 5 because the touched files are
+  now clean.
+- `cargo clippy -p rv-core -p rv-devices --all-targets`:
+  exit 0. Three new warnings this batch introduced were
+  fixed, not left: `TlbEntry.pte`/`pte_addr` dead fields
+  (fields removed — the TLB no longer needs them under
+  Svade), `is_multiple_of` manual implementation in
+  `cpu.rs`, OR-pattern ranges and no-effect shifts in
+  `decode.rs`. Only the pre-existing warnings remain
+  (`mmu.rs` doc list, `bus.rs` collapsible_if, `Clint`
+  new_without_default, `system.rs` unused `off` /
+  unused_mut).
+
+**Still owed.** Sstvala DTB advertisement pending a
+fix/audit of the CSR-caused illegal-instruction `tval`
+(currently the CSR address, not the faulting
+instruction); existing tests assert the current
+behaviour, so changing it needs a deliberate decision.
+On-box QEMU boot is the real test for the Svade change
+(Linux handles A/D faults; RustOS page-table behaviour
+unverified). V and H remain the RVA23 gap, then
+RISCOF/differential testing per the authorised order.
+
+## Tier 2 — Stage 2 — RISCOF / riscv-arch-test harness + lockstep differential testing (2026-12-10)
+
+The test-harness stage. The working harness is the riscv-tests
+suite under `rv64-emu --system --tohost`; RISCOF and ACT4 files
+are set up as far as the sandbox allows, with the limits stated
+honestly below. No emulator behaviour changed except to fix bugs
+the tests found (listed with failing-test-before/after).
+
+**Harness set up.**
+
+- `tests/differential/run-riscv-tests.sh` (new) — runs
+  `rv64*-p-*` from a riscv-tests build under `rv64-emu
+  --system --tohost <addr> --max-instructions 10000000`,
+  finding the tohost address per ELF with `nm`; reports
+  PASS/FAIL/ERROR/SKIP per test and a summary line; exits 1 on
+  any fail/error. Skips `*.dump`/`*.o` and `hypervisor-*` (H not
+  implemented); `-v-` (Spike) variants are not run (they expect
+  Spike's HTIF, not the tohost protocol).
+- `crates/rv-devices/src/system.rs` + `bus.rs` — `--tohost`:
+  `SystemOutcome::Tohost(u64)`, `SystemEmulator::set_tohost`
+  (validates the address lies in RAM), sequential-run polling
+  after every hart step; refused with `--parallel`, `--gdb-port`,
+  `--snapshot-at`. `crates/rv-cli/src/main.rs` — the `--tohost`
+  flag and the result decoding (1 = pass; `(n<<1)|1` = test n
+  failed; all-0x539-bits = unhandled exception; else unexpected).
+- `crates/rv-cli/src/main.rs` + `crates/rv-devices/src/system.rs`
+  — `--sig-dump BEGIN,END,FILE` (new): when a system run ends,
+  write the RAM bytes `[BEGIN, END)` to FILE via
+  `SystemEmulator::ram_snapshot` (the RISCOF/ACT signature dump;
+  a failed dump exits 1). Verified with a probe ELF that writes
+  a known 16-byte pattern to RAM and a tohost word: tohost pass
+  after 25 instructions, exit 0, dumped bytes byte-exact.
+- `tests/differential/diff.py` (new) — lockstep user-mode
+  comparison: one ELF under `rv64-emu` and `qemu-riscv64`,
+  comparing exit code, stdout, stderr byte for byte. Exit 0
+  match, 3 mismatch, 2 QEMU/rv64-emu missing, 1 usage error.
+- `tests/differential/fetch-toolchain.sh`,
+  `fetch-suites.sh` (new, idempotent) — download the xPack
+  GNU RISC-V Embedded GCC 15.2.0-1 and clone riscv-tests (+
+  `env` submodule) and riscv-arch-test (branch act4) under
+  `$RISKY_SCRATCH` (default `~/workspace/scratch`), build
+  riscv-tests (`make -j4 isa`). Nothing under the scratch dir
+  is committed.
+- `tests/riscof/` (new) — RISCOF DUT plugin `riscof_risky.py`
+  (from the `pluginTemplate`), `run-one.sh` (nm + rv64-emu
+  `--tohost` + `--sig-dump` per test), `env/link.ld` +
+  `env/rvmodel_macros.h`, `risky-rv64imc.yaml` +
+  `risky-platform.yaml` (riscv-config), `config.ini`,
+  `README.md`. Written, not run end-to-end: upstream
+  riscv-arch-test has moved to ACT4 and no longer ships a
+  RISCOF-era suite, and Sail is not installed here. The
+  bundled riscv-config predates several of risky's extensions
+  (Sstc, Svpbmt, Svinval, Sscounterenw, Ssccptr, Sstvecd,
+  Svade, Supm, Ssnpm, Zfhmin, Zawrs, misa B bit), so it
+  rejects the accurate ISA string — the file is kept accurate
+  for a current riscv-config rather than trimmed to fit the
+  old checker.
+- `tests/act4/` (new) — ACT4 DUT files, the forward path:
+  `risky-rv64-m/test_config.yaml`, `rvmodel_macros.h`
+  (adapted from the Spike config; tohost halt pass 1 / fail 3,
+  NS16550 UART at 0x10000000, CLINT/PLIC addresses matching
+  risky's map), `link.ld` (RAM 128 MiB at 0x80000000,
+  `.text.rvmodel` after `.data`), `run_cmd.txt` +
+  `run-risky.sh` (nm for tohost, then `rv64-emu --system
+  --tohost`; ACT4 tests are self-checking, so no `--sig-dump`
+  is needed), `risky-rv64-m.yaml` (**DRAFT, NOT VALIDATED** —
+  adapted from spike-rv64-max.yaml: 49 extensions kept, 93
+  dropped, 159 params kept, 136 dropped; needs the UDB
+  toolchain to validate — see its header comment for what is
+  verified and what needs audit), `README.md`. No `sail.json`
+  is included: it describes the reference model, and Sail
+  (`sail_riscv_sim`) is not installed here.
+- `crates/rv-linux-user/src/testelf.rs` +
+  `tests/corpus.rs` — new `b_prog` (Zba/Zbb/Zbs/Zicond, 36
+  results, expectations computed in plain Rust) and
+  `zacas_prog` (amocas.d/w/q match + miss, 10 results).
+  Toolchain-independent; runs in `cargo test`.
+
+**Suite results (riscv-tests, `rv64*-p-*`, 237 tests).**
+180 passed / 57 failed at the first run; 207/30 after Bugs
+1–8 and 9–19; **210 passed / 27 failed, 0 errors, 0 skipped**
+at the end of this stage. The 27 failures are all expected:
+26 unimplemented extensions (Zbc clmul/clmulh/clmulr, Zbkb
+brev8/pack/packh/packw, Zbkx xperm4/xperm8, Zknh sha256/512
+sig/sum, full Zfh fadd/fclass/fcmp/fcvt/fcvt_w/fdiv/fmadd/
+fmin/move — risky implements Zfhmin only) and 1 Sdtrig test
+(`rv64mi-p-breakpoint` test 2 — tcontrol/tselect/tdata
+CSRs do not exist; implementing Sdtrig is a significant
+feature, deferred).
+
+**Bugs the tests found and fixed (failing test before/after).**
+
+- Bug 1 — SBI dispatch swallowed bare-metal guests' ECALLs
+  (`system.rs`): SBI dispatch now applies only when the guest
+  has no M-mode handler (`mtvec` base == 0). Before:
+  `rv64ui-p-add`, `rv64uzba-p-sh1add`, `rv64uzacas-p-amocas_d`
+  all failed with tohost 1337. After: they pass.
+- Bug 2 — sh1add/sh2add/sh3add operands swapped (`cpu.rs`).
+  Before: `rv64uzba-p-sh1add` test 4 (expected 0xd, got 17).
+  After: passes.
+- Bug 3 — andn/orn/xnor funct7 is 0x20, not 0x40
+  (`decode.rs`, `cpu.rs`). Before: `rv64uzbb-p-andn`
+  unhandled exception 0x53b. After: passes.
+- Bug 4 — B immediate forms with shamt >= 32 rejected
+  (`decode.rs`, `cpu.rs`). Before: `rv64uzbs-p-bseti` test 50
+  (bseti shamt 63). After: passes.
+- Bug 5 — c.lbu expanded to LB, not LBU (`decode.rs`).
+  Before: `rv64uzcb-p-zcb` test 2. After: passes.
+- Bug 6 — slli.uw wrongly sign-extended (`cpu.rs`). Before:
+  `rv64uzba-p-slli_uw` test 6. After: passes.
+- Bug 7 — FLI.S table entries 2 and 4 wrong (`cpu.rs`).
+  Before: `rv64uzfa-p-fli` tests 4 and 6. After: passes.
+  (Indices 28/29 were first "fixed" from a misremembered
+  table and reverted — the original 2^15/2^16 were correct.)
+- Bug 8 — c.lbu/c.sb 2-bit immediate bit-swapped, and
+  c.zext.h/c.zext.w expansions wrong (`decode.rs`). Before:
+  `rv64uzcb-p-zcb` tests 3 and 18. After: passes.
+- Bug 9 — MPRV not implemented (`mmu.rs`, `cpu.rs`,
+  `csr.rs`). Before: `rv64ssvnapot-p-napot` test 1 and
+  `rv64si-p-dirty` test 2. After: both pass.
+- Bug 10 — mstatus UXL/SXL reset to 0 instead of 2
+  (`csr.rs`). Before: `rv64mi-p-csr` and `rv64si-p-csr`
+  test 18. After: both pass test 18.
+- Bug 11 — CBO decode read the operation from the wrong
+  field (`decode.rs`, `cpu.rs`). Before:
+  `rv64mzicbo-p-zero` unhandled exception 0x539. After: passes.
+- Bug 12 — TVM/TSR not implemented (`cpu.rs`, `csr.rs`).
+  Before: `rv64mi-p-illegal` test 2 (`sfence.vma` did not trap
+  from S-mode with TVM=1). After: passes. In the same fix,
+  CSR illegal-instruction `tval` changed from the CSR number
+  to the faulting instruction word — this resolves the Stage 6
+  Sstvala caveat for the CSR path (the old tests asserting
+  tval == CSR number were updated); Sstvala is still not
+  advertised in the DTB, pending a deliberate decision.
+- Bug 13 — FMV.D.X wrongly rejected as illegal
+  (`decode.rs`, `cpu.rs`). Before: `rv64ud-p-fclass`,
+  `rv64ud-p-fcvt`, `rv64ud-p-move`, `rv64uf-p-fclass`
+  (0x53b). After: fclass/fcvt pass.
+- Bug 14 — FP instructions not gated on mstatus.FS
+  (`cpu.rs`). Before: `rv64mi-p-csr` test 13 (`fsw` with FS
+  off stored 0.0 instead of being a no-op). After: passes.
+  The gate also broke the user-mode emulator (it starts with
+  FS off and has no trap-and-enable, so every FP program
+  trapped); fixed by starting the `UserEmulator` with FS
+  Dirty, matching what Linux presents to a process.
+- Bug 15 — FCLASS encoding wrong: rs2 must be 0, funct3
+  selects the op (`decode.rs`, `cpu.rs`). Before:
+  `rv64ud-p-fclass` / `rv64uf-p-fclass` still failing after
+  Bug 13. After: both pass. The corpus f/d programs encoded
+  FCLASS with the old rs2=1 form and were corrected here.
+- Bug 16 — FCVT.WU/LU of a negative value returned the max,
+  spec says 0 (`cpu.rs`). Before: `rv64ud-p-fcvt_w` and
+  `rv64uf-p-fcvt_w` test 12. After: both pass. The corpus
+  f/d expectations (which had encoded the max) were corrected.
+- Bug 17 — FMIN/FMAX with a signaling NaN returned the
+  canonical NaN (`cpu.rs`). Before: `rv64ud-p-fmin` and
+  `rv64uf-p-fmin` test 20. After: both pass.
+- Bug 18 — FCVTMOD.W.D never set NV for out-of-range finite
+  values (`cpu.rs`). Before: `rv64uzfa-p-fcvtmod` test 8.
+  After: passes (including test 19, which needs NV without
+  NX when inexact and out of range).
+- Bug 19 — f32/f16 reads ignored NaN-boxing (`cpu.rs`).
+  Before: `rv64ud-p-move` test 40. After: passes. The first
+  version also made FSW/FSH store the canonical NaN, which
+  regressed `rv64ud-p-ldst` test 3 — stores are bit moves
+  (raw low bits), only value reads canonicalize; fixed and
+  pinned with a unit test.
+- Bug 20 — misaligned loads/stores trapped instead of being
+  handled in hardware (`mmu.rs`: Zicclsm, RVA22). Before:
+  `rv64ui-p-ma_data` failed with unhandled exception 0x539
+  at test 1 (`lh` at data+1). After: passes. Sv39Memory now
+  handles misaligned loads/stores byte by byte (each byte
+  translated separately, so page-crossing accesses work);
+  AMO/LR/SC still fault on misaligned (the spec requires
+  natural alignment). The user-mode FlatMemory path still
+  traps on misaligned — a deliberate, documented split (its
+  unit test pins the trap). misa bit B (bit 1) was also
+  missing although B is implemented; set in `cpu.rs`
+  (misa is now 0x800000000014112f) with the unit test updated.
+- EBREAK runner fix (`system.rs`): a guest with its own
+  `mtvec` owns the breakpoint. Before: `rv64mi-p-sbreak`
+  and `rv64si-p-sbreak` failed. After: both pass.
+
+**Verification.**
+
+- `cargo test -p rv-core --lib`: 186 passed, 0 failed.
+- `cargo test -p rv-linux-user`: lib 23 passed, corpus 14
+  passed (incl. the new B and Zacas programs), 0 failed.
+- `cargo test -p rv-cli --bin rv64-emu`: 7 passed
+  (incl. `--tohost` and `--sig-dump` parse tests), 0 failed.
+- `cargo test --workspace --no-fail-fast`: **397 passed / 4
+  failed** — rv-cli bin 7, differential 7, hello 7, system 3/2,
+  rv-core lib 186, rv-devices lib 106/2, rv-linux-user lib 23,
+  corpus 14, fuzz 1, GUI 43. The 4 failures are the same
+  pre-existing missing-hello.elf failures as every earlier gate
+  (the sibling repo `riscv-emulator-android` is not in this
+  clone); two of them read the file directly, the other two
+  (`system_with_differential_is_a_usage_error`,
+  `load_linux_kernel_elf_kernel_gets_sbi_handoff`) fail only
+  because the file read comes before the check they exercise.
+  The gate caught one real gap first: the GUI's `SystemOutcome`
+  match did not cover the new `Tohost` variant (compile error);
+  fixed with an unreachable-in-the-GUI arm in
+  `crates/rv64-emu-gui/src/emu_thread.rs`.
+- `cargo fmt --check`: 37 diffs, all pre-existing
+  (`sbi.rs` 2, `system.rs` 22, `virtio.rs` 13 — the same 37 as
+  Stage 6). The 27 new diffs this stage introduced in
+  `main.rs`, `cpu.rs`, `decode.rs`, `testelf.rs` were fixed with
+  `rustfmt` on those four files only.
+- `cargo clippy -p rv-core -p rv-devices -p rv-cli
+  -p rv-linux-user --all-targets`: 5 warnings remain, all
+  pre-existing (`mmu.rs` doc list, `bus.rs` collapsible_if,
+  `system.rs` unused `off` / unused_mut, `Clint`
+  new_without_default). Five new warnings from this stage were
+  fixed, not left: two hex-literal groupings (same values,
+  regrouped), `map_or` → `is_none_or` in `set_tohost`,
+  `too_many_arguments` on `check_perms` (allowed with a comment
+  — the eight parameters are the honest shape of that check).
+  Also removed the dead `rv-devices` dependency from
+  `rv-linux-user/Cargo.toml` (nothing in the crate used it;
+  the manifest warning is gone).
+- riscv-tests: 210 passed / 27 failed / 0 errors / 0 skipped.
+- `diff.py` on a static hello-world ELF: risky side runs
+  (exit 42, expected stdout); QEMU side reports missing.
+
+**Still owed.** QEMU/Spike differential comparison (QEMU
+11.1.0, on Joel's box — `diff.py` is ready); a full RISCOF
+run (needs a pre-ACT4 suite checkout + Sail); ACT4 end-to-end
+(needs Sail for expected signatures, the UDB toolchain to
+validate the draft UDB config, and a `sail.json` for the
+reference model); the ACT4 end-to-end validation step was
+blocked in this stage when the fresh riscv-arch-test clone
+failed an execution-risk check — processing that clone further
+(build/run) needs the user's go-ahead. The 27 riscv-tests
+failures are the unimplemented-extension backlog (Zbc, Zbkb,
+Zbkx, Zknh, full Zfh) plus Sdtrig. After Stage 2, the
+authorised order is: V, then H, then virtio-net + virtio-rng,
+then block chaining, then GDB completeness, then PMP, then
+JIT as optional backend, then PCI.
+
+## Tier 2 — Stage 3 — Vector (RVV 1.0) (2026-12-10)
+
+RVV 1.0 in the interpreter: VLEN 128, ELEN 64, `vlenb` 16. The
+full OP-V surface — integer, FP, loads/stores, reductions,
+slides, gathers, masks, widening/narrowing, segment and
+strided/indexed access — plus `vsetvli`/`vsetvl`/`vsetivli`,
+`mstatus.VS`, the vector CSRs, and snapshot format v2 for the
+vector state. V is now advertised: DTB `riscv,isa` is
+`rv64imafdcv`, `riscv,isa-extensions` lists `v` and `zvl128b`,
+`misa` bit V is set, and `--version` reports RV64GCV with
+RVA23 "incomplete (missing H, plus Zkt)". H is still not
+implemented and not advertised.
+
+**Design.**
+
+- `crates/rv-core/src/vector.rs` (new) — `VectorState`: 32
+  registers as a flat byte array (32 x 16 bytes); element `e`
+  of a register group starting at `reg` is at byte offset
+  `reg*16 + e*sew_bytes`, which is correct for LMUL >= 1,
+  fractional LMUL, widening/narrowing, and segment fields.
+  Mask bits live in v0. `parse_vtype` returns vill when the
+  vill bit is set, SEW > 64, LMUL is the reserved code, or the
+  configuration would give VLMAX 0 (fractional LMUL codes are
+  mf2 = 7, mf4 = 6, mf8 = 5 — verified against the assembler,
+  not from memory). `vtype` reset is vill: no vector
+  instruction may execute until software runs a `vset*`.
+- `crates/rv-core/src/csr.rs` — vector CSR addresses
+  (vstart 0x008, vxsat 0x009, vxrm 0x00A, vcsr 0x00F, vl
+  0xC20, vtype 0xC21, vlenb 0xC22), `mstatus.VS` bits 10:9
+  with OFF/INITIAL/CLEAN/DIRTY, `SSTATUS_MASK` extended to
+  include VS, `CsrFile::set_vs_dirty()`.
+- `crates/rv-core/src/decode.rs` — `Instruction::VSet`,
+  `VLoad`, `VStore`, `VOp`; decode arms for opcodes 0x07/0x27
+  (vector loads/stores) and 0x57 (config + OP-V). `vsetvl`
+  is funct7 0x40, `vsetivli` is funct7 0x60; the vtype
+  immediate is masked to 0xff (the vsetivli marker bit sits
+  in the reserved vtype bits and is dropped).
+- `crates/rv-core/src/cpu.rs` — `Cpu.vec: VectorState`;
+  misa V bit in `Cpu::new`; vector CSRs intercepted in
+  `execute_csr` (vlenb readable even when VS is Off; every
+  other vector CSR traps when VS is Off; vl/vtype/vlenb are
+  read-only); vector instructions terminate the inline block
+  loop. Execution engine (moved before `mod tests`, which
+  clippy requires): `execute_vset`, `execute_vload` /
+  `execute_vstore` (unit / strided / indexed / whole-register
+  / mask / fault-only-first), `execute_vop` dispatch with
+  `execute_vop_int` / `execute_vop_mv` / `execute_vop_fp`,
+  plus shared helpers `v_widen_int` and `v_mclass`
+  (vmul/vmulhu/vmulhsu/vmulh, vmadd/vnmsub/vmacc/vnmsac).
+  Sources are read into temporaries before any destination
+  element is written, so a destination overlapping a source
+  group cannot corrupt unread elements. Loads/stores go
+  through the bus, so misaligned element accesses are handled
+  byte by byte (Zicclsm) and translation/faults behave as
+  scalar. On a faulting load/store element `i`, `vstart` is
+  set to `i` and the trap propagates; fault-only-first
+  (`vle8ff.v`) truncates `vl` to `i` instead of trapping
+  when `i > 0`. Widening with SEW 64 is illegal (result
+  would need 128-bit elements, ELEN is 64). FP vector ops
+  are computed in f64 and converted back to the element
+  format (double-rounding edge cases accepted for this pass);
+  `vfrsqrt7`/`vfrec7` use a 7-bit-mantissa-truncated
+  reciprocal estimate in f64. The `f16` type is still
+  unstable in this rustc (1.100.1, E0658), so half-precision
+  vector FP uses the existing bit-level helpers
+  (`f16_to_f32`, `f16_convert_f32`, `f16_is_signaling_nan`).
+- `crates/rv-core/src/lib.rs` — `pub mod vector` and
+  re-exports of `VectorState`, `parse_vtype`, `make_vtype`,
+  `VLEN`/`VLENB`/`ELEN`, vector CSR constants, MSTATUS_VS_*.
+
+**Encodings verified against the assembler, not memory.**
+Every implemented mnemonic was assembled with
+`riscv-none-elf-as -march=rv64gcv` and the (funct6, funct3)
+decoded. The table caught real errors in the first draft:
+the M class (multiply / multiply-accumulate / widening)
+uses funct3 2 (.vv) and 6 (.vx), not 0/4; vsll is 100101
+and vsmul 100111 (not the other way round); vsrl/vsra are
+plain shifts and vssrl/vssra are the scaling shifts with
+vxrm rounding; vnsrl/vnsra exist only as .wi (funct3 3);
+the FMA groups were swapped (vfmadd family uses b*d +/- a,
+vfmacc family uses b*a +/- d); vfsgnj takes its sign from
+vs1 and magnitude from vs2; vfmv.f.s / vfmv.s.f were
+unhandled; vfmerge.vfm (vm 0) had been misrouted to
+vfmv.v.f (vm 1); vfwmul 111000 and vfwmsac/vfwnmsac
+111110/111111 were missing. Nonexistent mnemonics the
+first draft assumed (`vmne`, `vmnxor`, `vfwredsumu`,
+`vfround`, `vfrint`, `vwmaccus`) were caught the same way.
+
+**Bugs found by the tests (emulator, not tests).**
+
+- `VectorState::fill_masked_off_ones` filled elements whose
+  v0 mask bit was clear even for unmasked operations (vm 1),
+  where v0 is irrelevant. With ma 1 and v0 all-zero it
+  overwrote every freshly written element with 0xFF. Found
+  by the end-to-end probe (vle32/vse32 round trip printed
+  0xffffffff). Fixed: the helper takes `vm` and returns early
+  when `vm` is true. Regression test
+  `vector_unmasked_ma_does_not_clobber`.
+- Mask results were written to v0 instead of the destination
+  register `vd` (`v_write_mask` had no register parameter).
+  Fixed with `VectorState::set_mask_bit_in`.
+- `vmerge` (and vadc/vmadc/vsbc/vmsbc) were predicated by v0;
+  v0 is the select / carry-in operand there, not a mask, so
+  they now write every element.
+- The first vtest run failed at check 7 (`vmul.vv`,
+  IllegalInstruction) because the funct6/funct3 table was
+  wrong (see above) — and the re-run after the fix still
+  failed the same way because `run-vtest.sh` only rebuilds
+  `rv64-emu` when the binary is missing; the stale binary
+  was in use. Rebuilding `rv-cli` fixed it. (The script is
+  unchanged; remember to rebuild after touching the CPU.)
+
+**Bugs found in the test programs (not the emulator).**
+
+- The vtest `_start` fell through into `putc`, and `ret`
+  jumped to address 0 (InstructionAccessFault, tval 0x0).
+  Fixed with `j main` after the prologue.
+- `check_mem`/`puthex` called `putc` via `jal`, clobbering
+  `ra`, so `ret` looped forever (step budget exhausted).
+  Fixed by saving/restoring `ra` on the stack.
+- The probe's first `vle32` ran with no prior `vsetvli`,
+  so vtype was vill and it correctly trapped
+  IllegalInstruction — the emulator was right.
+- My hand-computed f16 expectation for 9.0 was wrong
+  (0x4900 is 10.0; 9.0 is 0x4880) — in both the unit test
+  and vtest check 38. The emulator was right both times.
+- The vmulhu unit-test expectation used the unmasked 64-bit
+  operand values instead of the 32-bit element values; the
+  emulator was right.
+- Check 48 (`vfmv.f.s`) trapped IllegalInstruction until
+  `_start` also set `mstatus.FS` — FP registers need FS on,
+  not just VS.
+
+**Tests.**
+
+- `cargo test -p rv-core --lib`: 210 passed, 0 failed
+  (186 baseline + 24 vector tests: 22 in `cpu::tests`,
+  2 in `vector::tests`). The vector tests cover vl/vtype
+  configuration (vsetvli/vsetivli/vsetvl), VS gating and
+  vill, masking, unit/strided/indexed/segment loads and
+  stores, FP and integer ops, vstart resume and fault,
+  reductions and widening, slides and gathers, merge/move,
+  carry ops, M-class multiply/MAC, shifts and narrowing
+  (including vsmul RNE rounding), FMA operand roles,
+  vfsgnj/vfsgnjn/vfsgnjx, vfmv.f.s/vfmv.s.f, and the
+  unmasked-ma regression.
+- `tests/differential/vector/vtest.s` (new) + `link.ld` +
+  `run-vtest.sh` — a bare-metal riscv-tests-style program
+  (tohost pass/fail, '.' per passed check, 'F' + number on
+  failure, UART 0x10000000): **51 checks, all passing**
+  ("tohost pass after 2623 instructions"). Checks: vsetvli,
+  vle32/vse32, vadd/vsub/vadd.vx/vadd.vi, vmul, vand/vor,
+  vminu/vmaxu, vsll/vsrl/vsra, vlse32, vluxei32,
+  vlseg2e32/vsseg2e32, vfadd/vfmul f32, vmseq + vfirst.m +
+  vcpop.m + vmerge, vredsum, vwaddu, vslideup/vslidedown,
+  vrgather, vsetivli, vsetvl, vstart resume, vlm/vsm,
+  vnsrl.wi, vcompress, vfadd e16, vsetvli e8/mf2 (VLMAX 8),
+  vlenb == 16, vmulh, vsmul, vmacc, vmadd, vfmadd, vfsgnj,
+  vfmv.f.s/vfmv.s.f, vfmerge.vfm, vfwmul, vfwadd.
+- `cargo test --workspace --no-fail-fast`: **422 passed,
+  4 failed** (baseline 397 passed / 4 failed; +24 rv-core
+  vector tests, +1 snapshot v1-compat test). The 4 failures
+  are the same pre-existing missing-hello-ELF failures
+  (sibling repo `riscv-emulator-android`, not in this clone).
+- `tests/differential/run-riscv-tests.sh` (suite under
+  `~/workspace/scratch/riscv-tests/isa`): **210 passed, 27
+  failed, 237 run** — identical to the Stage 2 baseline,
+  same failure set (unimplemented Zbc/Zbkb/Zbkx/Zknh/full
+  Zfh + the breakpoint test). **There are no vector tests
+  in riscv-tests** (0 `rv64uv` files); vector coverage here
+  is the vtest program above. QEMU lockstep differential
+  for V is still owed on Joel's box (QEMU is not installed
+  in this sandbox); riscv-arch-test ACTs are blocked
+  pending Erin's go-ahead on the paused clone.
+- `cargo fmt --check`: 15 diffs, all pre-existing, all in
+  files this stage did not touch (`sbi.rs` x2,
+  `virtio.rs` x13). My files are fmt-clean (the vector
+  engine was formatted with rustfmt; the pre-existing
+  diffs in `cpu.rs`/`system.rs` were fixed as a side effect
+  of formatting those files).
+- `cargo clippy -p rv-core -p rv-devices --all-targets`:
+  no warnings in the vector code (the engine was moved
+  before `mod tests`, OR patterns rewritten as ranges,
+  range loops rewritten as iterators, `is_multiple_of`
+  used, `#[allow(clippy::too_many_arguments)]` on the
+  three dispatch fns, matching the existing style in this
+  file). Remaining warnings are the pre-existing ones:
+  `mmu.rs` doc list item, `bus.rs` collapsible_if, `clint.rs`
+  new_without_default, `system.rs` unused `off` / unused
+  `mut`. One new doc warning my snapshot reflow introduced
+  (a doc line starting with `+` parses as a Markdown list
+  item) was fixed by rewording, not by ignoring it.
+
+**Snapshots — format v2.**
+
+- `crates/rv-devices/src/snapshot.rs` — format version 1
+  -> 2. `CpuSnapshot` gains `vregs: [u8; 512]`, `vstart`,
+  `vl`, `vtype`, `vxsat`, `vxrm`; encode writes them after
+  `decode_calls`, decode reads them when the header version
+  is >= 2 and zeroes them (vtype vill) for version 1 files,
+  which predate RVV. `peek_header` accepts versions 1..=2.
+  `crates/rv-devices/src/system.rs` captures and restores
+  them per hart. The round-trip test now asserts the vector
+  fields, and a new test
+  `version_1_file_decodes_with_vector_state_zeroed` builds
+  a v1 file by splicing the 553-byte vector block out of a
+  v2 file (using the module's own Reader to find the offset)
+  and verifies the decode.
+
+**Advertising (all four together, only now that V works).**
+
+- `crates/rv-devices/src/dtb.rs` — `riscv,isa`
+  `rv64imafdcv`; `riscv,isa-extensions` gains `v` and
+  `zvl128b`; module docs updated; the test
+  `dtb_advertises_implemented_extensions_only` lists them
+  and asserts `h` is still not advertised. (Test note: "v"
+  is the first list entry, so it is counted with its
+  neighbour — `v\0zvl128b\0` — because it also appears as
+  the last letter of `rv64imafdcv`.)
+- `crates/rv-core/src/versions.rs` — baseline
+  `RV64GCV (rv64imafdcv)`, extensions gain `v, zvl128b`,
+  RVA23 status is now "incomplete (missing H, plus Zkt)";
+  the version-report test asserts V is advertised and H is
+  not.
+- `README.md` — ISA baseline paragraph gains V, gaps line
+  drops "no V", Spec versions section updated the same way.
+- `rv64-emu --version` verified: prints
+  `ISA: RV64GCV (rv64imafdcv) + v, zvl128b, ...` and
+  `Profiles: RVA22: complete except Zkt ...; RVA23:
+  incomplete (missing H, plus Zkt)`.
+
+**Not done / still owed.**
+
+- H (hypervisor) is next, per the authorised order; then
+  virtio-net + virtio-rng, block chaining, GDB completeness,
+  PMP, JIT as optional backend, PCI.
+- QEMU lockstep differential for V on Joel's box (QEMU
+  >= 10, ideally 11.1.0); riscv-arch-test ACT4 end-to-end
+  needs Erin's go-ahead on the paused clone.
+- On-box QEMU boot of a vector guest (e.g. a Linux kernel
+  with V enabled, or the vtest program under QEMU's
+  `qemu-system-riscv64 -cpu rv64,v=true`) is the real test
+  for the new encodings and DTB — the sandbox has no QEMU.
+- Known limitations, recorded here rather than fixed:
+  FP vector ops compute in f64 (double-rounding edge
+  cases); `vfrsqrt7`/`vfrec7` are estimates, not the
+  spec's exact 7-bit tables; the vector implementation is
+  interpreter-only (no JIT, no block chaining — that is a
+  later stage); `vlm`/`vsm` require vd == v0 and eew 8;
+  segment vd must be field-aligned.
+- The 4 pre-existing hello-ELF test failures, pushing to
+  GitHub (blocked until Erin sends credentials after Joel
+  adds her), and the real-QEMU / real-vmlinux proof are
+  still owed, as before. Nothing was pushed or committed.
+
+## Stage 4 — H, hypervisor extension v1.0 (2026-12-10)
+
+**What it is.** HS/VS/VU privilege modes, two-stage address
+translation, the h*/vs* CSR set, HFENCE.VVMA/GVMA, HLV/HSV
+(including HLVX), virtual interrupts, and illegal/virtual-
+instruction trapping for H ops in the wrong mode — the last
+RVA23 item, so RVA23 is now complete except Zkt (a hardware
+timing property, not claimed). Verified against the ratified
+H chapter (docs.riscv.org, 20260120) and the 20240411
+privileged spec CSR table, not from memory: two-stage
+translation is active only when V=1 (HS-mode uses satp
+directly, no G-stage); the G-stage U rule is that a leaf
+must have U=1 (privilege is always taken as U at the
+G-stage); there is no `htvec` CSR — 0x605 is `htimedelta`,
+and HS-mode traps use the S CSRs directly.
+
+**Changes.**
+
+- `crates/rv-core/src/mmu.rs` — two-stage translation:
+  `translate()` walks the VS-stage (vsatp when V=1, satp
+  otherwise, Bare -> VA is GPA) then the G-stage
+  (`translate_gpa`, Sv39x4/Sv48x4, superpages, Svnapot,
+  A/D faults as guest-page faults, G-stage permission with
+  HS-level MXR, U=1 leaf rule). First-stage faults are
+  page faults with tval = VA; G-stage faults are
+  guest-page faults (20/21/23) with tval = GPA. Combined
+  TLB entries are tagged with first-stage root + hgatp
+  root + V bit, use min(first, G) page size, and combined
+  dirty = first-stage D AND G-stage D; a Bare first stage
+  marks the entry so the TLB hit skips the first-stage
+  U/SUM/MXR check (permissions were fully checked at walk
+  time). `set_hypervisor_state(hgatp, vsatp, virt, mxr_g)`,
+  `set_hlvx(bool)` and `AccessKind::Hlvx` (X required in
+  place of R in both stages) support HLVX. New tests: 11
+  two-stage tests (translation, hgatp Bare identity,
+  HS-mode has no G-stage, first- vs G-stage fault kinds,
+  G-stage U rule, GPA width, HFENCE flush, TLB tagging,
+  Sv48x4, HLVX permission).
+- `crates/rv-core/src/csr.rs` — VS CSRs (vsstatus 0x200,
+  vsie 0x204, vstvec 0x205, vsscratch 0x240, vsepc 0x241,
+  vscause 0x242, vstval 0x243, vsip 0x244, vstimecmp 0x24d,
+  vsatp 0x280) and HS CSRs (hstatus 0x600, hedeleg 0x602,
+  hideleg 0x603, hie 0x604, htimedelta 0x605, hcounteren
+  0x606, hgeie 0x607, henvcfg 0x60a, htval 0x643, hip 0x644,
+  hvip 0x645, htinst 0x64a, hgatp 0x680, hgeip 0xe12),
+  plus mtinst 0x34a / mtval2 0x34b and mstatus TW (bit 21).
+  vsstatus is independent masked storage; vsie/vsip are
+  the VS views of mie/mip (shifted by one); hie/hip are
+  the VS+SGEIP slices of mie/mip|hvip; hstatus writable
+  mask drops trap-set GVA/SPV/SPVP; hgatp/vsatp WARL
+  accept modes 0/8/9 only; mstatus MPV/GVA are trap-set
+  read-only; vstimecmp resets to u64::MAX. New tests: 5
+  (aliasing, hstatus mask, hgatp/vsatp WARL, MPV/GVA
+  read-only, vstimecmp/htimedelta).
+- `crates/rv-core/src/decode.rs` — `Hret` (funct12
+  0x202), `Hfence { gvma, rs1, rs2 }` (HFENCE.VVMA 0x11,
+  HFENCE.GVMA 0x31, HINVAL.VVMA 0x13, HINVAL.GVMA 0x33),
+  `Hlv { kind, rd, rs1 }` / `Hsv { kind, rs1, rs2 }`
+  (funct3 4, funct7 0x30/0x32/0x34/0x36 loads with rs2
+  sub-opcode 0/1/3, 0x31/0x33/0x35/0x37 stores, checked
+  before MOP). New test: decode of all of the above plus
+  reserved sub-opcodes decoding Illegal and MOP still
+  decoding as MOP.
+- `crates/rv-core/src/cpu.rs` — `Cpu.virt` and
+  `hlv_trap_gva`; three-level trap/interrupt handling
+  (VS when V=1 and both medeleg+hedeleg / mideleg+hideleg
+  bits set, guest-page faults 20/21/23 and virtual-
+  instruction 22 never to VS; HS via medeleg; M otherwise),
+  with hstatus SPV/SPVP/GVA, htval/mtval2 = GPA>>2 on
+  guest-page faults, htinst/mtinst = 0, mstatus MPV/GVA;
+  VS interrupt codes translated to the S codes (2->1,
+  6->5, 10->9) in vscause; SRET in VS uses vsstatus/vsepc
+  with V staying 1, SRET/HRET in HS set V from
+  hstatus.SPV, MRET sets V from mstatus.MPV (MPP=3 keeps
+  V=0); ECALL from VS is cause 10; HLV/HSV/HFENCE arms
+  with VS -> virtual instruction, U with HU=0 -> illegal,
+  GVMA in HS with TVM=1 -> illegal, VTVM/VTSR/VTW gating
+  in VS; VS CSR access rules (direct VS/HS CSR addresses
+  in VS -> virtual instruction, S CSRs redirect to their
+  VS counterparts except senvcfg/scounteren/scontext);
+  MPRV uses MPV as the virtualization mode; VSTIP derived
+  from vstimecmp vs time + htimedelta; misa gains the H
+  bit (1<<7). New tests: 11 (HLV read, HSV write, HLV
+  traps in VS/U, U with HU=1, HFENCE privilege rules,
+  virtual timer interrupt to VS, trap delegation to VS,
+  guest-page fault to HS with htval, SRET/HRET to VS,
+  MRET MPV, ECALL-VS, VS CSR access rules).
+- `crates/rv-devices/src/snapshot.rs` / `system.rs` —
+  snapshot format v3: `CpuSnapshot.virt` saved and
+  restored; v1/v2 files still decode (v2 with virt
+  false). New test: v2 file decodes with virt false;
+  the v1 test was updated (its splice now also removes
+  the trailing virt bool).
+- `crates/rv-devices/src/dtb.rs`,
+  `crates/rv-core/src/versions.rs`, `README.md` — H
+  advertised together, only after the tests above
+  passed: `riscv,isa` is now `rv64imafdcvh`,
+  `riscv,isa-extensions` gains `h`, misa H bit set,
+  `--version` prints `RV64GCVH (rv64imafdcvh) + h, v,
+  ...` and `Profiles: RVA22: complete except Zkt;
+  RVA23: complete except Zkt`.
+
+**Verification (observed, 2026-12-10).**
+
+- `cargo test -p rv-core --lib`: 238 passed, 0 failed
+  (was 210 before this stage: +11 mmu, +5 csr, +11 cpu,
+  +1 decode).
+- `cargo test -p rv-devices --lib`: 108 passed, 2 failed
+  (the 2 are the pre-existing missing-hello-ELF failures;
+  snapshot tests 11 passed, including the new v2 test).
+- `cargo test --workspace --no-fail-fast`: 451 passed,
+  4 failed (was 422/4: +29 new tests; the 4 are the same
+  pre-existing missing-hello-ELF failures).
+- `cargo fmt --check`: 32 diffs, all pre-existing
+  (cpu.rs, csr.rs, mmu.rs, sbi.rs, virtio.rs); the 24
+  diffs this stage's new code introduced were fixed by
+  hand — none remain in the new code.
+- `cargo clippy -p rv-core -p rv-devices --all-targets`:
+  no new warnings; the only errors under `-D warnings`
+  are the pre-existing mmu.rs:363 doc-list-item one.
+  One real clippy find from this stage (unused imports
+  `CSR_HTIMEDELTA`/`MSTATUS_GVA` in the cpu tests) was
+  fixed.
+- `./target/debug/rv64-emu --version` verified: prints
+  `ISA: RV64GCVH (rv64imafdcvh) + h, v, zvl128b, ...`
+  and `Profiles: RVA22: complete except Zkt ...; RVA23:
+  complete except Zkt ...`.
+
+**Not done / still owed.**
+
+- `htinst`/`mtinst` are written 0 on traps;
+  transformed-instruction reporting (spec 14.1.6.3) is
+  not implemented.
+- `mideleg` bits 2/6/10 are not forced read-only one and
+  `hideleg`/`hip`/`hie` are not masked by `mideleg`
+  (medeleg/mideleg are plain storage).
+- HRET funct12 0x202 is pattern-derived from SRET 0x102
+  / MRET 0x302, not directly verified on the fileformats
+  System page.
+- `hstateen` CSRs and `henvcfg` beyond plain storage are
+  not implemented; `hcounteren` is masked storage only.
+- The TLB combined entry caches only the first-stage
+  flags, so G-stage permission changes without an hgatp
+  root change rely on the guest fencing (HFENCE/SFENCE),
+  as with normal TLB staleness.
+- QEMU differential is owed on Joel's box (no QEMU in
+  this sandbox): two-stage boot of a real hypervisor/KVM
+  guest, HLV/HSV against QEMU, HFENCE behaviour, and an
+  on-box QEMU boot of a guest that reads the new DTB
+  (`rv64imafdcvh`, `h` in `riscv,isa-extensions`) — the
+  real test for the new encodings and DTB.
+- Next, per the authorised order: virtio-net + virtio-rng,
+  then block chaining, then GDB completeness, then PMP,
+  then JIT as optional backend, then PCI.
+- The 4 pre-existing hello-ELF test failures, pushing to
+  GitHub (blocked until Erin sends credentials after Joel
+  adds her), and the real-QEMU / real-vmlinux proof are
+  still owed, as before. Nothing was pushed or committed.
+
+## Stage 5 — virtio-net (MMIO) + virtio-rng (2026-12-10)
+
+Virtio-net (device 1) and virtio-rng (device 4) on the
+existing MMIO virtio framework. Nothing in this stage
+changes the ISA, the privileged spec, or the SBI subset
+(`versions.rs` untouched).
+
+**Machine model.** Two new slots: net is slot 3
+(0x1000_4000, PLIC irq 4), rng is slot 4 (0x1000_5000,
+PLIC irq 5); the slot count is now 5
+(`VIRTIO_SLOT_COUNT` in `lib.rs`; the bus, DTB, and
+snapshot code all derive from it). Both are in the DTB
+as `virtio,mmio` nodes. The queue-notify PLIC raise in
+`bus.rs` was generalised from `slot < 3` to every slot,
+so net/rng completions raise their lines like blk/gpu/
+input do.
+
+**Virtio-net.** Two queues (RX 0, TX 1; no control queue
+— `VIRTIO_NET_F_CTRL_VQ` is not offered). Features:
+MAC + STATUS (bits 5, 16), plus `VERSION_1` in modern
+mode; no checksum / TSO / multiqueue offload is claimed.
+Config: MAC 52:54:00:12:34:56 (fixed QEMU OUI, same MAC
+every boot), status LINK_UP, one queue pair, MTU 1500.
+The virtio-net header is 10 bytes legacy, 12 bytes once
+the guest negotiates `VERSION_1` (`net_hdr_len()`).
+TX strips the header and loops the frame back; RX
+delivers a pending frame prefixed with a zeroed header
+into a posted writable chain. A frame that does not fit
+the posted RX buffers is dropped and counted
+(`rx_dropped`), not split.
+
+**Backend — loopback only, and that is the limit.** The
+backend is `VirtioNetState::pending_rx`: TX appends,
+RX drains. No tap/tun device, no raw socket, no host
+interface is ever opened, so the guest cannot reach the
+host LAN — there is no bridge to audit. But there is
+also no IP connectivity: no DHCP, no DNS, no NAT, no
+address assignment. A guest can send and receive frames
+to itself (driver-level TX/RX works end to end); it
+cannot ping or fetch anything. A userspace-NAT
+(SLIRP-like) backend is owed and plugs in at
+`pending_rx` — `SharedBus::inject_net_frame` /
+`pump_net` are the host-side entry points it would call.
+Do not advertise net as working end-to-end until that
+backend lands and a guest gets an address.
+
+**Virtio-rng.** One queue (queue 0), no device features
+(`VERSION_1` only in modern mode), no config space.
+Each submitted chain's writable buffers are filled from
+host `/dev/urandom` and completed with the byte count.
+There is no `--deterministic` flag in the CLI (checked —
+none exists), so production fills are always host
+entropy. A test-only seed (`VirtioMmio::set_rng_test_seed`,
+xorshift stream, advancing across fills) exists for unit
+tests only. On a `/dev/urandom` read failure the fill
+falls back to a clock/pid-seeded xorshift rather than
+stalling the guest; the fallback is documented in
+`fill_random`, not silent.
+
+**Snapshots.** Format version 4 (was 3): 5 virtio slots
+(net kind 4, rng kind 5 in the kind encoding) and a
+per-slot pending-net-RX-frame list, saved and restored
+for the net slot (rng has no state). Version 1–3 files
+still decode: 4 slots, slot 3 unused, no pending-frame
+field (covered by `version_3_file_decodes_with_four_slots`).
+Pending loopback frames survive a snapshot round trip
+(covered by the synthetic round trip). The rng test seed
+is host-side test config and is not snapshotted.
+
+**Verification**
+
+- Baseline (before this stage, Rust 1.100.1):
+  `cargo test --workspace --no-fail-fast` **451 passed,
+  4 failed** — the same 4 pre-existing missing-ELF
+  failures (2 rv-cli + 2 rv-devices system tests).
+- After: `cargo test --workspace --no-fail-fast`
+  **459 passed, 4 failed** (same 4). `cargo test -p
+  rv-devices --lib`: 116 passed, 2 failed (was 108, 2).
+- New tests (8): `net_device_identifies_and_negotiates_features`,
+  `rng_device_identifies`, `net_tx_loops_back_to_rx`,
+  `net_modern_header_is_12_bytes`,
+  `net_injected_frame_is_delivered_and_oversize_is_dropped`,
+  `rng_fills_buffers_with_test_seed_and_host_entropy`
+  (virtio.rs), `virtio_net_and_rng_notify_raise_plic_irqs`
+  (bus.rs: legacy queue programming through MMIO, TX
+  loopback into the RX buffer, PLIC irq 4 for net and
+  irq 5 for rng), `version_3_file_decodes_with_four_slots`
+  (snapshot.rs). The DTB test now also asserts the
+  net/rng nodes exist and no slot 5 does.
+- `cargo fmt --check`: the touched rv-devices files are
+  fmt-clean (rustfmt run on them); remaining diffs are
+  pre-existing in rv-core files this stage did not touch
+  (cpu.rs, csr.rs, mmu.rs).
+- `cargo clippy -p rv-devices --all-targets`: only the
+  pre-existing warnings remain (mmu.rs doc list, bus.rs
+  collapsible_if, Clint new_without_default, system.rs
+  unused `off` and `unused_mut`). No new warnings in the
+  files touched here.
+- QEMU is not installed in this sandbox, so no guest
+  network test was possible here.
+
+**Not done / still owed.**
+
+- Userspace-NAT (SLIRP-like) backend for virtio-net:
+  DHCP, ARP, DNS proxy, UDP/TCP NAT via host sockets.
+  Until then, net is loopback-only.
+- Guest-network testing on Joel's box (no QEMU here):
+  a Linux guest booting with the new DTB, virtio-net
+  driver probing slot 3 (MAC in `ip link`, link up),
+  a TX/RX loopback check from inside the guest, and
+  virtio-rng feeding `/dev/urandom` / `rngtest` in the
+  guest. The on-box QEMU boot is also the real test for
+  the new DTB nodes and PLIC irqs 4/5.
+- Next, per the authorised order: block chaining, then
+  GDB completeness, then PMP, then JIT as optional
+  backend, then PCI.
+- The 4 pre-existing hello-ELF test failures, pushing to
+  GitHub (blocked until Erin sends credentials after Joel
+  adds her), and the real-QEMU / real-vmlinux proof are
+  still owed, as before. Nothing was pushed or committed.
+
+## Stage 6 — Block chaining + decoded-block dispatch (2026-12-10)
+
+Interpreter optimisation, before any JIT. The audit confirmed
+what the earlier report said: there was no JIT, no
+translation-block cache, and no chaining — only the Tier 1
+speed work (128-entry software TLB, 1024-entry decode cache,
+and the inline block loop retiring up to 32 fall-through
+instructions per `step()` call).
+
+**What was implemented.**
+
+- `crates/rv-core/src/mmu.rs`: a decoded-block table
+  (`BlockCache`, 256 entries, direct-mapped by block-start
+  PC) in both `FlatMemory` and `Sv39Memory`, plus a new
+  `MemoryBus::fetch_block` (default: build the block on the
+  spot via the shared `build_block` helper; the two
+  translating/flat buses override it with the cache). A
+  block is up to `BLOCK_INSTRS` = 32 decoded instructions,
+  ending after a control transfer (Jal/Jalr/Branch — its
+  target is the successor block), a block-terminating
+  instruction (CSR write, fence, WFI, return, vector op —
+  `is_block_terminator`, which `Cpu::block_terminates` now
+  delegates to, so the builder and the CPU cannot drift),
+  an ECALL/EBREAK, or an Illegal. A fetch fault part-way
+  through a block is reported in `BlockInfo::fault`: the
+  CPU executes the fetched prefix first, then takes the
+  fault at its PC — a faulting instruction is never skipped.
+- `crates/rv-core/src/cpu.rs`: `step_inner` now chains
+  blocks when `block_enabled` — fetch a block, execute it
+  from the bus's buffer, and on a control transfer jump
+  straight to the successor block instead of returning to
+  the dispatcher — up to `CHAIN_MAX` = 128 instructions
+  per `step()`. A pending interrupt is checked at every
+  block boundary, so chaining delays one by at most one
+  block. The old single-instruction path is kept verbatim
+  as `step_single` for `block_enabled == false`, so
+  single-stepping (`step_hart`) and `--trace` still retire
+  exactly one instruction per step. `retired_this_step`,
+  `instret`, and `cycles` accounting are unchanged in
+  meaning (one cycle per attempted instruction).
+- Invalidation (the part that has to be right): a block
+  entry stores its translation tag (satp/vsatp/hgatp/
+  privilege/virt/pmm), the PA of its first and last
+  instructions, the bus code generation, and per-page
+  code-write epochs for those two pages. A lookup misses
+  unless tag, PA, generation, and both epochs all match.
+  Epochs are bumped on every store to that physical page,
+  through the same paths that invalidate the decode cache
+  (`dcache_invalidate_range`, `FlatMemory::store` /
+  `write_ram`, AMO/SC); the generation is bumped on
+  FENCE.I, SFENCE.VMA, satp / hypervisor-state / PMM
+  changes, and snapshot restore (`invalidate_caches`
+  flushes the table). A hash collision in the epoch table
+  only causes a spurious rebuild, never a stale hit.
+  Cross-hart code writes are not invalidated here, exactly
+  as the per-hart decode cache is not today.
+- `crates/rv-devices/src/system.rs`: one comment updated
+  (`step_one` now retires up to CHAIN_MAX, not BLOCK_MAX).
+- `README.md`: Speed section updated with the measured
+  numbers below.
+
+**Measured speed (same workload before/after, release
+build, 100M instructions: 8 addi + bne loop, /tmp
+chainbench harness — not a kernel boot, and the loop is
+almost all hot code, so a real boot will gain less).**
+
+- Sv39-bare (translation on, decode cache already
+  present): baseline (clean worktree at 603fcc4)
+  37.74 / 37.05M instr/s -> after 61.60 / 55.87 /
+  57.94M instr/s — about 1.5x. Steps fell from
+  11,111,112 (9/step) to 781,250 (128/step);
+  `decode_calls` stayed 9 in both cases.
+- FlatMemory (no decode cache before): baseline
+  11.69M instr/s -> after 63.25 / 54.99 / 61.30M
+  instr/s — about 5x, most of it the block cache
+  replacing per-instruction decode (`decode_calls`
+  100,000,008 -> 45). Do not quote the 5x for the
+  system bus; the Sv39 number is the honest one.
+
+**Verification (Rust 1.100.1, cargo at
+/home/hatch/.cargo/bin).**
+
+- `cargo test -p rv-core --lib`: **245 passed, 0 failed**
+  (238 before this stage + 7 new). New tests: chaining
+  across a branch to a successor block, chaining across
+  a 32-instruction fall-through boundary, chaining
+  stopping at a block boundary on a pending interrupt
+  (MTIP pending+enabled but not takeable — 32, then 9,
+  then 1 retired per step), single-stepping after a
+  chained step, code-write invalidation at CPU level
+  (a stored `addi x1, x1, 2` over `addi x1, x1, 1` is
+  what executes on the second pass), and `fetch_block`
+  cache/invalidation tests in mmu.rs for FlatMemory and
+  Sv39 (store invalidation, FENCE.I, and an SFENCE.VMA
+  remap to a different PA returning the new code).
+  Three pre-existing block tests were updated to the new
+  semantics (a step now retires up to 128, not 32).
+- Full workspace, `cargo test --workspace --no-fail-fast`:
+  **466 passed, 4 failed** — the same 4 pre-existing
+  missing-hello-ELF failures (2 rv-cli + 2 rv-devices
+  system tests, sibling repo
+  `riscv-emulator-android/sample/hello/hello.elf`).
+  Baseline was 459 passed / 4 failed.
+- `cargo fmt --check`: 17 diffs, all pre-existing (in
+  cpu.rs/csr.rs/mmu.rs code this stage did not touch);
+  the files and lines this stage added are fmt-clean.
+- `cargo clippy -p rv-core -p rv-devices --all-targets`:
+  rv-core lib has 1 warning (the pre-existing mmu.rs
+  doc-list warning); rv-devices has its pre-existing
+  warnings only (bus.rs collapsible_if, Clint
+  new_without_default, system.rs unused `off` /
+  `unused_mut`). Four warnings this stage introduced
+  and then fixed: an unused assignment, a
+  private-interface return type, an index-only loop
+  variable, and a missing `Default` for `BlockCache`.
+
+**Not done / still owed.**
+
+- No JIT: the interpreter is still the only execution
+  engine. A JIT (code generation, TB chaining in native
+  code, register allocation) is a later, separate stage.
+- No kernel-boot speed measurement yet: the numbers
+  above are a synthetic loop, not the round-11 kernel
+  Tier 1 used, and no real vmlinux exists in this
+  sandbox. A boot-time comparison is owed on Joel's
+  box (or with a real kernel here when one is available).
+- QEMU is not installed in this sandbox, so no guest
+  differential check was possible here; the riscv-tests
+  differential harness (Stage 2) still covers
+  correctness, and it passed as part of the full
+  workspace run above.
+- Next, per the authorised order: GDB completeness,
+  then PMP, then JIT as optional backend, then PCI.
+- The 4 pre-existing hello-ELF test failures, pushing
+  to GitHub (blocked until Erin sends credentials after
+  Joel adds her), and the real-QEMU / real-vmlinux proof
+  are still owed, as before. Nothing was pushed or
+  committed.
+
+## Tier 2 — Stage 7 — GDB completeness: FP/CSR XML, watchpoints, vCont (2026-12-10)
+
+**What changed.**
+
+- **FP + CSR XML (`crates/rv-devices/src/gdb.rs`,
+  `crates/rv-devices/src/system.rs`).** The register set
+  grew from 66 to **100 registers**: x0–x31, pc, f0–f31,
+  fcsr, plus 34 CSRs in `CSR_REGS` order (cycle, time,
+  instret, 13 S CSRs, 18 M CSRs; `fflags`/`frm` are not
+  separate registers — they are the halves of fcsr, reg
+  65; vector and VS/HS CSRs are not exposed in this
+  stage). `target.xml` is now an XInclude form pulling
+  in `riscv-64bit-cpu.xml`, `riscv-64bit-fpu.xml`, and
+  `riscv-64bit-csr.xml`; the CSR file is generated from
+  `CSR_REGS` by `csr_xml()`, so the file and the `g`
+  layout cannot drift. `qXfer:features:read:` is
+  generalised to all four files with proper `m`/`l`
+  chunking to the requested length. `qSupported` now
+  says `hwbreak+` (was `hwbreak-`). `SystemEmulator`
+  reads CSRs via `csrs.read(addr, cycles, instret,
+  time_value())` and writes them via `csrs.write`, so
+  WARL/read-only rules apply (writing `misa`/`cycle` is
+  accepted-but-ignored).
+- **Watchpoints (`crates/rv-core/src/mmu.rs`,
+  `crates/rv-core/src/cpu.rs`,
+  `crates/rv-devices/src/gdb.rs`,
+  `crates/rv-devices/src/system.rs`).** New
+  `WatchpointKind` (Read/Write/Access), `Watchpoint
+  { addr, len, kind }` with overlap `matches()`, and
+  `WatchpointHit { addr, kind }` in the bus layer.
+  `MemoryBus` gained default (no-op/None) methods
+  `set_watchpoints`, `watch_hit`, `clear_watch_hit`,
+  `set_watchpoints_enabled`; `FlatMemory` and
+  `Sv39Memory` implement them with per-bus state (a hit
+  latches only on a successful access, first hit wins).
+  Fetches bypass the noting path (FlatMemory
+  `fetch_u16`/`fetch_u32` now call `load` directly with
+  the old trap-kind remapping preserved; Sv39 fetches
+  never called the read path). `Cpu::step()` clears a
+  stale hit at the start of each step; the chained block
+  loop stops chaining after the instruction that latched
+  a hit (pc already points at the next instruction). An
+  AMO reports as a read hit (its read is checked first);
+  multi-byte/vector accesses report after the
+  instruction retires. The GDB stub suppresses
+  recording during its own `m`/`M`/`X` accesses.
+  Z2 = hardware breakpoint, pc-checked like Z0/Z1 (no
+  breakpoint unit in the CPU; the stop GDB sees is
+  identical). Z3 = read watchpoint, Z4 = write
+  watchpoint, `addr,len` both hex, len 0 or >4096
+  refused with `E01`. Stop replies:
+  `T05watch:<addr>;thread:<n>;` (write),
+  `T05rwatch:<addr>;` (read), `T05awatch:<addr>;`
+  (access). `GdbTarget` gained `set_watchpoints` /
+  `watch_hit` with default no-op/None implementations;
+  `SystemEmulator` implements them (`gdb_set_watchpoints`
+  on every hart's bus, `gdb_watch_hit` checking hart 0
+  then extras). New `monitor watch` command lists
+  installed breakpoints and watchpoints; help text
+  updated.
+- **vCont (`crates/rv-devices/src/gdb.rs`).** Now
+  honours `c:tid`/`s:tid` (GDB thread id = hart + 1,
+  out of range → `E01`), `t` is a no-op stop reply
+  while already stopped (all-stop mode, not non-stop),
+  `r` (range step) → `E01`; plain `c`/`s` also accept
+  `:tid` and hex addresses as before.
+- `crates/rv-core/src/lib.rs` exports `Watchpoint`,
+  `WatchpointHit`, `WatchpointKind` and the CSR
+  constants the stub needs (`CSR_MCOUNTINHIBIT`,
+  `CSR_SCOUNTEREN`, `CSR_MARCHID`, `CSR_MHARTID`,
+  `CSR_MIMPID`, `CSR_MVENDORID`).
+- The `FakeTarget` in the gdb tests simulates a guest
+  store to 0x1000 on each `step_round` (for Z4) and a
+  guest load from 0x1000 on each `step_single` (for Z3).
+
+**Verification (Rust 1.100.1, cargo at
+/home/hatch/.cargo/bin).**
+
+- `cargo test -p rv-devices --lib gdb`: **12 passed, 0
+  failed** (10 before this stage + 2 new:
+  `gdb_xml_features_and_csr_registers`,
+  `gdb_watchpoints_stop_with_watch_reason`). The XML
+  test covers target.xml XIncludes, each feature file
+  served separately, 100 registers in `g`, CSR reg 66
+  = cycle, and 100-byte chunking reassembling to the
+  whole CSR file. The watchpoint test covers Z2
+  accepted (was E01), Z3/Z4 stop reasons
+  `T05rwatch`/`T05watch`, and E01 for bad addr, len 0,
+  and len > 4096.
+- `cargo test -p rv-core --lib`: **251 passed, 0
+  failed** (245 before this stage + 6 new: 5 mmu
+  watchpoint tests — FlatMemory read/write/access
+  hits, Sv39 virtual-address hit, fetch bypass, GDB
+  suppression — and 1 cpu test proving a chained step
+  stops after the triggering store). One existing test
+  (`system::tests::gdb_accessors_read_write_regs_and_memory`)
+  was updated: reg 66 is now a valid CSR (cycle) and
+  out-of-range is now `GDB_REG_COUNT`; mscratch is CSR
+  reg 91.
+- `cargo test -p rv-devices --lib`: **118 passed, 2
+  failed** — the 2 failures are the pre-existing
+  hello-ELF ones.
+- Full workspace, `cargo test --workspace
+  --no-fail-fast`: **474 passed, 4 failed** — the same
+  4 pre-existing missing-hello-ELF failures (2 rv-cli +
+  2 rv-devices system tests, sibling repo
+  `riscv-emulator-android/sample/hello/hello.elf`).
+  Baseline was 466 passed / 4 failed.
+- `cargo fmt --check`: 19 diffs, all pre-existing (in
+  cpu.rs/csr.rs/mmu.rs code this stage did not touch —
+  Stage 1 fetch trap remapping, H-stage walk, import
+  ordering); the lines this stage added are fmt-clean.
+  Nine diffs this stage introduced (import ordering and
+  long lines in lib.rs/gdb.rs/system.rs) were fixed by
+  hand; two `manual_saturating_arithmetic` clippy
+  warnings in `Watchpoint::matches()` were fixed with
+  `saturating_add`.
+- `cargo clippy -p rv-core -p rv-devices
+  --all-targets`: rv-core lib has 1 warning (the
+  pre-existing mmu.rs doc-list warning); rv-devices has
+  its pre-existing warnings only (bus.rs collapsible_if,
+  Clint new_without_default, system.rs unused `off` /
+  `unused_mut`). No warnings from this stage's code.
+
+**Not done / still owed.**
+
+- Non-stop mode, reverse execution, and
+  detach-keep-running are NOT implemented and are not
+  advertised. `vCont` `r` (range step) is not
+  implemented.
+- Vector CSRs and VS/HS CSRs are not exposed as GDB
+  registers. `fflags`/`frm` are the halves of fcsr, not
+  separate registers.
+- Watchpoints are address-based only: no length-0 or
+  >4096 watchpoints, no conditional watchpoints, and
+  multi-byte/vector accesses report after the
+  instruction retires rather than at the faulting byte.
+- Next, per the authorised order: PMP, then JIT as
+  optional backend (interpreter kept), then PCI.
+- The 4 pre-existing hello-ELF test failures, pushing
+  to GitHub (blocked until Erin sends credentials after
+  Joel adds her), and the real-QEMU / real-vmlinux proof
+  are still owed, as before. Nothing was pushed or
+  committed.
+
+## Stage 8 — PMP (Physical Memory Protection) (2026-12-10)
+
+**Audit first.** There was no PMP at all in the tree: a grep
+for `pmp` across `crates/`, `README.md`, `DESIGN.md` and
+`ROUNDLOG.md` returned only ROUNDLOG mentions of PMP in the
+authorised stage order. Nothing was advertised, nothing was
+enforced — and no DTB property claims it, because there is
+no standard DTB property for PMP.
+
+**What changed.**
+
+- **CSRs (`crates/rv-core/src/csr.rs`).** 16 entries, the
+  RV64 even-only layout: `pmpcfg0` (0x3A0, entries 0-7)
+  and `pmpcfg2` (0x3A2, entries 8-15); the odd `pmpcfg1` /
+  `pmpcfg3` / ... / `pmpcfg15` do not exist, and
+  `pmpcfg4-14` / `pmpaddr16-63` read 0 and ignore writes.
+  Per-byte WARL mask `0x9f` (L, A bits 4:3, X/W/R; bits
+  6:5 reserved, read 0 — the first draft of this stage
+  used `0x8f`, which wrongly cleared the NAPOT A bit, and
+  a test caught it), the reserved R=0,W=1 combination
+  clamped to R=0,W=0, `pmpaddr` masked to 54 bits, locked
+  config bytes and locked addresses immutable (a locked
+  TOR entry also locks the previous entry's address).
+  `mseccfg` (0x747) reads 0 and ignores writes: no
+  Smepmp, and none is claimed. New `CsrFile` helpers
+  `pmp_cfg_reg`, `pmp_cfg(i)`, `pmp_addr_locked(i)`, and
+  `apply_firmware_pmp()` — one unlocked NAPOT RWX entry
+  over the whole address space (`pmpcfg0` = 0x1f,
+  `pmpaddr0` = 54-bit all-ones).
+- **Enforcement (`crates/rv-core/src/mmu.rs`).** New
+  `PmpEntry` (`cfg`, `addr`, `OFF`, `mode()`,
+  `locked()`, `read()`/`write()`/`exec()`,
+  `range(prev_addr)` for OFF/TOR/NA4/NAPOT,
+  `permits(kind)`), free functions `pmp_match_range`
+  (lowest-numbered matching entry, returns its range)
+  and `pmp_entries_from_csrs`, and trait methods
+  `MemoryBus::set_pmp` / `set_pmp_enabled` (default
+  no-ops). Matching is lowest-numbered-entry-wins; no
+  match denies S/U and allows M; a matching unlocked
+  entry allows M-mode outright; a matching locked entry
+  enforces its permissions on M too. `Sv39Memory` checks
+  PMP in `translate()` on every return path (bare /
+  M-mode early return, TLB hit, first-stage walk,
+  two-stage walk) with fault causes Instruction /
+  Load / Store Access Fault and tval = the VA, plus a
+  range check in the aligned multi-byte accessors
+  (`read_u16`/`u32`/`u64`, `write_u16`/`u32`/`u64`,
+  `fetch_u16`/`u32`, `amo`, `lr`, `sc`) so an access
+  straddling a region boundary faults instead of
+  reading/writing half in and half out. Misaligned
+  loads/stores already split byte-by-byte, so each byte
+  is translated and checked separately. AMO/LR/SC are
+  checked with the store kind, matching their existing
+  translation. `FlatMemory` (the user-mode bus) does
+  NOT enforce PMP: it has no M-mode firmware to
+  configure it, and an all-OFF table would deny every
+  U-mode access.
+- **Cache invalidation (`crates/rv-core/src/mmu.rs`).**
+  `Sv39Memory::set_pmp` marks the table configured and,
+  on any change, flushes the TLB and the decode cache
+  and bumps the block-table generation — the same
+  treatment as a satp change. (The first draft used an
+  "any entry non-OFF" fast path; that was wrong, because
+  an all-OFF table is a real configuration that denies
+  S/U — the flag now tracks "entries pushed at least
+  once", and enforcement starts on the first push.)
+- **CPU (`crates/rv-core/src/cpu.rs`).** `sync_vm_state`
+  and `sync_hlv_state` push the PMP entries into the
+  bus on every step, so a PMP CSR write is visible to
+  the next access. `execute_csr` traps any access to an
+  odd `pmpcfg` CSR (0x3A1, 0x3A3, ..., 0x3AF) as an
+  illegal instruction, before the privilege check.
+- **Firmware grant (`crates/rv-devices/src/system.rs`).**
+  With PMP present, an S/U access with no matching
+  entry faults — so the emulator, which IS the M-mode
+  firmware, installs the grant before entering S-mode:
+  in `apply_start`, in the `load_kernel_elf` handoff,
+  and in `reset_cpu` (which `load_binary` and
+  `load_elf` both go through). The grant is unlocked,
+  so a payload can tighten PMP from M-mode afterwards.
+  This mattered immediately: the hello demo drops
+  itself to S-mode (`csrw mstatus; mret`) before its
+  first SBI call, and without the grant in `reset_cpu`
+  its first S-mode fetch faulted. `sync_vm_hart` pushes
+  the PMP entries too, and `gdb_read_va` /
+  `gdb_write_va` disable PMP enforcement for the
+  duration (like the existing watchpoint suppression):
+  a debugger access is not a guest access. GDB PA
+  access already bypasses the translating bus entirely.
+- **Versions / DTB / docs (`crates/rv-core/src/versions.rs`,
+  `crates/rv-core/src/lib.rs`,
+  `crates/rv-devices/src/dtb.rs`, `README.md`).**
+  `versions.rs` gains `PMP_SPEC` (16 entries,
+  TOR/NA4/NAPOT, locked entries enforced for M-mode,
+  firmware grant at the handoff) and
+  `PMP_NOT_IMPLEMENTED` (no Smepmp; PTW PTE reads not
+  PMP-checked), both printed by `--version`.
+  `lib.rs` exports the PMP constants and
+  `pmp_entries_from_csrs` / `pmp_match_range` /
+  `PmpEntry` / `PMP_ENTRIES`. The DTB docs note that no
+  standard DTB property exists for PMP and none is
+  invented — firmware discovers the 16 entries by
+  probing the CSRs, exactly as OpenSBI does. README
+  gains a PMP paragraph in "Spec versions" and a PMP
+  bullet in "Status".
+
+**Verification (observed, 2026-12-10).**
+
+- `cargo test -p rv-core --lib`: **265 passed, 0
+  failed** (baseline 251 + 14 new PMP tests: 3 CSR,
+  8 MMU, 3 CPU). The new tests cover TOR/NAPOT/NA4
+  boundary matching, no-match denies S/U and allows M,
+  the firmware grant, R/W/X permissions, lowest-match
+  -wins in both directions, locked entries enforced
+  for M-mode and unlocked entries bypassed by M-mode,
+  straddling 8-byte accesses faulting, a PMP change
+  flushing the TLB with no SFENCE, the GDB bypass, the
+  CSR round-trip, odd-`pmpcfg` and S-mode `pmpcfg0`
+  trapping illegal, an S-mode load faulting without
+  the grant, and the same program completing with it.
+- Two real bugs found by the tests while writing them,
+  both fixed in this stage: the `0x8f` WARL mask
+  (above) and the all-OFF fast path (above). A third
+  failure wave was the test harnesses, not the code:
+  13 `cpu_sv39` / `cpu_hyp` tests failed until those
+  helpers installed the firmware grant like the real
+  handoff does, and 4 `rv-devices` + 2 GUI tests failed
+  until `reset_cpu` did the same — all pass now.
+- `cargo test --workspace --no-fail-fast`: **489
+  passed, 4 failed** (baseline 474 passed / 4 failed).
+  The 4 are the same pre-existing missing-hello-ELF
+  failures (2 in `rv-cli` system tests, 2 in
+  `rv-devices` lib); the new system test
+  `load_linux_kernel_flat_image_installs_firmware_pmp`
+  passes, asserting the kernel handoff installs
+  `pmpcfg0` = 0x1f, `pmpaddr0` = 54-bit mask.
+- `cargo fmt --check`: 17 diffs, all pre-existing
+  (cpu.rs 10, csr.rs 3, mmu.rs 4 — in code this stage
+  did not touch). The 15 diffs this stage's first
+  draft introduced in its own code were fixed by
+  hand; none remain in Stage 8 code.
+- `cargo clippy -p rv-core --all-targets`: 1 warning,
+  pre-existing (mmu.rs doc-list at 982). The 4 new
+  warnings this stage's first draft introduced (doc
+  list in the PMP module docs, `needless_range_loop`
+  in `pmp_entries_from_csrs`, a no-op `0x42 | (0 << 8)`
+  in a test) were fixed. `cargo clippy -p rv-devices
+  --all-targets`: only the pre-existing warnings
+  (bus.rs collapsible_if, Clint new_without_default,
+  system.rs unused `off` / `unused_mut`).
+
+**Not done / still owed.**
+
+- Page-table-walk PTE reads are NOT PMP-checked. The
+  spec applies PMP to them (effective privilege S);
+  this emulator's walker reads PTEs straight from the
+  inner bus. Explicit CPU accesses are checked; the
+  walker is the gap.
+- No Smepmp (`mseccfg` reads 0, no MML/MMWP/RLB).
+- No PMP for the `FlatMemory` user-mode bus, by design
+  (see above).
+- The on-box QEMU / real-vmlinux boot is the real test
+  for PMP: the firmware grant plus whatever PMP
+  configuration OpenSBI/Linux does on top of it.
+- Next, per the authorised order: JIT as optional
+  backend (interpreter kept), then PCI.
+- The 4 pre-existing hello-ELF test failures, pushing
+  to GitHub (blocked until Erin sends credentials after
+  Joel adds her), and the real-QEMU / real-vmlinux proof
+  are still owed, as before. Nothing was pushed or
+  committed.
+
+## Tier 2 — Stage 9 — JIT (optional x86-64 backend, interpreter kept) (2026-12-10)
+
+**What it is.** A real, narrow JIT — not a skeleton. A decoded
+IR per block (`crates/rv-core/src/ir.rs`: `IrOp` / `IrInstr` /
+`IrBlock`, `lower_block()`), lowered from the Stage 6 decoded
+blocks, translated to native x86-64 code (`crates/rv-core/src/jit.rs`:
+`JitState` / `JitCache` / `JitStats`, an `Emitter` with label
+fixups for rel32 jumps, executable memory via `mmap`
+`PROT_READ|PROT_WRITE|PROT_EXEC`). No new dependencies —
+rv-core stays zero-dependency, no Cranelift/LLVM. Behind the
+`jit` Cargo feature (on by default in rv-core) and the runtime
+`--jit` flag (off by default, system mode only); Linux x86-64
+only, a no-op elsewhere. The interpreter is untouched and is
+the fallback for everything the JIT declines.
+
+**What compiles.** Pure-integer RV64IM core blocks only:
+Lui/Auipc, Jal/Jalr/Branch (only as a block's last
+instruction), OpImm/OpImmW and Op/OpW incl. M (except
+MULHSU), with the exact interpreter semantics for the div
+edge cases (DIV /0 -> -1, INT64_MIN/-1 -> INT64_MIN, REM /0
+-> dividend, REM overflow -> 0, and the W forms sign-extend
+their 32-bit result — including DIVUW/REMUW). NOT lowered,
+so the whole block runs on the interpreter: loads, stores,
+AMOs, CSRs, fences, FP, vector, B/Zicond, ECALL/EBREAK,
+traps. A compiled block therefore cannot trap, cannot touch
+memory and cannot hit a watchpoint; its only effects are
+register writes and its exit pc.
+
+**Invalidation (the safety story).** A cache entry stores the
+raw instruction words it was compiled from, and `run_block`
+only calls it when the freshly fetched block's raw words
+match exactly — a second line of defence under the Stage 6
+epoch/generation machinery. A code write, FENCE.I, satp
+remap or snapshot restore can never run stale native code;
+at worst the block recompiles. The JIT cache is flushed on
+snapshot restore (it is derived state, like the TLB and
+decode cache, and is not serialized). Native execution is
+budget-capped exactly like the interpreter: the compiled
+function takes a per-call budget (`CHAIN_MAX - retired`),
+checks it at every instruction label, and exits with reason
+3 when it runs out, so a guest self-loop (`jal x0, 0`)
+cannot spin forever in native code.
+
+**Wiring.** `Cpu.jit_enabled` / `Cpu.jit_cache`;
+`SystemEmulator.set_jit()` (mirrors `set_parallel`),
+applied to every hart in both the sequential and parallel
+runners; `--jit` in the CLI (help, parse, validation —
+`--jit` needs `--system` or `--kernel`), `--stats` prints
+`jit_compiled` / `jit_hits` / `jit_blocks_run` /
+`jit_instrs_run` / `jit_fallbacks` (from `PerfStats`).
+Tracing and single-stepping never use the JIT: blocks are
+off there, so `step_hart` and the GDB stub are unaffected.
+The GUI has no JIT toggle in this stage.
+
+**Bugs found by testing (both real, both fixed).**
+
+- `emit_div` used r10 as the scratch register for the
+  INT64_MIN/-1 overflow check — but r10 is the budget
+  register. After any DIV/REM, r10 became -1, the budget
+  check never fired, and a block ending in a `jal`
+  self-loop spun forever in native code. Found by
+  disassembling the emitted bytes (`objdump -D -b binary`);
+  fixed by using r8 as the div scratch register, with a
+  comment in the code so nobody reintroduces it.
+- `emit_div32` left the 32-bit result in eax (rax
+  zero-extended) with no sign-extension, so DIVW/DIVUW/
+  REMW/REMUW returned wrong values whenever bit 31 of the
+  result was set. Found by the riscv-tests suite: JIT-only
+  failures in rv64um-p-divw/divuw/remw/remuw. Fixed with
+  `movsxd` after every `emit_div32`, like the other W ops;
+  a unit test (`jit_w_div_sign_extension`) now covers the
+  overflow, high-bit unsigned, and div/rem-by-zero cases.
+
+**Verification (observed).**
+
+- `cargo test -p rv-core --lib`: 278 passed, 0 failed
+  (265 at Stage 8 + 13 new: 5 IR tests, 5 JIT tests, 3
+  cpu.rs differential tests). `cargo test -p rv-core
+  --lib --no-default-features`: 274 passed, 0 failed
+  (the feature-gated native tests are compiled out; the
+  differential tests still pass — with no backend the JIT
+  declines and the interpreter runs).
+- `cargo test -p rv-cli`: bin 8 passed (incl. the new
+  `jit_option_parses_and_needs_system`), differential 7,
+  hello 7, system 3 passed / 2 failed (the 2 are the
+  pre-existing hello-ELF failures).
+- `cargo test --workspace --no-fail-fast`: **503 passed /
+  4 failed** (baseline at Stage 8: 489 passed / 4 failed;
+  the 4 are the same pre-existing missing-hello-ELF
+  failures — 2 in `rv-cli` system tests, 2 in `rv-devices`
+  lib). rv-core 278, rv-devices 119, rv-linux-user 23 +
+  corpus 14 + fuzz 1, gui 43.
+- Differential vs the interpreter, riscv-tests suite
+  (`tests/differential/run-riscv-tests.sh`, 237 tests,
+  via the CLI): interpreter 208 passed / 28 failed /
+  1 error; **JIT 208 passed / 28 failed / 1 error, with
+  an identical failure list**. The failures are
+  unimplemented Zbc/Zbkb/Zbkx/Zknh/full-Zfh, plus
+  rv64mi-p-breakpoint (test 2), rv64ssvnapot-p-napot
+  (test 1), and rv64si-p-dirty (step budget exhausted).
+  Those three differ from Stage 2's 210/27 (Sdtrig now
+  passes; breakpoint/napot/dirty now fail) — they fail
+  identically with blocks off (`--trace`), so they are
+  pre-existing interpreter semantics issues, not JIT or
+  block-chaining regressions; diagnosing them is owed,
+  not done here.
+- CLI smoke test: the bundled hello ELF (decoded from
+  `rv64-emu-gui/assets/hello.elf.b64`) prints the same
+  three lines with and without `--jit`; `--jit` without
+  `--system`/`--kernel` is a usage error (exit 2);
+  `--stats` shows the JIT counters.
+- `cargo fmt --check`: clean, 0 diffs (Stage 8 recorded 17
+  pre-existing diffs; the later stages' rewrites landed
+  fmt-clean, and this stage's files are fmt-clean too).
+- `cargo clippy -p rv-core -p rv-devices -p rv-cli
+  --all-targets`: only pre-existing warnings remain
+  (mmu.rs doc-list at 980, bus.rs collapsible_if, Clint
+  new_without_default, system.rs unused `off` /
+  unused_mut). Two warnings this stage introduced were
+  fixed: a duplicated `#[test]` attribute on the new CLI
+  test, and two fmt diffs in the stage's own files
+  (main.rs `--jit` indent, cpu.rs `run_block` line).
+
+**Measured speed (observed, synthetic loop only — not a
+kernel boot).** `jit_benchmark_synthetic_loop` (the Stage 6
+synthetic loop: 8 addi + bne, 200,000 iterations = 1,800,064
+instructions, FlatMemory): debug build interp 4.6M instr/s
+-> JIT 37.7M (8.13x); release build interp 53.6M -> JIT
+294.3M (5.49x). An earlier release run measured 45.8M ->
+236.1M (5.15x) — run-to-run variance on this box. The
+benchmark asserts both engines retire the same instructions
+with the same final state; the loop is almost all hot code,
+so a real kernel boot will gain less.
+
+**Not done / still owed.**
+
+- The JIT compiles integer ops only: FP, vector, AMO, CSR,
+  B/Zicond, loads/stores and traps all fall back to the
+  interpreter. Extending coverage (B ops first — they are
+  the most common in compiled code after plain ALU) is the
+  obvious next JIT step, with the same differential test
+  bar: riscv-tests parity, not just unit tests.
+- No Sv39/VM benchmark yet: the numbers above are the
+  FlatMemory synthetic loop. A kernel-boot or
+  riscv-tests-suite timing under `--jit` is owed.
+- No non-x86-64 host backend: on any other host the JIT is
+  a silent no-op (by design — the feature gate), but that
+  has not been verified by building on another target.
+- The three riscv-tests baseline drifts (breakpoint,
+  napot, dirty) need diagnosis as interpreter work.
+- Page-table-walk PTE reads are still NOT PMP-checked
+  (Stage 8 gap), no Smepmp, virtio-net is still loopback
+  only — unchanged by this stage.
+- Next, per the authorised order: PCI. The 4 pre-existing
+  hello-ELF test failures, pushing to GitHub (blocked until
+  Erin sends credentials after Joel adds her), and the
+  real-QEMU / real-vmlinux proof are still owed, as before.
+  Nothing was pushed or committed.
+
+## Tier 2 — Stage 10 — PCI / virtio-pci (ECAM host bridge, MSI/MSI-X, virtio-pci net + blk) (2026-12-10)
+
+**What landed**
+
+- Audit first: the repo had no PCI/ECAM/MSI anywhere (only
+  MSIP/CLINT hits and one mmu.rs comment); virtio was MMIO
+  only, slots at 0x1000_1000 + slot*0x1000. The QEMU `virt`
+  machine map was verified against QEMU master source
+  (`hw/riscv/virt.c`, `include/hw/riscv/virt.h`, crawled
+  2026-12-10): ECAM 0x30000000 size 0x10000000 (256 buses),
+  PIO 0x03000000 size 0x10000, MMIO32 0x40000000 size
+  0x40000000, high MMIO for RV64 16 GiB at
+  `ROUND_UP(DRAM base + RAM size, 16 GiB)`, PCIE_IRQ 0x20
+  (32..35), VIRT_IRQCHIP_NUM_SOURCES 96, VIRTIO_IRQ 1..8,
+  UART0 IRQ 10. Key conflict found and respected: QEMU's
+  32-bit MMIO window 0x40000000 is occupied in this machine
+  model by the framebuffer (regs 0x40000000, pixels
+  0x40010000), so no PCI BAR uses the low MMIO window — all
+  virtio-pci BARs are 64-bit in the high window
+  (0x4_0000_0000).
+- PLIC widened from 31 to 96 sources (`crates/rv-devices/
+  src/plic.rs`): `PLIC_NUM_SOURCES = 96`, `priorities:
+  [u32; 96]`, `pending: u128`, `enable: Vec<[u32; 3]>`
+  (three enable words per context, word `w` holding sources
+  `32*w+1..32*w+32` — bit `b` of word `w` is source
+  `32*w+b`, source 0 unused, as on QEMU). Pending reads at
+  0x1000/0x1004/0x1008, priorities up to 0x017c, claim
+  iterates 1..96, manual `Default` impl (arrays >32 have no
+  `Default` derive). A stale PLIC doc line ("Virtio IRQs
+  are not yet wired") was wrong — the bus already wires
+  them — and is corrected by the code, not just the doc.
+- New `crates/rv-devices/src/pci.rs`: `PciHost` (bus 0;
+  device 0 host bridge vendor 0x1b36 device 0x0008; device 1
+  virtio-net-pci transitional id 0x1001, device 2
+  virtio-blk-pci 0x1002; only function 0, only bus 0
+  populated, other ECAM reads return 0xffffffff),
+  `VirtioPci` wrapping a modern-mode `VirtioMmio`
+  (translates virtio-pci common/notify/ISR/device-config
+  onto its fields; `process_blk_queue`/`process_net_queues`
+  drain its queues). ECAM decode (bus<<20 | dev<<15 |
+  func<<12 | offset), BARs (BAR0 64-bit 16 KiB: common
+  0x0000, notify 0x1000, ISR 0x2000, device config 0x3000;
+  BAR2 64-bit 8 KiB: MSI-X table at 0, PBA at 0x1000), BAR
+  size probing (write 0xffffffff -> size mask, 64-bit type
+  bits), MSI cap at 0x88 (64-bit + mask capable) and MSI-X
+  cap at 0xa0 (table/PBA in BAR2), virtio caps at 0x40
+  (common), 0x50 (notify, len 20, multiplier 4), 0x68 (ISR),
+  0x78 (device config), ISR read clears
+  `interrupt_status`, `interrupt_active()` with MSI/MSI-X
+  masking (masked vectors set PBA/MSI pending bits,
+  unmasking delivers) and INTx disable (command bit 10).
+- Bus wiring (`bus.rs`): `Devices.pci: PciHost`; ECAM and
+  PCI BAR reads/writes in `read_u32_mmio_locked` /
+  `write_u32_mmio_locked` and byte-wise `read_byte` /
+  `write_byte` (RMW on the aligned word); a notify write
+  drains that device's queues via `process_pci_virtio`
+  and re-syncs its PLIC line; `sync_pci_irqs_locked`
+  level-triggers INTx (net -> PLIC 32, blk -> PLIC 33)
+  from live device state; `load_disk` loads the same image
+  into the PCI blk device too (one disk, two controllers);
+  `inject_pci_net_frame` mirrors `inject_net_frame` for
+  the PCI net device.
+- DTB (`dtb.rs`): `pci@30000000` node (`pci-host-ecam-
+  generic`, reg ECAM, bus-range <0 0>, ranges for I/O
+  0x03000000 and 64-bit MMIO 0x4_0000_0000 only — not the
+  32-bit window — interrupt-map dev 1 INTA -> PLIC 32 and
+  dev 2 INTA -> PLIC 33 with mask <0x1800 0 0 7>, no
+  `msi-parent`), and PLIC `riscv,ndev` 31 -> 96.
+- Snapshots are format version 5 (`snapshot.rs`,
+  `system.rs`): PLIC 96 sources (96 priorities, u128
+  pending, 3 enable words per context), PCI device
+  snapshots appended at the end of the payload, decoder
+  still reads versions 1-4 (old 32-source PLIC fields
+  zero-expanded; v1/v2/v3 compat tests now build true
+  old-layout payloads — 4 slots, old PLIC layout — instead
+  of relabelling a current-layout payload). The virtio
+  slot encode/decode was factored into shared helpers
+  (`encode_virtio_slot` / `decode_virtio_slot`,
+  `virtio_slot_snapshot` / `restore_virtio_slot`) used by
+  both the MMIO slots and the PCI devices, so the two
+  encodings cannot drift apart. A PCI restore with a
+  device-count or slot mismatch is a restore error, not
+  silently skipped state. `virtio.rs` gained public
+  `read_device_config` / `write_device_config` wrappers
+  for the PCI transport.
+- README Status gained a PCI bullet; the gaps bullet now
+  lists "no real MSI delivery (no IMSIC/APLIC)".
+
+**Honest limit — MSI delivery.** This machine has no
+AIA/IMSIC/APLIC, so there is no MSI target: MSI/MSI-X are
+implemented as registers with masking honoured, but
+delivery is via the PLIC INTx line, and the DTB advertises
+no `msi-parent`, so Linux will use INTx. Real MSI delivery
+is owed pending an IMSIC/APLIC implementation. (AIA itself
+was on the never-build list; an IMSIC/APLIC is the
+prerequisite, not the full AIA.)
+
+**Verification**
+
+- `cargo test -p rv-devices --lib`: **128 passed, 2
+  failed** (the 2 are the pre-existing missing-hello-ELF
+  failures). New tests: ECAM enumeration, BAR size probe /
+  programming, virtio-pci common-config feature negotiation,
+  MSI/MSI-X masking (including the queue-vector assignment
+  the masking test needs — with no vector assigned a queue
+  completion has nowhere to go), ISR read clears, PCI
+  snapshot/restore round-trip (BARs, command, MSI state,
+  virtio status; mismatched snapshot is an error),
+  bus-level PCI enumeration + BARs through the MMIO path,
+  DTB pci node (and no `msi-parent`), PLIC source-32 claim
+  through enable word 1, PLIC source-42 enable/priority
+  through enable word 1.
+- `cargo test --workspace --no-fail-fast`: **512 passed /
+  4 failed** (baseline at Stage 9: 503 passed / 4 failed;
+  +9 new tests; the 4 are the same pre-existing
+  missing-hello-ELF failures: rv-cli system 2, rv-devices
+  lib 2). rv-core 278, rv-devices 128, rv-linux-user
+  23+14+1, rv-cli 8+7+7+3, gui 43.
+- `cargo fmt --check`: clean, 0 diffs.
+- `cargo clippy -p rv-core -p rv-devices --all-targets`:
+  only pre-existing warnings remain (mmu.rs doc-list at
+  980, bus.rs collapsible_if, Clint new_without_default,
+  system.rs unused `off` / unused_mut). The new file's
+  own warnings were fixed in this stage (hex digit
+  grouping on class codes, unused CAP_*/BAR0_* constants
+  now used as match patterns / field values, u32->u32
+  casts, `idx % 2` -> `is_multiple_of`, a `&mut &mut`
+  in the snapshot test) and one pre-existing plic.rs
+  `is_multiple_of` was fixed alongside.
+
+**Bugs fixed while wiring PCI in (test bugs, not guest
+bugs).** The pre-compaction `pci.rs` tests had three wrong
+expectations, found by running them: the MAC low word is
+0x1200_5452 not 0x0012_5452 (MAC bytes 52:54:00:12), the
+MAC high word is 0x0001_5634 not 0x0000_5634 (the net
+device-config status byte after the MAC is 1, LINK_UP),
+and the MSI-X masking test never assigned a queue vector
+(it now assigns queue 0 -> vector 0 via the common-config
+0x18 high half before masking). The plic test for enable
+word 1 first used the wrong bit (source 42 is word-1 bit
+10, 32+10, not bit 9) and missed the priority write for
+source 42.
+
+**Not done / still owed.**
+
+- Guest PCI testing on Joel's box (QEMU is not installed
+  in this sandbox): Linux enumerating the PCI bridge,
+  virtio-net-pci and virtio-blk-pci, INTx interrupts 32/33,
+  and a blk read through the PCI device. The local tests
+  prove enumeration, BAR programming, feature negotiation,
+  masking and queue draining through the bus; they do not
+  prove a real guest driver binds.
+- Real MSI delivery (needs IMSIC/APLIC — not built here).
+- The three riscv-tests baseline drifts from Stage 9
+  (rv64mi-p-breakpoint, rv64ssvnapot-p-napot,
+  rv64si-p-dirty) still need diagnosis as interpreter
+  semantics work, not JIT work.
+- PMP PTE-walk check (page-table-walk PTE reads are still
+  NOT PMP-checked), no Smepmp, virtio-net is still loopback
+  only (PCI net shares that backend), JIT B-op coverage is
+  still owed.
+- The 4 pre-existing hello-ELF test failures, and the
+  real-QEMU / real-vmlinux proof, are still owed, as before.
+- This was the last authorised stage. Erin said on
+  2026-12-09: "Wait for PCI to finish, then push
+  everything" — so the push of all the local risky stages
+  together is now unblocked from the PCI side. Nothing was
+  pushed or committed in this stage.

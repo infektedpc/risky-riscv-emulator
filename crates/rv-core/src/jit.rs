@@ -1,0 +1,1535 @@
+//! JIT (DBT) backend, Stage 9 — optional, interpreter kept.
+//!
+//! What this is: a narrow, real native-code backend for pure
+//! integer blocks. A decoded block is lowered to the IR in
+//! [`crate::ir`]; if every instruction lowers, this module
+//! translates the IR to x86-64 machine code, caches it, and
+//! runs it. Anything the IR refuses (loads, stores, CSR, FP,
+//! vector, AMO, B-extension ops, traps) never reaches the
+//! code generator — the interpreter runs that block instead.
+//!
+//! What this is not: a full JIT. There is no Cranelift/LLVM,
+//! no register allocation beyond the guest registers living
+//! in memory, and no translation-block chaining at the native
+//! level (native code runs one block, then returns to the
+//! interpreter dispatcher, which chains to the next block
+//! exactly as the Stage 6 interpreter does). The interpreter
+//! remains the only engine for everything else, and the only
+//! differential oracle: every JIT result is checked against
+//! it in tests.
+//!
+//! Design, and why it is safe:
+//!
+//! * Guest state for native code is [`JitState`]: the 32
+//!   integer registers (x0 hardwired to 0 — native code
+//!   never stores to `regs[0]`) plus `pc`. The CPU copies
+//!   its registers into the state, calls the compiled block,
+//!   and copies them back. A compiled block's only observable
+//!   effects are register writes and the exit pc.
+//! * A compiled block cannot trap: the IR contains no memory
+//!   access, no CSR access, and no FP/vector op, and every
+//!   division is emitted with its RISC-V div-by-zero and
+//!   overflow cases handled in native code (native `idiv`
+//!   would fault on those; the emitted code checks first).
+//!   A branch/JALR to an unmapped address is not a trap
+//!   either — native code just exits with that pc, and the
+//!   interpreter takes the fetch fault on the next step.
+//! * Invalidation is by content, not by epoch: a cache entry
+//!   stores the raw instruction words it was compiled from,
+//!   and [`JitCache::run_block`] only calls it when the
+//!   freshly fetched block's raw words match exactly. A code
+//!   write, a FENCE.I, a satp remap, or a snapshot restore
+//!   can therefore never run stale native code — at worst
+//!   the block is recompiled from the new bytes. (The
+//!   fetched block itself is already validated by the Stage
+//!   6 block cache's epochs/generation; the raw-word check
+//!   is a second, independent line of defence.)
+//! * Native code runs at most one block (<= 32 instructions)
+//!   per call, and the CPU checks interrupts at every block
+//!   boundary, so JIT execution never delays an interrupt
+//!   by more than one block — the same bound as the
+//!   interpreter's chaining.
+//! * The code generator is x86-64 Linux only, behind the
+//!   `jit` Cargo feature (on by default in `rv-core`; the
+//!   runtime `--jit` flag is what actually enables it, and
+//!   it is off by default). On any other host, or with the
+//!   feature off, [`JitCache::run_block`] always returns
+//!   `None` and the interpreter runs everything — the same
+//!   code paths, the same results.
+//! * Executable memory comes from `mmap` with
+//!   `PROT_READ|PROT_WRITE|PROT_EXEC` via a direct syscall
+//!   (no libc, no new dependency — `rv-core` stays zero
+//!   dependency). The memory is `munmap`ped when a cache
+//!   entry is replaced or the cache is dropped. x86-64 is
+//!   instruction-cache coherent, so no icache flush is
+//!   needed after writing code.
+//!
+//! Exit protocol: a compiled function has the signature
+//! `extern "C" fn(*mut JitState) -> u64` and returns
+//! `(retired << 8) | reason`, where `retired` is the number
+//! of guest instructions it executed and `reason` is 0 for
+//! "block completed, fall through to `pc`" or 1 for "exited
+//! early to `pc`" (a control transfer whose target is
+//! outside the block). `state.pc` is written by the native
+//! code on every exit.
+
+use crate::ir::{block_raw_words, lower_block, IrBlock, IrOp};
+use crate::mmu::{BlockInfo, Decoded, BLOCK_INSTRS};
+
+/// Guest state a compiled block operates on. `#[repr(C)]`
+/// so the native code can address it by fixed offsets:
+/// `regs[i]` at `i * 8`, `pc` at offset 256.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct JitState {
+    pub regs: [u64; 32],
+    /// Exit pc, written by the native code (offset 256).
+    pub pc: u64,
+    /// Retired-instruction budget for this call (offset
+    /// 264): the native code exits (reason 3) as soon as
+    /// it has retired this many instructions, so a
+    /// guest self-loop (`jal x0, 0`) cannot spin forever
+    /// in native code — the interpreter's per-step cap
+    /// (CHAIN_MAX) is honoured by the JIT too.
+    pub budget: u64,
+}
+
+impl JitState {
+    pub fn new(regs: [u64; 32], pc: u64) -> Self {
+        let mut regs = regs;
+        regs[0] = 0;
+        Self {
+            regs,
+            pc,
+            budget: 128,
+        }
+    }
+}
+
+/// What a compiled-block call returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JitExit {
+    /// Instructions the native code executed.
+    pub retired: u64,
+    /// Guest pc after the block (fall-through end, or the
+    /// control transfer's target).
+    pub pc: u64,
+    /// True when the block ran to its fall-through end.
+    pub completed: bool,
+}
+
+/// Counters for the JIT, for `--stats` and for tests.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct JitStats {
+    /// Blocks compiled (code generated) so far.
+    pub compiled: u64,
+    /// Cache hits (a compiled block was reused).
+    pub hits: u64,
+    /// Cache misses that compiled a new block.
+    pub misses: u64,
+    /// Blocks the JIT declined (not IR-lowerable, or no
+    /// native backend on this host) — run by the interpreter.
+    pub fallbacks: u64,
+    /// Blocks actually executed natively.
+    pub blocks_run: u64,
+    /// Guest instructions actually executed natively.
+    pub instrs_run: u64,
+}
+
+/// Direct-mapped compiled-block cache size (power of two).
+pub const JIT_CACHE_SIZE: usize = 256;
+
+struct JitEntry {
+    valid: bool,
+    start_pc: u64,
+    len: usize,
+    raw: [u32; BLOCK_INSTRS],
+    code: Option<JitCode>,
+}
+
+impl JitEntry {
+    const INVALID: Self = Self {
+        valid: false,
+        start_pc: 0,
+        len: 0,
+        raw: [0; BLOCK_INSTRS],
+        code: None,
+    };
+}
+
+/// The JIT cache: compiled blocks, keyed by block-start pc,
+/// validated by the raw instruction words on every use.
+pub struct JitCache {
+    entries: Vec<JitEntry>,
+    stats: JitStats,
+}
+
+impl Default for JitCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl JitCache {
+    pub fn new() -> Self {
+        let mut entries = Vec::with_capacity(JIT_CACHE_SIZE);
+        for _ in 0..JIT_CACHE_SIZE {
+            entries.push(JitEntry::INVALID);
+        }
+        Self {
+            entries,
+            stats: JitStats::default(),
+        }
+    }
+
+    pub fn stats(&self) -> &JitStats {
+        &self.stats
+    }
+
+    /// Drop every compiled block (e.g. on snapshot restore).
+    pub fn flush(&mut self) {
+        for e in self.entries.iter_mut() {
+            *e = JitEntry::INVALID;
+        }
+    }
+
+    /// Try to run the block described by the fetched decoded
+    /// block (`decoded[0..info.len]`, starting at `start_pc`)
+    /// natively. Returns `Some(exit)` when native code ran,
+    /// `None` when the block is not JIT-compilable or there
+    /// is no native backend — the caller must then run the
+    /// block with the interpreter. `state` is updated in
+    /// place (registers and exit pc) on success.
+    pub fn run_block(
+        &mut self,
+        state: &mut JitState,
+        decoded: &[Decoded; BLOCK_INSTRS],
+        info: &BlockInfo,
+        start_pc: u64,
+        budget: u64,
+    ) -> Option<JitExit> {
+        state.budget = budget;
+        let ir = lower_block(decoded, info, start_pc)?;
+        let raw = block_raw_words(decoded, info);
+        let idx = ((start_pc >> 1) as usize) & (JIT_CACHE_SIZE - 1);
+        // Hit: the entry's raw words match the freshly
+        // fetched block's, so the native code is for these
+        // exact bytes. Copy the code pointer out first —
+        // the call must not hold a borrow of the cache.
+        let hit_ptr = {
+            let entry = &self.entries[idx];
+            if entry.valid
+                && entry.start_pc == start_pc
+                && entry.len == info.len
+                && entry.raw == raw
+            {
+                entry.code.as_ref().map(|c| c.ptr)
+            } else {
+                None
+            }
+        };
+        if let Some(ptr) = hit_ptr {
+            self.stats.hits += 1;
+            return Some(self.call_ptr(ptr, state));
+        }
+        // Miss: compile (or decline, on a host without a
+        // native backend, or if code generation fails).
+        let code = compile_ir(&ir)?;
+        self.stats.misses += 1;
+        self.stats.compiled += 1;
+        let ptr = code.ptr;
+        self.entries[idx] = JitEntry {
+            valid: true,
+            start_pc,
+            len: info.len,
+            raw,
+            code: Some(code),
+        };
+        Some(self.call_ptr(ptr, state))
+    }
+
+    fn call_ptr(&mut self, ptr: *mut u8, state: &mut JitState) -> JitExit {
+        let ret = unsafe { JitCode::call_ptr(ptr, state) };
+        let retired = ret >> 8;
+        let reason = ret & 0xff;
+        self.stats.blocks_run += 1;
+        self.stats.instrs_run += retired;
+        JitExit {
+            retired,
+            pc: state.pc,
+            completed: reason == 0,
+        }
+    }
+}
+
+/// A compiled block: executable memory holding native code.
+/// Freed with `munmap` on drop.
+struct JitCode {
+    ptr: *mut u8,
+    /// Bytes of code (the mmap allocation is page-rounded).
+    alloc_len: usize,
+}
+
+// The code is immutable after creation and is only ever
+// called from the hart that owns its cache; the pointer is
+// never shared across threads.
+unsafe impl Send for JitCode {}
+unsafe impl Send for JitCache {}
+
+impl Drop for JitCode {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            munmap(self.ptr, self.alloc_len);
+        }
+    }
+}
+
+type JitFn = unsafe extern "C" fn(*mut JitState) -> u64;
+
+impl JitCode {
+    /// Allocate executable memory, copy `code` in, return it.
+    /// `None` on allocation failure.
+    fn new(code: &[u8]) -> Option<Self> {
+        let alloc_len = (code.len() + 4095) & !4095;
+        let ptr = mmap_exec(alloc_len)?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(code.as_ptr(), ptr, code.len());
+        }
+        Some(Self { ptr, alloc_len })
+    }
+
+    unsafe fn call_ptr(ptr: *mut u8, state: *mut JitState) -> u64 {
+        let f: JitFn = unsafe { std::mem::transmute(ptr) };
+        unsafe { f(state) }
+    }
+}
+
+/// Compile an IR block to native code. On a host without a
+/// native backend (or with the `jit` feature off) this
+/// returns `None` — the interpreter runs the block.
+fn compile_ir(ir: &IrBlock) -> Option<JitCode> {
+    let bytes = emit_block(ir)?;
+    JitCode::new(&bytes)
+}
+
+// ------------------------------------------------------------------
+// Executable memory: mmap / munmap via direct syscalls (Linux
+// x86-64 only; no libc, no new dependency).
+// ------------------------------------------------------------------
+
+#[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+fn mmap_exec(len: usize) -> Option<*mut u8> {
+    let ret: u64;
+    unsafe {
+        std::arch::asm!(
+            "syscall",
+            inlateout("rax") 9u64 => ret, // __NR_mmap
+            in("rdi") 0u64,               // addr: let the kernel choose
+            in("rsi") len as u64,
+            in("rdx") 7u64,               // PROT_READ | PROT_WRITE | PROT_EXEC
+            in("r10") 0x22u64,            // MAP_PRIVATE | MAP_ANONYMOUS
+            in("r8") -1i64 as u64,        // fd
+            in("r9") 0u64,                // offset
+            out("rcx") _,
+            out("r11") _,
+        );
+    }
+    if (ret as i64) < 0 {
+        None
+    } else {
+        Some(ret as *mut u8)
+    }
+}
+
+#[cfg(not(all(feature = "jit", target_os = "linux", target_arch = "x86_64")))]
+fn mmap_exec(_len: usize) -> Option<*mut u8> {
+    None
+}
+
+#[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+fn munmap(ptr: *mut u8, len: usize) {
+    unsafe {
+        std::arch::asm!(
+            "syscall",
+            inlateout("rax") 11u64 => _, // __NR_munmap
+            in("rdi") ptr as u64,
+            in("rsi") len as u64,
+            out("rcx") _,
+            out("r11") _,
+        );
+    }
+}
+
+#[cfg(not(all(feature = "jit", target_os = "linux", target_arch = "x86_64")))]
+fn munmap(_ptr: *mut u8, _len: usize) {}
+
+// ------------------------------------------------------------------
+// x86-64 code generator. Only compiled on Linux x86-64 with
+// the `jit` feature; elsewhere `emit_block` returns None.
+// ------------------------------------------------------------------
+
+/// Host register numbers (rax=0 .. rdi=7, r8=8 .. r15=15).
+const RAX: u8 = 0;
+const RCX: u8 = 1;
+const RDX: u8 = 2;
+const R8: u8 = 8;
+const R10: u8 = 10;
+const R11: u8 = 11;
+const RDI: u8 = 7;
+
+#[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+fn emit_block(ir: &IrBlock) -> Option<Vec<u8>> {
+    let mut e = Emitter::new();
+    // One label per instruction (branch/JAL targets inside
+    // the block jump to these), plus labels allocated on
+    // demand for division slow paths and out-of-block exits.
+    let mut labels = Vec::with_capacity(ir.instrs.len());
+    for _ in 0..ir.instrs.len() {
+        labels.push(e.new_label());
+    }
+    // One budget-exit label per instruction: when the
+    // retired counter (r11) reaches the call's budget, the
+    // native code exits here, with pc = that instruction's
+    // pc (the next instruction to execute).
+    let mut budget_labels = Vec::with_capacity(ir.instrs.len());
+    for _ in 0..ir.instrs.len() {
+        budget_labels.push(e.new_label());
+    }
+    // r11 = retired counter, r10 = budget (from JitState).
+    // The counter is checked at every instruction label,
+    // so a native loop can never retire more than the
+    // budget in one call, and every exit returns the
+    // dynamic count in r11 — not a compile-time constant
+    // (a loop's exit happens after an unknown number of
+    // iterations, so a constant would be wrong).
+    e.xor_reg(R11, R11);
+    e.mov_budget_to_r10();
+    // pc -> instruction index, for in-block targets.
+    let target_index =
+        |target: u64| -> Option<usize> { ir.instrs.iter().position(|i| i.pc == target) };
+    // Out-of-block exits: (label, target pc).
+    let mut pending_exits: Vec<(usize, u64)> = Vec::new();
+    let exit_for = |e: &mut Emitter, pending: &mut Vec<(usize, u64)>, target: u64| -> usize {
+        let label = e.new_label();
+        pending.push((label, target));
+        label
+    };
+
+    for (i, instr) in ir.instrs.iter().enumerate() {
+        e.bind(labels[i]);
+        // Budget check, then count this instruction.
+        e.cmp_r11_r10();
+        e.jcc(0x83, budget_labels[i]); // jae budget exit
+        e.inc_r11();
+        let next_pc = instr.pc.wrapping_add(instr.len);
+        match instr.op {
+            IrOp::Lui { rd, imm } => {
+                if rd != 0 {
+                    e.movabs(RAX, imm);
+                    e.store_reg(RAX, rd);
+                }
+            }
+            IrOp::Auipc { rd, imm } => {
+                if rd != 0 {
+                    e.movabs(RAX, instr.pc.wrapping_add(imm));
+                    e.store_reg(RAX, rd);
+                }
+            }
+            IrOp::Jal { rd, imm } => {
+                if rd != 0 {
+                    e.movabs(RAX, next_pc);
+                    e.store_reg(RAX, rd);
+                }
+                let target = instr.pc.wrapping_add(imm as u64);
+                if let Some(t) = target_index(target) {
+                    e.jmp(labels[t]);
+                } else {
+                    let label = exit_for(&mut e, &mut pending_exits, target);
+                    e.jmp(label);
+                }
+            }
+            IrOp::Jalr { rd, rs1, imm } => {
+                // Target first (execute() computes it before
+                // writing rd, so rd == rs1 still works).
+                e.load_reg(RAX, rs1);
+                e.movabs(RCX, imm as u64);
+                e.add_reg(RAX, RCX);
+                e.and_imm(RAX, -2); // clear bit 0
+                e.store_pc_from(RAX);
+                if rd != 0 {
+                    e.movabs(RCX, next_pc);
+                    e.store_reg(RCX, rd);
+                }
+                e.emit_exit(1);
+            }
+            IrOp::Branch {
+                funct3,
+                rs1,
+                rs2,
+                imm,
+            } => {
+                e.load_reg(RAX, rs1);
+                e.load_reg(RCX, rs2);
+                e.cmp_reg(RAX, RCX);
+                let target = instr.pc.wrapping_add(imm as u64);
+                let cc = match funct3 {
+                    0 => 0x84, // BEQ: je
+                    1 => 0x85, // BNE: jne
+                    4 => 0x8c, // BLT: jl
+                    5 => 0x8d, // BGE: jge
+                    6 => 0x82, // BLTU: jb
+                    7 => 0x83, // BGEU: jae
+                    _ => return None,
+                };
+                if let Some(t) = target_index(target) {
+                    e.jcc(cc, labels[t]);
+                } else {
+                    let label = exit_for(&mut e, &mut pending_exits, target);
+                    e.jcc(cc, label);
+                }
+            }
+            IrOp::OpImm {
+                funct3,
+                funct7,
+                rd,
+                rs1,
+                imm,
+            } => {
+                if rd == 0 {
+                    continue;
+                }
+                e.load_reg(RAX, rs1);
+                let shamt = (imm as u64) & 0x3f;
+                match funct3 {
+                    0 => e.add_imm(RAX, imm),         // ADDI
+                    1 => e.shl_imm(RAX, shamt as u8), // SLLI
+                    2 => {
+                        // SLTI: signed compare against imm.
+                        e.movabs(RCX, imm as u64);
+                        e.cmp_reg(RAX, RCX);
+                        e.setcc(0x9c, RAX); // setl
+                    }
+                    3 => {
+                        // SLTIU
+                        e.movabs(RCX, imm as u64);
+                        e.cmp_reg(RAX, RCX);
+                        e.setcc(0x92, RAX); // setb
+                    }
+                    4 => e.xor_imm(RAX, imm), // XORI
+                    5 => {
+                        if funct7 & 0x20 != 0 {
+                            e.sar_imm(RAX, shamt as u8); // SRAI
+                        } else {
+                            e.shr_imm(RAX, shamt as u8); // SRLI
+                        }
+                    }
+                    6 => e.or_imm(RAX, imm),  // ORI
+                    7 => e.and_imm(RAX, imm), // ANDI
+                    _ => return None,
+                }
+                e.store_reg(RAX, rd);
+            }
+            IrOp::OpImmW {
+                funct3,
+                funct7,
+                rd,
+                rs1,
+                imm,
+            } => {
+                if rd == 0 {
+                    continue;
+                }
+                let shamt = (imm as u64) & 0x1f;
+                let shamt6 = (imm as u64) & 0x3f;
+                match funct3 {
+                    0 => {
+                        // ADDIW
+                        e.load_reg32(RAX, rs1);
+                        e.add_imm32(RAX, imm as i32);
+                        e.movsxd(RAX, RAX);
+                    }
+                    1 => {
+                        if funct7 == 0x04 || funct7 == 0x05 {
+                            // SLLI.UW: zero-extended 32-bit rs1,
+                            // 64-bit shift, no sign-extension.
+                            e.load_reg32(RAX, rs1);
+                            e.shl_imm(RAX, shamt6 as u8);
+                        } else {
+                            // SLLIW
+                            e.load_reg32(RAX, rs1);
+                            e.shl_imm32(RAX, shamt as u8);
+                            e.movsxd(RAX, RAX);
+                        }
+                    }
+                    5 => {
+                        e.load_reg32(RAX, rs1);
+                        if funct7 & 0x20 != 0 {
+                            e.sar_imm32(RAX, shamt as u8); // SRAIW
+                        } else {
+                            e.shr_imm32(RAX, shamt as u8); // SRLIW
+                        }
+                        e.movsxd(RAX, RAX);
+                    }
+                    _ => return None,
+                }
+                e.store_reg(RAX, rd);
+            }
+            IrOp::Op {
+                funct3,
+                funct7,
+                rd,
+                rs1,
+                rs2,
+            } => {
+                if rd == 0 {
+                    continue;
+                }
+                e.load_reg(RAX, rs1);
+                e.load_reg(RCX, rs2);
+                match (funct7, funct3) {
+                    (0x00, 0) => e.add_reg(RAX, RCX), // ADD
+                    (0x00, 1) => {
+                        e.and_imm(RCX, 63);
+                        e.shl_cl(RAX); // SLL
+                    }
+                    (0x00, 2) => {
+                        e.cmp_reg(RAX, RCX);
+                        e.setcc(0x9c, RAX); // SLT
+                    }
+                    (0x00, 3) => {
+                        e.cmp_reg(RAX, RCX);
+                        e.setcc(0x92, RAX); // SLTU
+                    }
+                    (0x00, 4) => e.xor_reg(RAX, RCX),
+                    (0x00, 5) => {
+                        e.and_imm(RCX, 63);
+                        e.shr_cl(RAX); // SRL
+                    }
+                    (0x00, 6) => e.or_reg(RAX, RCX),
+                    (0x00, 7) => e.and_reg(RAX, RCX),
+                    (0x20, 0) => e.sub_reg(RAX, RCX), // SUB
+                    (0x20, 5) => {
+                        e.and_imm(RCX, 63);
+                        e.sar_cl(RAX); // SRA
+                    }
+                    (0x01, 0) => e.imul_reg(RAX, RCX), // MUL
+                    (0x01, 1) => {
+                        // MULH: signed x signed, high 64.
+                        e.imul_one(RCX);
+                        e.mov_reg(RAX, RDX); // rdx:rax -> rax = high
+                    }
+                    (0x01, 3) => {
+                        // MULHU: unsigned x unsigned, high 64.
+                        e.mul_one(RCX);
+                        e.mov_reg(RAX, RDX);
+                    }
+                    (0x01, 4) => e.emit_div(&mut labels, true, false)?, // DIV
+                    (0x01, 5) => e.emit_div(&mut labels, false, false)?, // DIVU
+                    (0x01, 6) => e.emit_div(&mut labels, true, true)?,  // REM
+                    (0x01, 7) => e.emit_div(&mut labels, false, true)?, // REMU
+                    _ => return None,
+                }
+                e.store_reg(RAX, rd);
+            }
+            IrOp::OpW {
+                funct3,
+                funct7,
+                rd,
+                rs1,
+                rs2,
+            } => {
+                if rd == 0 {
+                    continue;
+                }
+                e.load_reg32(RAX, rs1);
+                e.load_reg32(RCX, rs2);
+                match (funct7, funct3) {
+                    (0x00, 0) => {
+                        e.add_reg32(RAX, RCX); // ADDW
+                        e.movsxd(RAX, RAX);
+                    }
+                    (0x00, 1) => {
+                        e.and_imm32(RCX, 31);
+                        e.shl_cl32(RAX); // SLLW
+                        e.movsxd(RAX, RAX);
+                    }
+                    (0x00, 5) => {
+                        e.and_imm32(RCX, 31);
+                        e.shr_cl32(RAX); // SRLW
+                        e.movsxd(RAX, RAX);
+                    }
+                    (0x20, 0) => {
+                        e.sub_reg32(RAX, RCX); // SUBW
+                        e.movsxd(RAX, RAX);
+                    }
+                    (0x20, 5) => {
+                        e.and_imm32(RCX, 31);
+                        e.sar_cl32(RAX); // SRAW
+                        e.movsxd(RAX, RAX);
+                    }
+                    (0x01, 0) => {
+                        e.imul_reg32(RAX, RCX); // MULW
+                        e.movsxd(RAX, RAX);
+                    }
+                    // DIVW/DIVUW/REMW/REMUW: like every W-form
+                    // op, the 32-bit result is sign-extended to
+                    // 64 bits — including the unsigned ones
+                    // (riscv-tests divuw test 6: 0x80000000 / 1
+                    // must give 0xFFFFFFFF80000000, not
+                    // 0x0000000080000000). emit_div32 leaves the
+                    // 32-bit result in eax (rax zero-extended),
+                    // so movsxd it here before the store.
+                    (0x01, 4) => {
+                        e.emit_div32(&mut labels, true, false)?; // DIVW
+                        e.movsxd(RAX, RAX);
+                    }
+                    (0x01, 5) => {
+                        e.emit_div32(&mut labels, false, false)?; // DIVUW
+                        e.movsxd(RAX, RAX);
+                    }
+                    (0x01, 6) => {
+                        e.emit_div32(&mut labels, true, true)?; // REMW
+                        e.movsxd(RAX, RAX);
+                    }
+                    (0x01, 7) => {
+                        e.emit_div32(&mut labels, false, true)?; // REMUW
+                        e.movsxd(RAX, RAX);
+                    }
+                    _ => return None,
+                }
+                e.store_reg(RAX, rd);
+            }
+        }
+    }
+    // Fall-through exit: pc = end_pc, reason 0.
+    e.movabs(RAX, ir.end_pc);
+    e.store_pc_from(RAX);
+    e.emit_exit(0);
+    // Out-of-block exits collected above.
+    for (label, target) in pending_exits {
+        e.bind(label);
+        e.movabs(RAX, target);
+        e.store_pc_from(RAX);
+        e.emit_exit(1);
+    }
+    // Budget exits: pc = the instruction that would have
+    // run next, reason 3, retired = r11.
+    for (i, label) in budget_labels.iter().enumerate() {
+        e.bind(*label);
+        e.movabs(RAX, ir.instrs[i].pc);
+        e.store_pc_from(RAX);
+        e.emit_exit(3);
+    }
+    Some(e.finish())
+}
+
+#[cfg(not(all(feature = "jit", target_os = "linux", target_arch = "x86_64")))]
+fn emit_block(_ir: &IrBlock) -> Option<Vec<u8>> {
+    None
+}
+
+/// Byte emitter with label fixups for rel32 jumps.
+#[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+struct Emitter {
+    code: Vec<u8>,
+    labels: Vec<Option<usize>>,
+    fixups: Vec<(usize, usize)>, // (rel32 field offset, label)
+}
+
+#[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+impl Emitter {
+    fn new() -> Self {
+        Self {
+            code: Vec::new(),
+            labels: Vec::new(),
+            fixups: Vec::new(),
+        }
+    }
+
+    fn new_label(&mut self) -> usize {
+        self.labels.push(None);
+        self.labels.len() - 1
+    }
+
+    fn bind(&mut self, label: usize) {
+        self.labels[label] = Some(self.code.len());
+        // Patch any fixups already recorded for this label.
+        let pos = self.code.len();
+        for (field, l) in self.fixups.iter() {
+            if *l == label {
+                let rel = (pos as i64 - (*field as i64 + 4)) as i32;
+                self.code[*field..*field + 4].copy_from_slice(&rel.to_le_bytes());
+            }
+        }
+        self.fixups.retain(|(_, l)| *l != label);
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        // Every label must have been bound by now; unbound
+        // labels would leave a zero rel32, which is a bug —
+        // debug-assert rather than emit wrong code.
+        debug_assert!(self.fixups.is_empty(), "unbound JIT label");
+        std::mem::take(&mut self.code)
+    }
+
+    fn byte(&mut self, b: u8) {
+        self.code.push(b);
+    }
+
+    fn bytes(&mut self, bs: &[u8]) {
+        self.code.extend_from_slice(bs);
+    }
+
+    fn u32(&mut self, v: u32) {
+        self.code.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn u64(&mut self, v: u64) {
+        self.code.extend_from_slice(&v.to_le_bytes());
+    }
+
+    /// REX prefix: W set for 64-bit ops; R extends the reg
+    /// field, B extends the r/m field.
+    fn rex(&mut self, w: bool, reg: u8, rm: u8) {
+        let mut b = 0x40u8;
+        if w {
+            b |= 0x08;
+        }
+        if reg >= 8 {
+            b |= 0x04;
+        }
+        if rm >= 8 {
+            b |= 0x01;
+        }
+        self.byte(b);
+    }
+
+    /// modrm byte: mod=3 (register) or mod=2 (disp32).
+    fn modrm(&mut self, mode: u8, reg: u8, rm: u8) {
+        self.byte((mode << 6) | ((reg & 7) << 3) | (rm & 7));
+    }
+
+    fn ret(&mut self) {
+        self.byte(0xc3);
+    }
+
+    /// mov dst, imm64 (REX.W + B8+rd).
+    fn movabs(&mut self, dst: u8, imm: u64) {
+        self.rex(true, 0, dst);
+        self.byte(0xb8 + (dst & 7));
+        self.u64(imm);
+    }
+
+    /// mov r10, [rdi + 264] — load the call's budget from
+    /// JitState into r10.
+    fn mov_budget_to_r10(&mut self) {
+        // mov r10, [rdi+264]: REX.W+R, 8B, modrm(2, r10, rdi).
+        self.byte(0x4c);
+        self.byte(0x8b);
+        self.modrm(2, R10, RDI);
+        self.u32(264);
+    }
+
+    /// cmp r11, r10.
+    fn cmp_r11_r10(&mut self) {
+        // cmp r/m64, r64 with reg=r10, rm=r11: REX.W+R+B.
+        self.byte(0x4d);
+        self.byte(0x39);
+        self.modrm(3, R10, R11);
+    }
+
+    /// inc r11.
+    fn inc_r11(&mut self) {
+        // inc r11: REX.W+B, FF /0.
+        self.byte(0x49);
+        self.byte(0xff);
+        self.modrm(3, 0, R11);
+    }
+
+    /// Return from the compiled function with
+    /// `(r11 << 8) | reason` in rax: r11 is the dynamic
+    /// retired count. The exit pc must already be stored
+    /// in state.pc by the caller.
+    fn emit_exit(&mut self, reason: u64) {
+        self.mov_reg(RAX, R11);
+        self.shl_imm(RAX, 8);
+        self.or_imm(RAX, reason as i64);
+        self.ret();
+    }
+
+    /// mov dst, src (64-bit, register-register).
+    fn mov_reg(&mut self, dst: u8, src: u8) {
+        self.rex(true, src, dst);
+        self.byte(0x89);
+        self.modrm(3, src, dst);
+    }
+
+    /// mov dst, [rdi + reg*8] (64-bit load from JitState).
+    fn load_reg(&mut self, dst: u8, reg: usize) {
+        self.rex(true, dst, RDI);
+        self.byte(0x8b);
+        self.modrm(2, dst, RDI);
+        self.u32((reg * 8) as u32);
+    }
+
+    /// mov dst32, [rdi + reg*8] (32-bit load, zero-extends).
+    fn load_reg32(&mut self, dst: u8, reg: usize) {
+        self.rex(false, dst, RDI);
+        self.byte(0x8b);
+        self.modrm(2, dst, RDI);
+        self.u32((reg * 8) as u32);
+    }
+
+    /// mov [rdi + reg*8], src (64-bit store to JitState).
+    fn store_reg(&mut self, src: u8, reg: usize) {
+        self.rex(true, src, RDI);
+        self.byte(0x89);
+        self.modrm(2, src, RDI);
+        self.u32((reg * 8) as u32);
+    }
+
+    /// mov [rdi + 256], src — store the exit pc.
+    fn store_pc_from(&mut self, src: u8) {
+        self.rex(true, src, RDI);
+        self.byte(0x89);
+        self.modrm(2, src, RDI);
+        self.u32(256);
+    }
+
+    /// ALU reg,imm with /ext in the 0x83 (imm8) or 0x81
+    /// (imm32) form, 64-bit. `imm` is an i64; the 0x83 form
+    /// is only used when it fits in i8.
+    fn alu_imm(&mut self, ext: u8, dst: u8, imm: i64) {
+        self.rex(true, 0, dst);
+        if (-128..128).contains(&imm) {
+            self.byte(0x83);
+            self.modrm(3, ext, dst);
+            self.byte(imm as u8);
+        } else {
+            self.byte(0x81);
+            self.modrm(3, ext, dst);
+            self.u32(imm as u32);
+        }
+    }
+
+    fn add_imm(&mut self, dst: u8, imm: i64) {
+        self.alu_imm(0, dst, imm);
+    }
+    fn or_imm(&mut self, dst: u8, imm: i64) {
+        self.alu_imm(1, dst, imm);
+    }
+    fn and_imm(&mut self, dst: u8, imm: i64) {
+        self.alu_imm(4, dst, imm);
+    }
+    fn xor_imm(&mut self, dst: u8, imm: i64) {
+        self.alu_imm(6, dst, imm);
+    }
+
+    /// add dst32, imm32 (0x81 /0, 32-bit).
+    fn add_imm32(&mut self, dst: u8, imm: i32) {
+        self.rex(false, 0, dst);
+        self.byte(0x81);
+        self.modrm(3, 0, dst);
+        self.u32(imm as u32);
+    }
+
+    /// and dst32, imm8/imm32.
+    fn and_imm32(&mut self, dst: u8, imm: i32) {
+        if (-128..128).contains(&imm) {
+            self.rex(false, 0, dst);
+            self.byte(0x83);
+            self.modrm(3, 4, dst);
+            self.byte(imm as u8);
+        } else {
+            self.rex(false, 0, dst);
+            self.byte(0x81);
+            self.modrm(3, 4, dst);
+            self.u32(imm as u32);
+        }
+    }
+
+    /// ALU dst,src (64-bit, /r form, reg=src, rm=dst).
+    fn alu_reg(&mut self, opcode: u8, dst: u8, src: u8) {
+        self.rex(true, src, dst);
+        self.byte(opcode);
+        self.modrm(3, src, dst);
+    }
+
+    fn add_reg(&mut self, dst: u8, src: u8) {
+        self.alu_reg(0x01, dst, src);
+    }
+    fn or_reg(&mut self, dst: u8, src: u8) {
+        self.alu_reg(0x09, dst, src);
+    }
+    fn and_reg(&mut self, dst: u8, src: u8) {
+        self.alu_reg(0x21, dst, src);
+    }
+    fn xor_reg(&mut self, dst: u8, src: u8) {
+        self.alu_reg(0x31, dst, src);
+    }
+    fn sub_reg(&mut self, dst: u8, src: u8) {
+        self.alu_reg(0x29, dst, src);
+    }
+
+    /// cmp dst, src (64-bit).
+    fn cmp_reg(&mut self, dst: u8, src: u8) {
+        self.alu_reg(0x39, dst, src);
+    }
+
+    /// 32-bit ALU dst,src.
+    fn alu_reg32(&mut self, opcode: u8, dst: u8, src: u8) {
+        self.rex(false, src, dst);
+        self.byte(opcode);
+        self.modrm(3, src, dst);
+    }
+
+    fn add_reg32(&mut self, dst: u8, src: u8) {
+        self.alu_reg32(0x01, dst, src);
+    }
+    fn sub_reg32(&mut self, dst: u8, src: u8) {
+        self.alu_reg32(0x29, dst, src);
+    }
+
+    /// Shift dst by imm8: 0xC1 /ext ib (64-bit with REX.W).
+    fn shift_imm(&mut self, ext: u8, dst: u8, imm: u8) {
+        self.rex(true, 0, dst);
+        self.byte(0xc1);
+        self.modrm(3, ext, dst);
+        self.byte(imm);
+    }
+
+    fn shl_imm(&mut self, dst: u8, imm: u8) {
+        self.shift_imm(4, dst, imm);
+    }
+    fn shr_imm(&mut self, dst: u8, imm: u8) {
+        self.shift_imm(5, dst, imm);
+    }
+    fn sar_imm(&mut self, dst: u8, imm: u8) {
+        self.shift_imm(7, dst, imm);
+    }
+
+    /// Shift dst32 by imm8 (no REX.W).
+    fn shift_imm32(&mut self, ext: u8, dst: u8, imm: u8) {
+        self.rex(false, 0, dst);
+        self.byte(0xc1);
+        self.modrm(3, ext, dst);
+        self.byte(imm);
+    }
+
+    fn shl_imm32(&mut self, dst: u8, imm: u8) {
+        self.shift_imm32(4, dst, imm);
+    }
+    fn shr_imm32(&mut self, dst: u8, imm: u8) {
+        self.shift_imm32(5, dst, imm);
+    }
+    fn sar_imm32(&mut self, dst: u8, imm: u8) {
+        self.shift_imm32(7, dst, imm);
+    }
+
+    /// Shift dst by CL: 0xD3 /ext (64-bit).
+    fn shift_cl(&mut self, ext: u8, dst: u8) {
+        self.rex(true, 0, dst);
+        self.byte(0xd3);
+        self.modrm(3, ext, dst);
+    }
+
+    fn shl_cl(&mut self, dst: u8) {
+        self.shift_cl(4, dst);
+    }
+    fn shr_cl(&mut self, dst: u8) {
+        self.shift_cl(5, dst);
+    }
+    fn sar_cl(&mut self, dst: u8) {
+        self.shift_cl(7, dst);
+    }
+
+    fn shift_cl32(&mut self, ext: u8, dst: u8) {
+        self.rex(false, 0, dst);
+        self.byte(0xd3);
+        self.modrm(3, ext, dst);
+    }
+
+    fn shl_cl32(&mut self, dst: u8) {
+        self.shift_cl32(4, dst);
+    }
+    fn shr_cl32(&mut self, dst: u8) {
+        self.shift_cl32(5, dst);
+    }
+    fn sar_cl32(&mut self, dst: u8) {
+        self.shift_cl32(7, dst);
+    }
+
+    /// setcc al, then movzx rax, al. `cc` is the 0x9x opcode
+    /// byte (0x9c setl, 0x92 setb).
+    fn setcc(&mut self, cc: u8, dst: u8) {
+        debug_assert_eq!(dst, RAX);
+        self.bytes(&[0x0f, cc, 0xc0]);
+        self.bytes(&[0x48, 0x0f, 0xb6, 0xc0]); // movzx rax, al
+    }
+
+    /// imul dst, src (two-operand, 64-bit).
+    fn imul_reg(&mut self, dst: u8, src: u8) {
+        self.rex(true, dst, src);
+        self.bytes(&[0x0f, 0xaf]);
+        self.modrm(3, dst, src);
+    }
+
+    /// imul dst32, src32.
+    fn imul_reg32(&mut self, dst: u8, src: u8) {
+        self.rex(false, dst, src);
+        self.bytes(&[0x0f, 0xaf]);
+        self.modrm(3, dst, src);
+    }
+
+    /// One-operand imul/mul: F7 /5 (imul) or /4 (mul),
+    /// rdx:rax = rax * src.
+    fn one_op(&mut self, ext: u8, src: u8) {
+        self.rex(true, 0, src);
+        self.byte(0xf7);
+        self.modrm(3, ext, src);
+    }
+
+    fn imul_one(&mut self, src: u8) {
+        self.one_op(5, src);
+    }
+    fn mul_one(&mut self, src: u8) {
+        self.one_op(4, src);
+    }
+
+    /// test src, src (64-bit): 85 /r with reg=src, rm=src.
+    fn test_reg(&mut self, src: u8) {
+        self.rex(true, src, src);
+        self.byte(0x85);
+        self.modrm(3, src, src);
+    }
+
+    /// test src32, src32.
+    fn test_reg32(&mut self, src: u8) {
+        self.rex(false, src, src);
+        self.byte(0x85);
+        self.modrm(3, src, src);
+    }
+
+    /// Conditional jump (0F 8x rel32) to a label.
+    fn jcc(&mut self, cc: u8, label: usize) {
+        self.byte(0x0f);
+        self.byte(cc);
+        let field = self.code.len();
+        self.u32(0);
+        if let Some(pos) = self.labels[label] {
+            let rel = (pos as i64 - (field as i64 + 4)) as i32;
+            self.code[field..field + 4].copy_from_slice(&rel.to_le_bytes());
+        } else {
+            self.fixups.push((field, label));
+        }
+    }
+
+    /// Unconditional jump (E9 rel32) to a label.
+    fn jmp(&mut self, label: usize) {
+        self.byte(0xe9);
+        let field = self.code.len();
+        self.u32(0);
+        if let Some(pos) = self.labels[label] {
+            let rel = (pos as i64 - (field as i64 + 4)) as i32;
+            self.code[field..field + 4].copy_from_slice(&rel.to_le_bytes());
+        } else {
+            self.fixups.push((field, label));
+        }
+    }
+
+    /// movsxd dst64, src32: 48 63 /r.
+    fn movsxd(&mut self, dst: u8, src: u8) {
+        self.rex(true, dst, src);
+        self.byte(0x63);
+        self.modrm(3, dst, src);
+    }
+
+    /// 64-bit DIV/REM with the RISC-V edge cases handled in
+    /// native code (native idiv faults on /0 and on
+    /// INT64_MIN / -1). On entry rax = dividend, rcx =
+    /// divisor. `signed` selects idiv/div; `is_rem` selects
+    /// the remainder (in rdx) over the quotient (in rax).
+    /// `labels` is the emitter's label pool (labels are
+    /// allocated here, so the caller passes it mutably).
+    /// Divisions never exit early (their RISC-V edge cases
+    /// are handled in native code), so no exit code is
+    /// needed here.
+    fn emit_div(&mut self, _labels: &mut Vec<usize>, signed: bool, is_rem: bool) -> Option<()> {
+        let div0 = self.new_label();
+        let done = self.new_label();
+        self.test_reg(RCX);
+        self.jcc(0x84, div0); // je div0
+        if signed {
+            // Overflow: INT64_MIN / -1. Compare rax with
+            // INT64_MIN and rcx with -1 via r8 — NOT r10,
+            // which holds the call's budget (clobbering it
+            // would make the budget check never fire and a
+            // guest self-loop spin forever in native code).
+            self.movabs(R8, i64::MIN as u64);
+            // cmp rax, r8: REX.W+R, 39 /r (reg=r8, rm=rax).
+            self.byte(0x4c);
+            self.byte(0x39);
+            self.modrm(3, R8, RAX);
+            let not_min = self.new_label();
+            self.jcc(0x85, not_min); // jne not_min
+            self.movabs(R8, u64::MAX);
+            self.byte(0x4c);
+            self.byte(0x39);
+            self.modrm(3, R8, RCX);
+            let not_neg1 = self.new_label();
+            self.jcc(0x85, not_neg1); // jne not_neg1
+                                      // Overflow case: DIV -> INT64_MIN (already in
+                                      // rax), REM -> 0.
+            if is_rem {
+                self.movabs(RAX, 0);
+            }
+            self.jmp(done);
+            self.bind(not_neg1);
+            self.bind(not_min);
+            // cqo; idiv rcx
+            self.bytes(&[0x48, 0x99]);
+            self.rex(true, 0, RCX);
+            self.byte(0xf7);
+            self.modrm(3, 7, RCX);
+        } else {
+            // xor edx, edx; div rcx
+            self.bytes(&[0x31, 0xd2]);
+            self.rex(true, 0, RCX);
+            self.byte(0xf7);
+            self.modrm(3, 6, RCX);
+        }
+        if is_rem {
+            self.mov_reg(RAX, RDX);
+        }
+        self.jmp(done);
+        // div0: DIV/DIVU -> -1; REM/REMU -> dividend (rax
+        // is unchanged, so just fall to done).
+        self.bind(div0);
+        if !is_rem {
+            self.movabs(RAX, u64::MAX);
+        }
+        self.bind(done);
+        Some(())
+    }
+
+    /// 32-bit DIVW/REMW with the same edge cases, on i32/u32
+    /// operands in eax/ecx. Result is sign-extended into rax
+    /// by the caller via movsxd — except the div0/overflow
+    /// paths, which set eax directly; the caller's movsxd
+    /// after this call handles both.
+    fn emit_div32(&mut self, _labels: &mut Vec<usize>, signed: bool, is_rem: bool) -> Option<()> {
+        let div0 = self.new_label();
+        let done = self.new_label();
+        self.test_reg32(RCX);
+        self.jcc(0x84, div0); // je div0
+        if signed {
+            // Overflow: INT32_MIN / -1. cmp eax, 0x80000000.
+            self.rex(false, 0, RAX);
+            self.byte(0x81);
+            self.modrm(3, 7, RAX);
+            self.u32(0x8000_0000);
+            let not_min = self.new_label();
+            self.jcc(0x85, not_min);
+            // cmp ecx, -1 (83 /7 ib).
+            self.rex(false, 0, RCX);
+            self.byte(0x83);
+            self.modrm(3, 7, RCX);
+            self.byte(0xff);
+            let not_neg1 = self.new_label();
+            self.jcc(0x85, not_neg1);
+            if is_rem {
+                // REMW overflow -> 0.
+                self.byte(0x31); // xor eax, eax
+                self.byte(0xc0);
+            }
+            // DIVW overflow -> INT32_MIN, already in eax.
+            self.jmp(done);
+            self.bind(not_neg1);
+            self.bind(not_min);
+            self.byte(0x99); // cdq
+            self.rex(false, 0, RCX);
+            self.byte(0xf7);
+            self.modrm(3, 7, RCX); // idiv ecx
+        } else {
+            self.bytes(&[0x31, 0xd2]); // xor edx, edx
+            self.rex(false, 0, RCX);
+            self.byte(0xf7);
+            self.modrm(3, 6, RCX); // div ecx
+        }
+        if is_rem {
+            // mov eax, edx
+            self.byte(0x89);
+            self.modrm(3, RDX, RAX);
+        }
+        self.jmp(done);
+        self.bind(div0);
+        if !is_rem {
+            // DIVW/DIVUW /0 -> -1 (as a 32-bit value).
+            self.byte(0xb8); // mov eax, -1
+            self.u32(u32::MAX);
+        }
+        // REMW/REMUW /0 -> dividend: eax is unchanged.
+        self.bind(done);
+        Some(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decode::{decode, expand_compressed};
+    use crate::mmu::{BlockInfo, Decoded};
+
+    fn dec(word: u32) -> Decoded {
+        // Word 0 is a compressed-lookalike that does not
+        // expand; use it only as an Illegal filler.
+        if word == 0 {
+            return Decoded {
+                instr: crate::decode::Instruction::Illegal(0),
+                raw: 0,
+                len: 4,
+                cached: false,
+            };
+        }
+        let instr = if word & 0x3 != 0x3 {
+            decode(expand_compressed(word as u16).unwrap())
+        } else {
+            decode(word)
+        };
+        Decoded {
+            instr,
+            raw: word,
+            len: if word & 0x3 != 0x3 { 2 } else { 4 },
+            cached: false,
+        }
+    }
+
+    // The native tests below only run where the backend
+    // exists (Linux x86-64, `jit` feature on); elsewhere
+    // the JIT is a no-op fallback and there is no native
+    // code to test.
+    #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+    fn run_ir(words: &[u32], regs: [u64; 32]) -> (JitState, JitExit) {
+        let mut cache = JitCache::new();
+        let mut state = JitState::new(regs, 0x1000);
+        let mut decoded = [dec(0); BLOCK_INSTRS];
+        for (i, w) in words.iter().enumerate() {
+            decoded[i] = dec(*w);
+        }
+        let info = BlockInfo {
+            len: words.len(),
+            ends_control: false,
+            ends_terminator: false,
+            fault: None,
+        };
+        let exit = cache
+            .run_block(&mut state, &decoded, &info, 0x1000, 128)
+            .expect("JIT should run on x86-64 Linux with the jit feature");
+        (state, exit)
+    }
+
+    #[test]
+    #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+    fn jit_addi_loop_counts() {
+        // addi x1, x1, 1; bne x1, x2, -4. With x2 = 5 the
+        // loop runs 5 times, then falls through.
+        let words = [0x0010_8093u32, 0xfe20_9ee3u32];
+        let mut regs = [0u64; 32];
+        regs[2] = 5;
+        let mut cache = JitCache::new();
+        let mut state = JitState::new(regs, 0x1000);
+        // Run the block repeatedly, as the CPU would: each
+        // call retires one block; the branch exits to the
+        // loop head (0x1000) until x1 == 5.
+        let mut calls = 0;
+        loop {
+            let mut decoded = [dec(0); BLOCK_INSTRS];
+            for (i, w) in words.iter().enumerate() {
+                decoded[i] = dec(*w);
+            }
+            let info = BlockInfo {
+                len: words.len(),
+                ends_control: true,
+                ends_terminator: false,
+                fault: None,
+            };
+            let pc = state.pc;
+            let exit = cache
+                .run_block(&mut state, &decoded, &info, pc, 128)
+                .unwrap();
+            calls += 1;
+            state.pc = exit.pc;
+            if exit.completed {
+                break;
+            }
+            assert!(calls < 100, "loop did not terminate");
+        }
+        assert_eq!(state.regs[1], 5);
+        assert_eq!(state.pc, 0x1008);
+        // The native code loops internally: one call runs
+        // the whole 5-iteration loop (10 instructions).
+        assert_eq!(calls, 1);
+        assert_eq!(cache.stats().blocks_run, 1);
+        assert_eq!(cache.stats().instrs_run, 10);
+        assert_eq!(cache.stats().hits, 0);
+    }
+
+    #[test]
+    #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+    fn jit_integer_ops_match_interpreter_semantics() {
+        // A straight-line block exercising ADD/SUB/MUL/DIV/
+        // shifts/SLT/SLTU/XOR/OR/AND and the W forms, with
+        // div-by-zero and INT64_MIN/-1 in the inputs.
+        // x3 = 100, x4 = 7, x5 = 0, x6 = INT64_MIN, x7 = -1
+        // addi x3, x0, 100; addi x4, x0, 7
+        // add x8, x3, x4; sub x9, x3, x4; mul x10, x3, x4
+        // div x11, x3, x4; div x12, x3, x5; rem x13, x3, x5
+        // div x14, x6, x7; rem x15, x6, x7
+        // sll x16, x3, x4; srl x17, x3, x4; sra x18, x6, x4
+        // slt x19, x4, x3; sltu x20, x4, x3
+        // addiw x21, x3, 1; mulw x22, x3, x4; divw x23, x3, x5
+        let words = [
+            0x0640_0193u32, // addi x3, x0, 100
+            0x0070_0213u32, // addi x4, x0, 7
+            0x0041_8433u32, // add x8, x3, x4
+            0x4041_84b3u32, // sub x9, x3, x4
+            0x0241_8533u32, // mul x10, x3, x4
+            0x0241_c5b3u32, // div x11, x3, x4
+            0x0251_c633u32, // div x12, x3, x5 (div by zero)
+            0x0251_e6b3u32, // rem x13, x3, x5 (rem by zero)
+            0x0273_4733u32, // div x14, x6, x7 (INT64_MIN / -1)
+            0x0273_67b3u32, // rem x15, x6, x7
+            0x0041_9833u32, // sll x16, x3, x4
+            0x0041_d8b3u32, // srl x17, x3, x4
+            0x4043_5933u32, // sra x18, x6, x4
+            0x0032_29b3u32, // slt x19, x4, x3
+            0x0032_3a33u32, // sltu x20, x4, x3
+            0x0011_8a9bu32, // addiw x21, x3, 1
+            0x0241_8b33u32, // mulw x22, x3, x4
+            0x0251_cbb3u32, // divw x23, x3, x5 (divw by zero)
+        ];
+        let mut regs = [0u64; 32];
+        regs[6] = i64::MIN as u64;
+        regs[7] = u64::MAX;
+        let (state, exit) = run_ir(&words, regs);
+        assert!(exit.completed);
+        assert_eq!(exit.retired, words.len() as u64);
+        assert_eq!(state.regs[3], 100);
+        assert_eq!(state.regs[8], 107);
+        assert_eq!(state.regs[9], 93);
+        assert_eq!(state.regs[10], 700);
+        assert_eq!(state.regs[11], 14);
+        assert_eq!(state.regs[12], u64::MAX); // div by zero -> -1
+        assert_eq!(state.regs[13], 100); // rem by zero -> dividend
+        assert_eq!(state.regs[14], i64::MIN as u64); // overflow
+        assert_eq!(state.regs[15], 0); // rem overflow -> 0
+        assert_eq!(state.regs[16], 100 << 7);
+        assert_eq!(state.regs[17], 0);
+        assert_eq!(state.regs[18], (i64::MIN >> 7) as u64);
+        assert_eq!(state.regs[19], 1);
+        assert_eq!(state.regs[20], 1);
+        assert_eq!(state.regs[21], 101);
+        assert_eq!(state.regs[22], 700);
+        assert_eq!(state.regs[23], u64::MAX);
+        assert_eq!(state.regs[0], 0);
+    }
+
+    #[test]
+    #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+    fn jit_w_div_sign_extension() {
+        // W-form div/rem: the 32-bit result is sign-extended
+        // to 64 bits, including the unsigned ops. This is
+        // what riscv-tests divuw test 6 checks (0x80000000
+        // / 1 must give 0xFFFFFFFF80000000) and what the
+        // first JIT version got wrong (it left rax
+        // zero-extended, so divw/divuw/remw/remuw all
+        // failed their riscv-tests suites).
+        // x3 = 0x80000000, x4 = 1, x5 = -1, x6 = 2, x7 = -7
+        let words = [
+            0x8000_01b7u32, // lui x3, 0x80000
+            0x0010_0213u32, // addi x4, x0, 1
+            0xfff0_0293u32, // addi x5, x0, -1
+            0x0020_0313u32, // addi x6, x0, 2
+            0xff90_0393u32, // addi x7, x0, -7
+            0x0251_c43bu32, // divw x8, x3, x5 (INT32_MIN / -1)
+            0x0241_d4bbu32, // divuw x9, x3, x4 (0x80000000 / 1)
+            0x0251_d53bu32, // divuw x10, x3, x5 (0x80000000 / 0xFFFFFFFF)
+            0x0263_e5bbu32, // remw x11, x7, x6 (-7 rem 2)
+            0x0261_f63bu32, // remuw x12, x3, x6 (0x80000000 rem 2)
+            0x0241_c6bbu32, // divw x13, x3, x4 (0x80000000 / 1)
+            0x0251_e73bu32, // remw x14, x3, x5 (INT32_MIN rem -1)
+            0x0201_c7bbu32, // divw x15, x3, x0 (divw by zero)
+            0x0201_d83bu32, // divuw x16, x3, x0 (divuw by zero)
+            0x0203_e8bbu32, // remw x17, x7, x0 (remw by zero)
+            0x0201_f93bu32, // remuw x18, x3, x0 (remuw by zero)
+        ];
+        let (state, exit) = run_ir(&words, [0u64; 32]);
+        assert!(exit.completed);
+        assert_eq!(exit.retired, words.len() as u64);
+        assert_eq!(state.regs[8], 0xffff_ffff_8000_0000); // divw overflow
+        assert_eq!(state.regs[9], 0xffff_ffff_8000_0000); // divuw high bit
+        assert_eq!(state.regs[10], 0);
+        assert_eq!(state.regs[11], u64::MAX); // remw -1
+        assert_eq!(state.regs[12], 0);
+        assert_eq!(state.regs[13], 0xffff_ffff_8000_0000); // divw high bit
+        assert_eq!(state.regs[14], 0); // remw overflow -> 0
+        assert_eq!(state.regs[15], u64::MAX); // divw /0 -> -1
+        assert_eq!(state.regs[16], u64::MAX); // divuw /0 -> 0xFFFFFFFF, sign-extended
+        assert_eq!(state.regs[17], (-7i64) as u64); // remw /0 -> dividend
+        assert_eq!(state.regs[18], 0xffff_ffff_8000_0000); // remuw /0 -> dividend
+    }
+
+    #[test]
+    #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+    fn jit_stale_code_never_runs() {
+        // Compile a block, then change one instruction word
+        // (as a code write would) and run again: the cache
+        // must recompile, not run the old native code.
+        let words = [0x0010_8093u32]; // addi x1, x1, 1
+        let mut cache = JitCache::new();
+        let mut decoded = [dec(0); BLOCK_INSTRS];
+        decoded[0] = dec(words[0]);
+        let info = BlockInfo {
+            len: 1,
+            ends_control: false,
+            ends_terminator: false,
+            fault: None,
+        };
+        let mut state = JitState::new([0u64; 32], 0x1000);
+        let exit = cache
+            .run_block(&mut state, &decoded, &info, 0x1000, 128)
+            .unwrap();
+        assert_eq!(state.regs[1], 1);
+        assert!(exit.completed);
+        // Rewrite the block to addi x1, x1, 5.
+        let words2 = [0x0050_8093u32];
+        let mut decoded2 = [dec(0); BLOCK_INSTRS];
+        decoded2[0] = dec(words2[0]);
+        let mut state2 = JitState::new([0u64; 32], 0x1000);
+        let exit2 = cache
+            .run_block(&mut state2, &decoded2, &info, 0x1000, 128)
+            .unwrap();
+        assert!(exit2.completed);
+        assert_eq!(state2.regs[1], 5);
+        assert_eq!(cache.stats().compiled, 2);
+    }
+
+    #[test]
+    fn jit_unavailable_without_backend_is_a_fallback() {
+        // On a host without the native backend, run_block
+        // returns None. On this host it runs; the test just
+        // documents the contract either way.
+        let words = [0x0010_8093u32];
+        let mut decoded = [dec(0); BLOCK_INSTRS];
+        decoded[0] = dec(words[0]);
+        let info = BlockInfo {
+            len: 1,
+            ends_control: false,
+            ends_terminator: false,
+            fault: None,
+        };
+        let mut cache = JitCache::new();
+        let mut state = JitState::new([0u64; 32], 0x1000);
+        let _ = cache.run_block(&mut state, &decoded, &info, 0x1000, 128);
+    }
+}

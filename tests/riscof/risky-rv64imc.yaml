@@ -1,0 +1,54 @@
+# RISCOF DUT ISA specification for risky (riscv-config format).
+#
+# RV64IMC plus the extensions risky implements as of Stage 2
+# (Tier 1 + Stage 6): Zba, Zbb, Zbs, Zicond, Zicsr, Zifencei,
+# Zicbom, Zicbop, Zicboz, Zfhmin, Zfa, Zacas, Zabha, Sstc, Svnapot,
+# Svpbmt, Svinval, Zawrs, Sscofpmf (cheap part), Sscounterenw,
+# Ssccptr, Sstvecd, Svade, Zihpm (non-counting), Zimop, Zcmop,
+# Zcb, Supm, Ssnpm, Sv48 (opt-in, default Sv39). Not implemented
+# and therefore not listed: V, H, Zbc, Zbkb, Zbkx, Zknh, full Zfh,
+# Zkt (hardware timing property). See crates/rv-core/src/versions.rs
+# for the single source of truth — if this file disagrees with it,
+# versions.rs wins.
+#
+# misa reset value: MXL=2 | A | B | C | D | F | I | M | S | U
+# = 0x800000000014112f (the B bit was added in Stage 2; the DTB
+# claims the B extensions, so misa must too).
+#
+# Note on validation: the riscv-config bundled with the installed
+# RISCOF predates several of these extensions (Sstc, Svpbmt,
+# Svinval, Sscounterenw, Ssccptr, Sstvecd, Svade, Supm, Ssnpm,
+# Zfhmin, Zawrs, and the misa B bit), so `check_isa_specs` rejects
+# the ISA string and the misa reset value. The string below is
+# kept accurate (canonical ordering: single letters, then Z by
+# second letter, then S alphabetical) for a current riscv-config
+# rather than trimmed to fit the old checker. Privileged spec is
+# 1.12 core with selected 1.13 features — see versions.rs.
+hart_ids: [0]
+hart0:
+  ISA: RV64IMAFDCSU_Zicbom_Zicbop_Zicboz_Zicond_Zicsr_Zifencei_Zihpm_Zimop_Zabha_Zacas_Zawrs_Zfa_Zfhmin_Zcb_Zcmop_Zba_Zbb_Zbs_Ssccptr_Sscofpmf_Sscounterenw_Sstc_Sstvecd_Ssnpm_Supm_Svade_Svnapot_Svpbmt_Svinval
+  physical_addr_sz: 56
+  User_Spec_Version: '2.2'
+  supported_xlen: [64]
+  misa:
+    reset-val: 0x800000000014112f
+    rv64:
+      accessible: true
+      mxl:
+        implemented: true
+        type:
+          warl:
+            dependency_fields: []
+            legal:
+              - mxl[1:0] in [0x2]
+            wr_illegal:
+              - Unchanged
+      extensions:
+        implemented: true
+        type:
+          warl:
+            dependency_fields: []
+            legal:
+              - extensions[25:0] bitmask [0x14112f, 0x0000000]
+            wr_illegal:
+              - Unchanged

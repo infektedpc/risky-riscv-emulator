@@ -327,6 +327,9 @@ impl Loaded {
                     // The GUI never arms a snapshot checkpoint, so
                     // this cannot happen; treat it as still running.
                     SystemOutcome::Snapshotted => None,
+                    // The GUI never arms a tohost watchpoint either;
+                    // treat it the same way.
+                    SystemOutcome::Tohost(_) => None,
                 }
             }
         }

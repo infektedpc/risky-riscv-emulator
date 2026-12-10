@@ -4427,7 +4427,6 @@ name = "rv-linux-user"
 version = "0.1.0"
 dependencies = [
  "rv-core",
- "rv-devices",
 ]
 
 [[package]]

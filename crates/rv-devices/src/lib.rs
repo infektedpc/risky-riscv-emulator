@@ -11,7 +11,14 @@
 //! * Simple framebuffer at 0x4000_0000 (regs) / 0x4001_0000 (pixels)
 //!   ([`fb`])
 //! * virtio-MMIO slots at 0x1000_1000 (blk), 0x1000_2000 (gpu),
-//!   0x1000_3000 (input) ([`virtio`])
+//!   0x1000_3000 (input), 0x1000_4000 (net), 0x1000_5000 (rng)
+//!   ([`virtio`])
+//! * PCI host bridge (ECAM 0x3000_0000, PIO 0x0300_0000, high
+//!   MMIO 0x4_0000_0000) with virtio-pci net (bus 0 dev 1, PLIC
+//!   IRQ 32) and virtio-pci blk (bus 0 dev 2, PLIC IRQ 33)
+//!   ([`pci`]) — see that module for the QEMU `virt` address
+//!   map and the MSI-delivery limitation (no IMSIC, so MSI is
+//!   delivered via the PLIC line).
 //!
 //! [`bus::SystemBus`] composes them into the physical bus
 //! (implementing [`rv_core::MemoryBus`]) that the CPU's
@@ -25,6 +32,7 @@ pub mod clint;
 pub mod dtb;
 pub mod fb;
 pub mod gdb;
+pub mod pci;
 pub mod plic;
 pub mod sbi;
 pub mod snapshot;
@@ -36,7 +44,11 @@ pub use bus::{HartState, SharedBus};
 pub use clint::Clint;
 pub use fb::{FbFormat, Framebuffer};
 pub use gdb::{GdbServer, GdbTarget, GDB_REG_COUNT, GDB_REG_FCSR, GDB_REG_PC};
-pub use plic::Plic;
+pub use pci::{
+    PciHost, PCI_ECAM_BASE, PCI_ECAM_SIZE, PCI_IRQ_BLK, PCI_IRQ_NET, PCI_MMIO64_BASE,
+    PCI_MMIO64_SIZE, PCI_PIO_BASE, PCI_PIO_SIZE,
+};
+pub use plic::{Plic, PLIC_NUM_SOURCES};
 pub use sbi::{handle_sbi, SystemCpu};
 pub use snapshot::{SnapshotError, SnapshotHeader};
 pub use system::{
@@ -66,7 +78,10 @@ pub const FB_MAX_PIXELS: usize = 1920 * 1080;
 pub const FB_PIXEL_END: u64 = FB_PIXEL_BASE + (FB_MAX_PIXELS * 4) as u64;
 /// Virtio-MMIO slot 0 base address.
 pub const VIRTIO_BASE: u64 = 0x1000_1000;
-/// Virtio-MMIO slot size (0x1000 per slot, 4 slots).
+/// Virtio-MMIO slot size (0x1000 per slot).
 pub const VIRTIO_SLOT_SIZE: u64 = 0x1000;
+/// Virtio-MMIO slot count: 0 = blk, 1 = gpu, 2 = input,
+/// 3 = net, 4 = rng.
+pub const VIRTIO_SLOT_COUNT: usize = 5;
 /// Where the generated DTB is placed: 1 MiB below the top of RAM.
 pub const DTB_OFFSET_FROM_TOP: u64 = 1024 * 1024;

@@ -18,8 +18,8 @@
 //! they translate under Sv39 like any other guest access.
 
 use rv_core::{
-    Cpu, MemoryBus, PrivilegeMode, Sv39Memory, CSR_MSTATUS, MIP_STIP, MSTATUS_MPP_MASK,
-    MSTATUS_MPP_SHIFT,
+    Cpu, MemoryBus, PrivilegeMode, Sv39Memory, CSR_MSTATUS, CSR_STIMECMP, MIP_STIP,
+    MSTATUS_MPP_MASK, MSTATUS_MPP_SHIFT,
 };
 
 use crate::bus::{HartState, SharedBus};
@@ -117,8 +117,9 @@ pub fn handle_sbi(cpu: &mut SystemCpu) -> bool {
                     let len = cpu.reg(11) as usize;
                     // Pop the bytes first (no bus guard is held
                     // across the guest-memory write below).
-                    let input: Vec<u8> =
-                        (0..len).filter_map(|_| cpu.bus.inner().uart_pop_input()).collect();
+                    let input: Vec<u8> = (0..len)
+                        .filter_map(|_| cpu.bus.inner().uart_pop_input())
+                        .collect();
                     let mut n = 0usize;
                     for (i, b) in input.iter().enumerate() {
                         if cpu.bus.write_u8(addr.wrapping_add(i as u64), *b).is_ok() {
@@ -156,6 +157,10 @@ pub fn handle_sbi(cpu: &mut SystemCpu) -> bool {
                 let v = cpu.reg(10);
                 let hart = cpu.hart_id;
                 cpu.bus.inner().clint().set_mtimecmp(hart, v);
+                // Sstc alignment: keep stimecmp on the same
+                // deadline, so a guest that reads stimecmp (or
+                // relies on the derived STIP) sees the SBI timer.
+                cpu.csrs.write(CSR_STIMECMP, v);
                 cpu.set_interrupt_pending(MIP_STIP, false);
                 cpu.set_reg(10, 0);
                 cpu.set_reg(11, 0);
@@ -394,8 +399,14 @@ mod tests {
         sbi_call(&mut cpu, SBI_DBCN, 1, RAM_BASE + 0x2000, 4);
         assert!(handle_sbi(&mut cpu));
         assert_eq!(cpu.reg(10), 2); // only 2 bytes waited
-        assert_eq!(cpu.bus.inner().ram_snapshot(RAM_BASE + 0x2000, 1).unwrap()[0], b'a');
-        assert_eq!(cpu.bus.inner().ram_snapshot(RAM_BASE + 0x2001, 1).unwrap()[0], b'b');
+        assert_eq!(
+            cpu.bus.inner().ram_snapshot(RAM_BASE + 0x2000, 1).unwrap()[0],
+            b'a'
+        );
+        assert_eq!(
+            cpu.bus.inner().ram_snapshot(RAM_BASE + 0x2001, 1).unwrap()[0],
+            b'b'
+        );
     }
 
     #[test]

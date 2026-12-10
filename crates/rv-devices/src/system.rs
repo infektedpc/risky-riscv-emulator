@@ -67,18 +67,21 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rv_core::{
-    Cpu, CsrFile, MemoryBus, PrivilegeMode, PteWalk, StepOutcome, Sv39Memory, TrapKind, CSR_FCSR,
-    CSR_MIP, CSR_MISA, CSR_MSTATUS, CSR_MTVEC, CSR_SATP, MIP_MEIP, MIP_MSIP, MIP_MTIP, MIP_SEIP,
-    MIP_SSIP, MIP_STIP, MSTATUS_MXR, MSTATUS_SUM,
+    pmp_entries_from_csrs, Cpu, CsrFile, MemoryBus, PrivilegeMode, PteWalk, StepOutcome,
+    Sv39Memory, TrapKind, CSR_FCSR, CSR_MIP, CSR_MISA, CSR_MSTATUS, CSR_MTVEC, CSR_SATP, MIP_MEIP,
+    MIP_MSIP, MIP_MTIP, MIP_SEIP, MIP_SSIP, MIP_STIP, MSTATUS_MXR, MSTATUS_SUM,
 };
 
 use crate::bus::{HartState, SharedBus};
-use crate::gdb::{GdbServer, GdbTarget, GDB_REG_COUNT, GDB_REG_FCSR, GDB_REG_PC};
+use crate::gdb::{
+    GdbServer, GdbTarget, CSR_REGS, GDB_REG_COUNT, GDB_REG_CSR_BASE, GDB_REG_FCSR, GDB_REG_PC,
+};
 use crate::sbi::SystemCpu;
 use crate::snapshot::{
-    CpuSnapshot, GpuSnapshot, InputSnapshot, Snapshot, SnapshotError, VirtioSlotSnapshot,
+    restore_virtio_slot, virtio_slot_snapshot, CpuSnapshot, Snapshot, SnapshotError,
 };
 use crate::{DTB_OFFSET_FROM_TOP, RAM_BASE, RAM_SIZE_DEFAULT};
+use rv_core::{Watchpoint, WatchpointHit};
 
 /// Where a flat kernel Image loads (RAM_BASE + 0x200000).
 pub const KERNEL_FLAT_LOAD: u64 = RAM_BASE + 0x200_000;
@@ -254,6 +257,12 @@ pub enum SystemOutcome {
     /// The guest halted (EBREAK with a0 = 0xdead): the value is a1,
     /// the guest exit code.
     Halted(i64),
+    /// The guest wrote a nonzero value to the armed tohost address
+    /// (see [`SystemEmulator::set_tohost`]): the value is the raw
+    /// `tohost` word. riscv-tests writes 1 for pass and
+    /// `(test_number << 1) | 1` for a failure, so the CLI decodes
+    /// it into pass / failing-test-number.
+    Tohost(u64),
     /// The step budget ran out.
     MaxSteps,
     /// The run saved a snapshot at the `--snapshot-at` checkpoint
@@ -295,6 +304,17 @@ pub struct PerfStats {
     /// Full page-table walks actually done (a TLB hit counts in
     /// `translate_calls` but not here).
     pub translate_walks: u64,
+    /// JIT (Stage 9): blocks compiled so far.
+    pub jit_compiled: u64,
+    /// JIT cache hits (a compiled block was reused).
+    pub jit_hits: u64,
+    /// JIT blocks executed natively.
+    pub jit_blocks_run: u64,
+    /// Guest instructions executed natively by the JIT.
+    pub jit_instrs_run: u64,
+    /// Blocks the JIT declined (not IR-lowerable, or no
+    /// native backend) — run by the interpreter.
+    pub jit_fallbacks: u64,
 }
 
 /// Options for [`SystemEmulator::run`].
@@ -371,7 +391,14 @@ impl HartShared {
 /// a1 = the opaque value the caller passed (the DTB address, for a
 /// kernel boot). Its cycle counter is set to the current `mtime`
 /// so `time` == `mtime` holds from its first step.
-fn apply_start(cpu: &mut SystemCpu, hart: usize, start_addr: u64, opaque: u64, mtime: u64, ram_size: u64) {
+fn apply_start(
+    cpu: &mut SystemCpu,
+    hart: usize,
+    start_addr: u64,
+    opaque: u64,
+    mtime: u64,
+    ram_size: u64,
+) {
     cpu.regs = [0; 32];
     cpu.fregs = [0; 32];
     cpu.pc = start_addr;
@@ -380,6 +407,11 @@ fn apply_start(cpu: &mut SystemCpu, hart: usize, start_addr: u64, opaque: u64, m
     cpu.csrs = CsrFile::new();
     cpu.csrs.raw_write(CSR_MISA, MISA_RESET);
     cpu.csrs.apply_handoff_delegation();
+    // PMP (Stage 8): this handoff enters S-mode, and with PMP
+    // present an S/U access with no matching entry faults — so
+    // the firmware grant (one unlocked NAPOT RWX entry over
+    // all memory) goes in before the hart starts, like OpenSBI.
+    cpu.csrs.apply_firmware_pmp();
     cpu.cycles = mtime;
     cpu.instret = 0;
     cpu.halted = false;
@@ -395,9 +427,9 @@ fn apply_start(cpu: &mut SystemCpu, hart: usize, start_addr: u64, opaque: u64, m
 /// [`crate::bus::SharedBus`]).
 fn step_one(cpu: &mut SystemCpu, bus: &SharedBus) -> StepOutcome {
     let outcome = cpu.step();
-    // The step may have retired a whole block (up to BLOCK_MAX
-    // instructions); advance the shared clock by the block count,
-    // not by 1, so `mtime` stays exact.
+    // The step may have retired a whole chain of blocks (up to
+    // CHAIN_MAX instructions, Stage 6); advance the shared clock
+    // by the block count, not by 1, so `mtime` stays exact.
     bus.note_steps(cpu.hart_id, cpu.retired_this_step);
     outcome
 }
@@ -407,7 +439,9 @@ fn step_one(cpu: &mut SystemCpu, bus: &SharedBus) -> StepOutcome {
 /// runners so the two modes cannot drift apart. The Ecall arm is
 /// the SBI dispatch (a delegated ECALL already went to the
 /// S-mode handler and is not SBI); the Ebreak arm is the proven
-/// core's 0xdead halt convention; the Interrupt arm forwards a
+/// core's 0xdead halt convention (unless the guest installed its
+/// own mtvec, in which case the breakpoint belongs to its handler);
+/// the Interrupt arm forwards a
 /// machine interrupt taken to address 0 (no M handler installed)
 /// to its S-level bit and MRETs, exactly as the old sequential
 /// loop did.
@@ -444,6 +478,23 @@ fn handle_step_outcome(
             if cpu.privilege != PrivilegeMode::Machine {
                 return None;
             }
+            // A guest that installed its own M-mode trap handler
+            // (mtvec base != 0) owns the ECALL: take_trap already
+            // delivered it to that handler, and the next step runs
+            // it. The runner must NOT intercept it as SBI — that
+            // is what riscv-tests found (Stage 2): the tests run
+            // bare-metal in M-mode with their own mtvec, and their
+            // RVTEST_PASS ecall (a7=93) was swallowed by the SBI
+            // dispatch, which answered SBI_ERR_NOT_SUPPORTED and
+            // returned past the ecall, so the test's handler never
+            // ran and every test "failed" with tohost 1337
+            // (unhandled exception). SBI dispatch only applies
+            // when no guest M handler exists (mtvec base == 0),
+            // which is the Linux/RustOS boot shape: the kernel
+            // runs in S-mode and risky itself is the firmware.
+            if cpu.csrs.raw(CSR_MTVEC) & !0x3 != 0 {
+                return None;
+            }
             match kind {
                 TrapKind::EcallS | TrapKind::EcallU => {
                     if crate::sbi::handle_sbi(cpu) {
@@ -463,9 +514,20 @@ fn handle_step_outcome(
         }
         StepOutcome::Ebreak => {
             // The proven core's halt convention: a0 = 0xdead,
-            // exit code in a1.
+            // exit code in a1 — but only when no guest M-mode
+            // handler is installed. A guest that installed its
+            // own mtvec owns the breakpoint: take_trap already
+            // delivered it to that handler, and the next step
+            // runs it (Stage 2: riscv-tests rv64mi/si-p-sbreak
+            // use EBREAK as a breakpoint to test, not as a
+            // halt; intercepting it here failed both tests).
+            // The 0xdead check still applies first: a guest
+            // with a handler that halts with a0 = 0xdead
+            // still halts.
             if cpu.reg(10) == 0xdead {
                 Some(SystemOutcome::Halted(cpu.reg(11) as i64))
+            } else if cpu.csrs.raw(CSR_MTVEC) & !0x3 != 0 {
+                None
             } else {
                 Some(SystemOutcome::Failed(
                     "EBREAK (not the 0xdead halt convention)".to_string(),
@@ -497,11 +559,7 @@ fn handle_step_outcome(
 /// a trap WAS taken (mepc/MPP hold the interrupted code); the
 /// proactive [`forward_machine_interrupt`] must NOT mret, because
 /// no trap was taken there.
-fn forward_taken_machine_interrupt(
-    cpu: &mut SystemCpu,
-    shared: &HartShared,
-    cause: u64,
-) -> bool {
+fn forward_taken_machine_interrupt(cpu: &mut SystemCpu, shared: &HartShared, cause: u64) -> bool {
     let hart = cpu.hart_id;
     match cause {
         7 => {
@@ -794,12 +852,20 @@ pub struct SystemEmulator {
     /// Default false — single-threaded stays the default until
     /// the threaded path proves itself faster AND correct.
     parallel: bool,
+    /// JIT enabled (Stage 9, `--jit`): off by default.
+    jit: bool,
     /// Snapshot checkpoint: (retired instructions, file path).
     /// When the sequential run's step count reaches `at`, the
     /// run saves a snapshot to the path and stops with
     /// [`SystemOutcome::Snapshotted`]. Sequential mode only (see
     /// [`SystemEmulator::run`]).
     snapshot_checkpoint: Option<(u64, String)>,
+    /// tohost address for riscv-tests style guests (see
+    /// [`Self::set_tohost`]): when armed, the sequential runner
+    /// polls this RAM word after every hart step and stops with
+    /// [`SystemOutcome::Tohost`] as soon as it becomes nonzero.
+    /// `None` (the default) means no polling at all.
+    tohost_addr: Option<u64>,
     /// Path the virtio-blk disk image was loaded from, if any —
     /// recorded in snapshots so a restore can demand the same
     /// disk (see [`crate::snapshot`]).
@@ -840,7 +906,9 @@ impl SystemEmulator {
             dtb_addr: None,
             shared,
             parallel: false,
+            jit: false,
             snapshot_checkpoint: None,
+            tohost_addr: None,
             disk_path: None,
             last_plic_gen: u64::MAX,
         }
@@ -881,6 +949,19 @@ impl SystemEmulator {
         self.parallel = parallel;
     }
 
+    /// Enable or disable the JIT (Stage 9, `--jit`): off by
+    /// default. Takes effect in the next `run()`; single-
+    /// stepping (`step_hart`) and tracing never use the JIT
+    /// because blocks are off there anyway.
+    pub fn set_jit(&mut self, jit: bool) {
+        self.jit = jit;
+    }
+
+    /// Is the JIT enabled?
+    pub fn is_jit(&self) -> bool {
+        self.jit
+    }
+
     /// Is parallel mode enabled?
     pub fn is_parallel(&self) -> bool {
         self.parallel
@@ -906,6 +987,12 @@ impl SystemEmulator {
             let (calls, walks) = cpu.bus.translate_stats();
             s.translate_calls += calls;
             s.translate_walks += walks;
+            let js = cpu.jit_cache.stats();
+            s.jit_compiled += js.compiled;
+            s.jit_hits += js.hits;
+            s.jit_blocks_run += js.blocks_run;
+            s.jit_instrs_run += js.instrs_run;
+            s.jit_fallbacks += js.fallbacks;
         }
         s
     }
@@ -941,7 +1028,11 @@ impl SystemEmulator {
             }
             if seg.mem_size > seg.file_size {
                 let bss_addr = seg.paddr + seg.file_size;
-                if !self.shared.bus.zero_ram(bss_addr, seg.mem_size - seg.file_size) {
+                if !self
+                    .shared
+                    .bus
+                    .zero_ram(bss_addr, seg.mem_size - seg.file_size)
+                {
                     return Err(LoadError::SegmentOutOfRam);
                 }
             }
@@ -1060,6 +1151,11 @@ impl SystemEmulator {
                                         // Like OpenSBI, delegate to S the exceptions S-mode can handle
                                         // and the supervisor interrupts.
         self.cpu.csrs.apply_handoff_delegation();
+        // PMP (Stage 8): grant S/U access to all memory before
+        // entering S-mode (see apply_start above) — without it
+        // the kernel's first S-mode access would fault, since
+        // PMP denies S/U accesses with no matching entry.
+        self.cpu.csrs.apply_firmware_pmp();
         self.cpu.privilege = PrivilegeMode::Supervisor;
         self.dtb_addr = Some(dtb_addr);
         Ok(info)
@@ -1077,6 +1173,17 @@ impl SystemEmulator {
         self.cpu.reservation = None;
         self.cpu.csrs = CsrFile::new();
         self.cpu.csrs.raw_write(CSR_MISA, MISA_RESET);
+        // PMP (Stage 8): this emulator IS the M-mode firmware,
+        // and a reset hart starts from the firmware state — so
+        // the firmware PMP grant goes in here, not only at the
+        // kernel handoff. Without it, any payload that drops
+        // itself to S-mode (the hello demo does exactly that:
+        // it writes mstatus and mrets to S-mode before its
+        // first SBI call) would fault on its first S-mode
+        // fetch, because an all-OFF PMP denies S/U. A payload
+        // that wants a tighter PMP can rewrite pmpcfg0 from
+        // M-mode; the grant is unlocked, so nothing is pinned.
+        self.cpu.csrs.apply_firmware_pmp();
         self.cpu.cycles = 0;
         self.cpu.instret = 0;
         self.cpu.halted = false;
@@ -1090,6 +1197,7 @@ impl SystemEmulator {
             cpu.reservation = None;
             cpu.csrs = CsrFile::new();
             cpu.csrs.raw_write(CSR_MISA, MISA_RESET);
+            cpu.csrs.apply_firmware_pmp();
             cpu.cycles = 0;
             cpu.instret = 0;
             cpu.halted = false;
@@ -1164,6 +1272,37 @@ impl SystemEmulator {
         self.snapshot_checkpoint = Some((at, path));
     }
 
+    /// Arm the tohost poll for riscv-tests style guests: `addr`
+    /// is the physical address of the guest's `tohost` word (an
+    /// 8-byte RAM location the guest writes once it finishes).
+    /// riscv-tests writes 1 for pass and `(test_number << 1) | 1`
+    /// for a failure, then spins; the sequential runner polls
+    /// this word after every hart step and stops with
+    /// [`SystemOutcome::Tohost`] as soon as it is nonzero. The
+    /// address must lie in RAM (an 8-byte word must fit), else an
+    /// error is returned and nothing is armed. Sequential mode
+    /// only — a parallel run with tohost armed fails immediately
+    /// (see [`SystemEmulator::run`]), like snapshots. When
+    /// nothing is armed the runner does no extra work at all, so
+    /// ordinary boots pay nothing for this.
+    pub fn set_tohost(&mut self, addr: u64) -> Result<(), String> {
+        let (lo, hi) = self.shared.bus.ram_range();
+        if addr < lo || addr.checked_add(8).is_none_or(|end| end > hi) {
+            return Err(format!(
+                "--tohost address {addr:#x} is outside RAM ({lo:#x}..{hi:#x})"
+            ));
+        }
+        self.tohost_addr = Some(addr);
+        Ok(())
+    }
+
+    /// A plain snapshot of a RAM range after a run (the CLI's
+    /// `--sig-dump`: the RISCOF/ACT signature region). Returns
+    /// `None` if any part lies outside RAM.
+    pub fn ram_snapshot(&self, addr: u64, len: usize) -> Option<Vec<u8>> {
+        self.shared.bus.ram_snapshot(addr, len)
+    }
+
     /// Record the path the virtio-blk disk image was loaded from,
     /// so snapshots name the disk they need on restore.
     pub fn set_disk_path(&mut self, path: String) {
@@ -1197,6 +1336,13 @@ impl SystemEmulator {
                 halted: cpu.halted,
                 wfi: cpu.wfi,
                 decode_calls: cpu.decode_calls,
+                vregs: cpu.vec.regs,
+                vstart: cpu.vec.vstart,
+                vl: cpu.vec.vl,
+                vtype: cpu.vec.vtype,
+                vxsat: cpu.vec.vxsat,
+                vxrm: cpu.vec.vxrm,
+                virt: cpu.virt,
             })
             .collect();
         let mut snap = Snapshot {
@@ -1235,7 +1381,7 @@ impl SystemEmulator {
             uart_divisor_latch: 0,
             uart_input: Vec::new(),
             uart_output: Vec::new(),
-            plic_priorities: [0; 32],
+            plic_priorities: [0; 96],
             plic_pending: 0,
             plic_enable: Vec::new(),
             plic_threshold: Vec::new(),
@@ -1246,6 +1392,7 @@ impl SystemEmulator {
             fb_enabled: false,
             fb_pixels: Vec::new(),
             virtio: Vec::new(),
+            pci: Vec::new(),
         };
         bus.with_devices(|d| {
             snap.disk_capacity_sectors = d.virtio[0]
@@ -1270,40 +1417,8 @@ impl SystemEmulator {
             snap.fb_format = d.fb.format;
             snap.fb_enabled = d.fb.enabled;
             snap.fb_pixels = d.fb.pixels.clone();
-            snap.virtio = d
-                .virtio
-                .iter()
-                .map(|slot| VirtioSlotSnapshot {
-                    kind: slot.kind,
-                    device_id: slot.device_id,
-                    legacy: slot.legacy,
-                    guest_page_shift: slot.guest_page_shift,
-                    guest_page_size: slot.guest_page_size,
-                    features: slot.features,
-                    driver_features: slot.driver_features,
-                    feature_sel: slot.feature_sel,
-                    driver_feature_sel: slot.driver_feature_sel,
-                    queue_sel: slot.queue_sel,
-                    queues: slot.queues.clone(),
-                    status: slot.status,
-                    interrupt_status: slot.interrupt_status,
-                    config_gen: slot.config_gen,
-                    blk_capacity: slot.blk.as_ref().map(|b| b.capacity_sectors),
-                    gpu: slot.gpu.as_ref().map(|g| GpuSnapshot {
-                        resources: g.resources.clone(),
-                        scanout_resource: g.scanout_resource,
-                        scanout_width: g.scanout_width,
-                        scanout_height: g.scanout_height,
-                        scanout_pixels: g.scanout_pixels.clone(),
-                        has_scanout: g.has_scanout,
-                    }),
-                    input: slot.input.as_ref().map(|i| InputSnapshot {
-                        select: i.select,
-                        subsel: i.subsel,
-                        pending: i.pending.clone(),
-                    }),
-                })
-                .collect();
+            snap.virtio = d.virtio.iter().map(virtio_slot_snapshot).collect();
+            snap.pci = d.pci.snapshot();
         });
         crate::snapshot::encode(&snap)
     }
@@ -1419,39 +1534,14 @@ impl SystemEmulator {
             d.fb.enabled = snap.fb_enabled;
             d.fb.pixels = snap.fb_pixels.clone();
             for (slot, saved) in d.virtio.iter_mut().zip(snap.virtio.iter()) {
-                slot.device_id = saved.device_id;
-                slot.legacy = saved.legacy;
-                slot.guest_page_shift = saved.guest_page_shift;
-                slot.guest_page_size = saved.guest_page_size;
-                slot.features = saved.features;
-                slot.driver_features = saved.driver_features;
-                slot.feature_sel = saved.feature_sel;
-                slot.driver_feature_sel = saved.driver_feature_sel;
-                slot.queue_sel = saved.queue_sel;
-                slot.queues = saved.queues.clone();
-                slot.status = saved.status;
-                slot.interrupt_status = saved.interrupt_status;
-                slot.config_gen = saved.config_gen;
-                if let Some(blk) = &mut slot.blk {
-                    if let Some(cap) = saved.blk_capacity {
-                        blk.capacity_sectors = cap;
-                    }
-                }
-                if let (Some(g), Some(s)) = (&mut slot.gpu, &saved.gpu) {
-                    g.resources = s.resources.clone();
-                    g.scanout_resource = s.scanout_resource;
-                    g.scanout_width = s.scanout_width;
-                    g.scanout_height = s.scanout_height;
-                    g.scanout_pixels = s.scanout_pixels.clone();
-                    g.has_scanout = s.has_scanout;
-                }
-                if let (Some(inp), Some(s)) = (&mut slot.input, &saved.input) {
-                    inp.select = s.select;
-                    inp.subsel = s.subsel;
-                    inp.pending = s.pending.clone();
-                }
+                restore_virtio_slot(slot, saved);
             }
         });
+        // PCI restore is a separate step so a device-count or
+        // slot mismatch is a real restore error, not silently
+        // skipped state.
+        bus.with_devices(|d| d.pci.restore(&snap.pci))
+            .map_err(SnapshotError::Corrupt)?;
         for (i, cpu) in std::iter::once(&mut self.cpu)
             .chain(self.extra_cpus.iter_mut())
             .enumerate()
@@ -1478,6 +1568,13 @@ impl SystemEmulator {
             cpu.halted = saved.halted;
             cpu.wfi = saved.wfi;
             cpu.decode_calls = saved.decode_calls;
+            cpu.vec.regs = saved.vregs;
+            cpu.vec.vstart = saved.vstart;
+            cpu.vec.vl = saved.vl;
+            cpu.vec.vtype = saved.vtype;
+            cpu.vec.vxsat = saved.vxsat;
+            cpu.vec.vxrm = saved.vxrm;
+            cpu.virt = saved.virt;
             cpu.block_enabled = false;
             cpu.retired_this_step = 0;
             // Re-sync the translating bus from the restored CSRs,
@@ -1492,6 +1589,12 @@ impl SystemEmulator {
                 mstatus & MSTATUS_MXR != 0,
             );
             cpu.bus.invalidate_caches();
+            // The JIT cache is derived state too (compiled
+            // from RAM bytes): drop it on restore. Its
+            // raw-word validation would catch stale code
+            // anyway, but a flush is cheaper than a
+            // recompile-by-mismatch on every hot block.
+            cpu.jit_cache.flush();
         }
         for (slot, v) in self
             .shared
@@ -1617,14 +1720,25 @@ impl SystemEmulator {
                 steps: 0,
             };
         }
+        if self.parallel && self.tohost_addr.is_some() {
+            return SystemRunResult {
+                outcome: SystemOutcome::Failed(
+                    "tohost needs sequential mode: --tohost cannot be used with --parallel"
+                        .to_string(),
+                ),
+                steps: 0,
+            };
+        }
         // Blocks (the inline straight-line loop in `Cpu::step`) are
         // on for bulk runs and off for tracing — a trace must show
         // every instruction, and a block retires up to 32 per step.
         // Single-stepping (`step_hart`) clears the flag itself.
         let blocks = !opts.trace;
         self.cpu.block_enabled = blocks;
+        self.cpu.jit_enabled = self.jit;
         for c in &mut self.extra_cpus {
             c.block_enabled = blocks;
+            c.jit_enabled = self.jit;
         }
         if self.parallel {
             self.run_parallel(opts)
@@ -1702,6 +1816,21 @@ impl SystemEmulator {
                     };
                 }
                 steps += retired;
+                // tohost poll (only when armed — the `if let`
+                // keeps unarmed runs at zero cost): riscv-tests
+                // writes its result word then spins forever, so
+                // the first nonzero read ends the run with the
+                // raw word as the outcome.
+                if let Some(addr) = self.tohost_addr {
+                    if let Some(value) = bus.read_ram_u64(addr) {
+                        if value != 0 {
+                            return SystemRunResult {
+                                outcome: SystemOutcome::Tohost(value),
+                                steps,
+                            };
+                        }
+                    }
+                }
                 // Snapshot checkpoint: save and stop once the
                 // total retired count reaches the armed point
                 // (checked before the budget break, so a
@@ -1779,9 +1908,7 @@ impl SystemEmulator {
             loop {
                 // Spawn a thread for each newly-started hart.
                 for hart in 0..harts {
-                    if !spawned[hart]
-                        && shared.bus.hart_state(hart) == HartState::Started
-                    {
+                    if !spawned[hart] && shared.bus.hart_state(hart) == HartState::Started {
                         if let Some(cpu) = cpus[hart].take() {
                             spawned[hart] = true;
                             let shared = &shared;
@@ -1913,10 +2040,20 @@ impl SystemEmulator {
             mstatus & MSTATUS_SUM != 0,
             mstatus & MSTATUS_MXR != 0,
         );
+        // PMP (Stage 8): push the entries too, so a GDB
+        // read/walk after a register write sees the current
+        // PMP state (the VA access itself bypasses PMP below
+        // — this push is for the bus's stored entries).
+        let entries = pmp_entries_from_csrs(&cpu.csrs);
+        cpu.bus.set_pmp(&entries);
     }
 
-    /// All 66 GDB registers of `hart` (x0-x31, pc, f0-f31,
-    /// fcsr), or `None` when the hart does not exist.
+    /// All GDB registers of `hart` (x0-x31, pc, f0-f31, fcsr,
+    /// then the CSRs in [`CSR_REGS`] order — Stage 7), or
+    /// `None` when the hart does not exist. CSR values come
+    /// from the CSR file's masked views (`sstatus` is the
+    /// masked `mstatus`, `cycle`/`time`/`instret` are live),
+    /// exactly as a guest `csrr` would read them.
     pub fn gdb_regs(&self, hart: usize) -> Option<Vec<u64>> {
         let cpu = if hart == 0 {
             &self.cpu
@@ -1930,13 +2067,23 @@ impl SystemEmulator {
         regs.push(cpu.pc);
         regs.extend_from_slice(&cpu.fregs);
         regs.push(cpu.fcsr());
+        for &(_, addr) in CSR_REGS {
+            regs.push(
+                cpu.csrs
+                    .read(addr, cpu.cycles, cpu.instret, cpu.time_value()),
+            );
+        }
         debug_assert_eq!(regs.len(), GDB_REG_COUNT);
         Some(regs)
     }
 
     /// Write one GDB register on `hart`; false when the hart or
     /// the register number is out of range (x0 writes are
-    /// ignored, as in hardware).
+    /// ignored, as in hardware). CSR writes (registers
+    /// `GDB_REG_CSR_BASE..`) go through the CSR file's WARL /
+    /// read-only rules, so writing `misa` or `cycle` is a
+    /// no-op that still returns true (the value simply does
+    /// not change — a guest `csrw` behaves the same way).
     pub fn gdb_set_reg(&mut self, hart: usize, n: usize, value: u64) -> bool {
         if hart >= self.hart_count() || n >= GDB_REG_COUNT {
             return false;
@@ -1947,44 +2094,97 @@ impl SystemEmulator {
             GDB_REG_PC => cpu.pc = value,
             33..=64 => cpu.fregs[n - 33] = value,
             GDB_REG_FCSR => cpu.csrs.write(CSR_FCSR, value),
-            _ => return false,
+            _ => {
+                let (_, addr) = CSR_REGS[n - GDB_REG_CSR_BASE];
+                cpu.csrs.write(addr, value);
+            }
         }
         true
     }
 
+    /// Install `wps` as the watchpoints on every hart's
+    /// translating bus (Stage 7, Z3/Z4).
+    pub fn gdb_set_watchpoints(&mut self, wps: &[Watchpoint]) {
+        self.cpu.bus.set_watchpoints(wps);
+        for cpu in &mut self.extra_cpus {
+            cpu.bus.set_watchpoints(wps);
+        }
+    }
+
+    /// `Some((hart, hit))` when any hart's last data access hit
+    /// an installed watchpoint, else `None`. Hart 0 is checked
+    /// first, then the extra harts in order.
+    pub fn gdb_watch_hit(&self) -> Option<(usize, WatchpointHit)> {
+        if let Some(hit) = self.cpu.bus.watch_hit() {
+            return Some((0, hit));
+        }
+        for (i, cpu) in self.extra_cpus.iter().enumerate() {
+            if let Some(hit) = cpu.bus.watch_hit() {
+                return Some((i + 1, hit));
+            }
+        }
+        None
+    }
+
     /// Read `len` bytes at virtual `addr` on `hart`, through
     /// Sv39 translation (byte-wise, so a read may cross a page).
+    /// Watchpoint recording is suppressed for the duration:
+    /// a debugger read is not a guest access and must not trip
+    /// a watchpoint (Stage 7). PMP is bypassed too (Stage 8):
+    /// a debugger access is not a guest access, like a real
+    /// debug module — it still translates, it just is not
+    /// PMP-checked.
     pub fn gdb_read_va(&mut self, hart: usize, addr: u64, len: usize) -> Result<Vec<u8>, String> {
         if hart >= self.hart_count() {
             return Err(format!("no hart {hart}"));
         }
         self.sync_vm_hart(hart);
         let cpu = self.cpu_for(hart);
+        cpu.bus.set_watchpoints_enabled(false);
+        cpu.bus.set_pmp_enabled(false);
         let mut out = Vec::with_capacity(len);
+        let mut result = Ok(());
         for i in 0..len as u64 {
             match cpu.bus.read_u8(addr.wrapping_add(i)) {
                 Ok(b) => out.push(b),
-                Err(e) => return Err(format!("VA read fault at {:#x}: {:?}", addr + i, e.kind)),
+                Err(e) => {
+                    result = Err(format!("VA read fault at {:#x}: {:?}", addr + i, e.kind));
+                    break;
+                }
             }
         }
+        self.cpu_for(hart).bus.set_watchpoints_enabled(true);
+        self.cpu_for(hart).bus.set_pmp_enabled(true);
+        result?;
         Ok(out)
     }
 
     /// Write bytes at virtual `addr` on `hart`, through Sv39
     /// translation (stores invalidate the decode cache, exactly
-    /// like a guest store).
+    /// like a guest store). Watchpoint recording is suppressed
+    /// for the duration, as for reads above (Stage 7).
     pub fn gdb_write_va(&mut self, hart: usize, addr: u64, data: &[u8]) -> Result<(), String> {
         if hart >= self.hart_count() {
             return Err(format!("no hart {hart}"));
         }
         self.sync_vm_hart(hart);
         let cpu = self.cpu_for(hart);
+        cpu.bus.set_watchpoints_enabled(false);
+        cpu.bus.set_pmp_enabled(false);
+        let mut result = Ok(());
         for (i, &b) in data.iter().enumerate() {
-            cpu.bus
-                .write_u8(addr.wrapping_add(i as u64), b)
-                .map_err(|e| format!("VA write fault at {:#x}: {:?}", addr + i as u64, e.kind))?;
+            if let Err(e) = cpu.bus.write_u8(addr.wrapping_add(i as u64), b) {
+                result = Err(format!(
+                    "VA write fault at {:#x}: {:?}",
+                    addr + i as u64,
+                    e.kind
+                ));
+                break;
+            }
         }
-        Ok(())
+        self.cpu_for(hart).bus.set_watchpoints_enabled(true);
+        self.cpu_for(hart).bus.set_pmp_enabled(true);
+        result
     }
 
     /// Read `len` bytes at physical `addr` (no translation).
@@ -2150,8 +2350,10 @@ impl SystemEmulator {
         }
         let blocks = !opts.trace;
         self.cpu.block_enabled = blocks;
+        self.cpu.jit_enabled = self.jit;
         for c in &mut self.extra_cpus {
             c.block_enabled = blocks;
+            c.jit_enabled = self.jit;
         }
         let mut server = match GdbServer::listen(port) {
             Ok(s) => s,
@@ -2207,6 +2409,12 @@ impl GdbTarget for SystemEmulator {
     }
     fn breakpoint_hit(&self, breakpoints: &HashSet<u64>) -> Option<usize> {
         self.gdb_breakpoint_hit(breakpoints)
+    }
+    fn set_watchpoints(&mut self, wps: &[Watchpoint]) {
+        self.gdb_set_watchpoints(wps);
+    }
+    fn watch_hit(&self) -> Option<(usize, WatchpointHit)> {
+        self.gdb_watch_hit()
     }
 }
 
@@ -2346,9 +2554,28 @@ mod tests {
         );
         // The initrd sits just below the DTB.
         let initrd_start = dtb_addr - initrd.len() as u64;
+        assert_eq!(ram(&emu, initrd_start, initrd.len()), initrd.to_vec());
+    }
+
+    #[test]
+    fn load_linux_kernel_flat_image_installs_firmware_pmp() {
+        // (Stage 8, PMP): the kernel handoff enters S-mode, and
+        // with PMP present S/U accesses fault unless firmware
+        // grants them — so the handoff installs one unlocked
+        // NAPOT RWX entry over all memory, like OpenSBI.
+        let mut image = vec![0u8; 0x1000];
+        image[0x38..0x3c].copy_from_slice(b"RSC\x05");
+        let mut emu = SystemEmulator::with_default_ram();
+        emu.load_linux_kernel(&image, None, "console=ttyS0")
+            .expect("flat Image loads");
+        assert_eq!(emu.cpu.privilege, PrivilegeMode::Supervisor);
         assert_eq!(
-            ram(&emu, initrd_start, initrd.len()),
-            initrd.to_vec()
+            emu.cpu.csrs.raw(rv_core::CSR_PMPCFG0),
+            rv_core::PMP_FIRMWARE_CFG
+        );
+        assert_eq!(
+            emu.cpu.csrs.raw(rv_core::CSR_PMPADDR0),
+            rv_core::PMPADDR_MASK
         );
     }
 
@@ -2465,22 +2692,13 @@ mod tests {
             assert!(ram(&emu, RAM_BASE + 0x200100, 0x400000 - 0x200100)
                 .iter()
                 .all(|&b| b == 0));
-            assert_eq!(
-                ram(&emu, RAM_BASE + 0x1000000, 0x1000),
-                vec![0xAA; 0x1000]
-            );
-            assert_eq!(
-                ram(&emu, RAM_BASE + 0x1200000, 0x2000),
-                vec![0xBB; 0x2000]
-            );
+            assert_eq!(ram(&emu, RAM_BASE + 0x1000000, 0x1000), vec![0xAA; 0x1000]);
+            assert_eq!(ram(&emu, RAM_BASE + 0x1200000, 0x2000), vec![0xBB; 0x2000]);
             assert_eq!(ram(&emu, RAM_BASE + 0x1400000, 0x100), vec![0xCC; 0x100]);
             assert!(ram(&emu, RAM_BASE + 0x1202000, 0x1000)
                 .iter()
                 .all(|&b| b == 0));
-            assert_eq!(
-                ram(&emu, dtb_addr, 4),
-                vec![0xd0, 0x0d, 0xfe, 0xed]
-            );
+            assert_eq!(ram(&emu, dtb_addr, 4), vec![0xd0, 0x0d, 0xfe, 0xed]);
         }
         // S-mode handoff as usual.
         assert_eq!(emu.cpu.privilege, PrivilegeMode::Supervisor);
@@ -2552,13 +2770,8 @@ mod tests {
         assert_eq!(info.entry, 0x8020_0000);
         assert_eq!(emu.cpu.pc, 0x8020_0000);
         assert_eq!(info.segments[0].paddr, 0x8020_0000);
-        assert_eq!(
-            ram(&emu, RAM_BASE + 0x200000, 0x80),
-            vec![0x11; 0x80]
-        );
-        assert!(ram(&emu, RAM_BASE + 0x200080, 0x80)
-            .iter()
-            .all(|&b| b == 0));
+        assert_eq!(ram(&emu, RAM_BASE + 0x200000, 0x80), vec![0x11; 0x80]);
+        assert!(ram(&emu, RAM_BASE + 0x200080, 0x80).iter().all(|&b| b == 0));
     }
 
     #[test]
@@ -2672,7 +2885,9 @@ mod tests {
     fn ebreak_dead_halts_with_exit_code() {
         let mut emu = SystemEmulator::with_default_ram();
         // ebreak at RAM_BASE; a0/a1 preset by the test harness.
-        emu.shared.bus.write_ram(RAM_BASE, &0x0010_0073u32.to_le_bytes());
+        emu.shared
+            .bus
+            .write_ram(RAM_BASE, &0x0010_0073u32.to_le_bytes());
         emu.reset_cpu(RAM_BASE);
         emu.cpu.set_reg(10, 0xdead);
         emu.cpu.set_reg(11, 42);
@@ -2686,7 +2901,9 @@ mod tests {
     #[test]
     fn ebreak_without_dead_magic_fails() {
         let mut emu = SystemEmulator::with_default_ram();
-        emu.shared.bus.write_ram(RAM_BASE, &0x0010_0073u32.to_le_bytes());
+        emu.shared
+            .bus
+            .write_ram(RAM_BASE, &0x0010_0073u32.to_le_bytes());
         emu.reset_cpu(RAM_BASE);
         let result = emu.run(SystemRunOptions {
             max_steps: 100,
@@ -2700,7 +2917,9 @@ mod tests {
         let mut emu = SystemEmulator::with_default_ram();
         // 0xffffffff is an illegal instruction; mtvec is 0, so the
         // trap has nowhere to go.
-        emu.shared.bus.write_ram(RAM_BASE, &0xffff_ffffu32.to_le_bytes());
+        emu.shared
+            .bus
+            .write_ram(RAM_BASE, &0xffff_ffffu32.to_le_bytes());
         emu.reset_cpu(RAM_BASE);
         let result = emu.run(SystemRunOptions {
             max_steps: 100,
@@ -2789,7 +3008,9 @@ mod tests {
     fn timer_interrupt_reaches_supervisor_through_the_run_loop() {
         let mut emu = SystemEmulator::with_default_ram();
         // `j .` at RAM_BASE: the CPU spins here until interrupted.
-        emu.shared.bus.write_ram(RAM_BASE, &0x0000_006fu32.to_le_bytes());
+        emu.shared
+            .bus
+            .write_ram(RAM_BASE, &0x0000_006fu32.to_le_bytes());
         emu.reset_cpu(RAM_BASE);
         emu.cpu.privilege = PrivilegeMode::Supervisor;
         // Enable the machine timer interrupt; the timer is already
@@ -2824,7 +3045,9 @@ mod tests {
         // pump did), independent of the MTIP forward.
         let mut emu = SystemEmulator::with_default_ram();
         // `j .` at RAM_BASE: the CPU spins here until interrupted.
-        emu.shared.bus.write_ram(RAM_BASE, &0x0000_006fu32.to_le_bytes());
+        emu.shared
+            .bus
+            .write_ram(RAM_BASE, &0x0000_006fu32.to_le_bytes());
         emu.reset_cpu(RAM_BASE);
         emu.cpu.privilege = PrivilegeMode::Supervisor;
         // The OpenSBI-style handoff delegation (mideleg 0x222):
@@ -2837,8 +3060,8 @@ mod tests {
         emu.cpu.csrs.write(CSR_SIE, MIP_STIP);
         emu.cpu.csrs.raw_write(CSR_MSTATUS, 0x2); // SIE
         emu.shared.bus.clint().set_mtimecmp(0, 0); // timer already pending
-        // A plain pump must assert STIP from the timer alone — no
-        // MTIP take, no forward.
+                                                   // A plain pump must assert STIP from the timer alone — no
+                                                   // MTIP take, no forward.
         emu.pump();
         assert_ne!(
             emu.cpu.csrs.raw(CSR_MIP) & MIP_STIP,
@@ -2848,7 +3071,9 @@ mod tests {
         // And the tick is actually taken: stvec points at a `sret`
         // (0x10200073) at RAM_BASE+0x100, so the hart bounces
         // between the loop and the handler instead of idling.
-        emu.shared.bus.write_ram(RAM_BASE + 0x100, &0x1020_0073u32.to_le_bytes());
+        emu.shared
+            .bus
+            .write_ram(RAM_BASE + 0x100, &0x1020_0073u32.to_le_bytes());
         emu.cpu.csrs.raw_write(CSR_STVEC, RAM_BASE + 0x100);
         let result = emu.run(SystemRunOptions {
             max_steps: 100,
@@ -2881,14 +3106,13 @@ mod tests {
         // All harts share one bus: a RAM write through hart 0's
         // view is visible through hart 3's view.
         emu.shared.bus.write_ram(RAM_BASE + 0x100, b"shared");
-        assert_eq!(
-            ram(&emu, RAM_BASE + 0x100, 6),
-            b"shared".to_vec()
-        );
+        assert_eq!(ram(&emu, RAM_BASE + 0x100, 6), b"shared".to_vec());
         // A stopped hart steps as Waiting and never runs: load a
         // halting ebreak at RAM_BASE and run — hart 0 halts, but
         // the stopped harts never even stepped.
-        emu.shared.bus.write_ram(RAM_BASE, &0x0010_0073u32.to_le_bytes());
+        emu.shared
+            .bus
+            .write_ram(RAM_BASE, &0x0010_0073u32.to_le_bytes());
         emu.reset_cpu(RAM_BASE);
         emu.cpu.set_reg(10, 0xdead);
         emu.cpu.set_reg(11, 7);
@@ -3050,10 +3274,7 @@ mod tests {
                                                   // The QueuePFN must land at the block the driver allocated:
                                                   // PFN << guest_page_shift, with the shift surviving the
                                                   // device reset above.
-        assert_eq!(
-            bus.with_devices(|d| d.virtio[0].queues[0].desc_addr),
-            block
-        );
+        assert_eq!(bus.with_devices(|d| d.virtio[0].queues[0].desc_addr), block);
         assert_eq!(
             bus.with_devices(|d| d.virtio[0].queues[0].avail_addr),
             block + 128 * 16
@@ -3107,10 +3328,7 @@ mod tests {
         let used = block + crate::virtio::legacy_used_offset(128) as u64;
         let used_bytes = bus.ram_snapshot(used, 12).unwrap();
         assert_eq!(u16::from_le_bytes([used_bytes[2], used_bytes[3]]), 1);
-        assert_eq!(
-            u32::from_le_bytes(used_bytes[4..8].try_into().unwrap()),
-            0
-        );
+        assert_eq!(u32::from_le_bytes(used_bytes[4..8].try_into().unwrap()), 0);
         assert_eq!(
             u32::from_le_bytes(used_bytes[8..12].try_into().unwrap()),
             1025
@@ -3210,18 +3428,34 @@ mod tests {
         assert_eq!(regs[crate::gdb::GDB_REG_PC], RAM_BASE);
         // Physical read sees the loaded bytes; physical write
         // changes them; virtual read (Bare) sees the same bytes.
-        assert_eq!(emu.gdb_read_pa(0, RAM_BASE, 4).unwrap(), vec![0x13, 0, 0, 0]);
+        assert_eq!(
+            emu.gdb_read_pa(0, RAM_BASE, 4).unwrap(),
+            vec![0x13, 0, 0, 0]
+        );
         emu.gdb_write_pa(0, RAM_BASE, &[0xaa, 0xbb]).unwrap();
         assert_eq!(emu.gdb_read_pa(0, RAM_BASE, 2).unwrap(), vec![0xaa, 0xbb]);
         assert_eq!(emu.gdb_read_va(0, RAM_BASE, 2).unwrap(), vec![0xaa, 0xbb]);
-        emu.gdb_write_va(0, RAM_BASE, &[0x01, 0x02, 0x03, 0x04]).unwrap();
+        emu.gdb_write_va(0, RAM_BASE, &[0x01, 0x02, 0x03, 0x04])
+            .unwrap();
         assert_eq!(emu.gdb_read_pa(0, RAM_BASE, 4).unwrap(), vec![1, 2, 3, 4]);
         // Register write: pc moves, x0 stays 0, out-of-range fails.
         assert!(emu.gdb_set_reg(0, crate::gdb::GDB_REG_PC, RAM_BASE + 4));
-        assert_eq!(emu.gdb_regs(0).unwrap()[crate::gdb::GDB_REG_PC], RAM_BASE + 4);
+        assert_eq!(
+            emu.gdb_regs(0).unwrap()[crate::gdb::GDB_REG_PC],
+            RAM_BASE + 4
+        );
         assert!(emu.gdb_set_reg(0, 0, 0xdead));
         assert_eq!(emu.gdb_regs(0).unwrap()[0], 0);
-        assert!(!emu.gdb_set_reg(0, 66, 1));
+        // Register 66 is now the first CSR (`cycle`, Stage 7):
+        // the write is accepted but ignored (counters are
+        // read-only), and out-of-range is now GDB_REG_COUNT.
+        assert!(emu.gdb_set_reg(0, 66, 1));
+        assert_eq!(emu.gdb_regs(0).unwrap()[66], 0);
+        assert!(!emu.gdb_set_reg(0, crate::gdb::GDB_REG_COUNT, 1));
+        // A writable CSR goes through: mscratch is CSR reg 91
+        // (66 + 25: see `CSR_REGS` in gdb.rs).
+        assert!(emu.gdb_set_reg(0, 91, 0x77));
+        assert_eq!(emu.gdb_regs(0).unwrap()[91], 0x77);
         assert!(emu.gdb_regs(9).is_none());
         // Walk in Bare mode: VA is physical, no steps.
         let walk = emu.gdb_walk(0, RAM_BASE + 0x100);
@@ -3395,6 +3629,69 @@ mod tests {
         });
         assert_eq!(result.outcome, SystemOutcome::Halted(0));
         assert_eq!(first.uart_output(), b"Y");
+    }
+
+    /// A riscv-tests style guest: write `value` to the tohost
+    /// word at 0x80010000, then spin forever (`jal x0, 0`).
+    /// `lui` sign-extends its 20-bit immediate, so 0x80010000
+    /// cannot be loaded with one `lui` (0x80010 would extend to
+    /// 0xffffffff80010000 and fault): load 0x08001000 and shift
+    /// left 4 instead.
+    fn tohost_blob(value: u32) -> Vec<u8> {
+        let mut blob = vec![0u8; 5 * 4];
+        let put = |buf: &mut [u8], off: usize, w: u32| {
+            buf[off..off + 4].copy_from_slice(&w.to_le_bytes());
+        };
+        put(&mut blob, 0x00, 0x0800_12b7); // lui t0, 0x08001 (t0 = 0x08001000)
+        put(&mut blob, 0x04, 0x0042_9293); // slli t0, t0, 4 (t0 = 0x80010000)
+        put(&mut blob, 0x08, (value << 20) | (6 << 7) | 0x13); // addi t1, x0, value
+        put(&mut blob, 0x0c, 0x0062_b023); // sd t1, 0(t0)
+        put(&mut blob, 0x10, 0x0000_006f); // jal x0, 0 (spin)
+        blob
+    }
+
+    #[test]
+    fn tohost_pass_value_stops_run() {
+        let mut emu = SystemEmulator::new(4 * 1024 * 1024);
+        assert!(emu.load_binary(&tohost_blob(1), RAM_BASE));
+        emu.set_tohost(0x8001_0000).expect("tohost in RAM");
+        let result = emu.run(SystemRunOptions {
+            max_steps: 1000,
+            trace: false,
+        });
+        assert_eq!(result.outcome, SystemOutcome::Tohost(1));
+        assert!(result.steps < 1000, "run must stop at the write");
+    }
+
+    #[test]
+    fn tohost_fail_value_reports_raw_word() {
+        // riscv-tests failure for test 2: (2 << 1) | 1 = 5.
+        let mut emu = SystemEmulator::new(4 * 1024 * 1024);
+        assert!(emu.load_binary(&tohost_blob(5), RAM_BASE));
+        emu.set_tohost(0x8001_0000).expect("tohost in RAM");
+        let result = emu.run(SystemRunOptions {
+            max_steps: 1000,
+            trace: false,
+        });
+        assert_eq!(result.outcome, SystemOutcome::Tohost(5));
+    }
+
+    #[test]
+    fn tohost_unarmed_spins_to_budget() {
+        let mut emu = SystemEmulator::new(4 * 1024 * 1024);
+        assert!(emu.load_binary(&tohost_blob(1), RAM_BASE));
+        let result = emu.run(SystemRunOptions {
+            max_steps: 100,
+            trace: false,
+        });
+        assert_eq!(result.outcome, SystemOutcome::MaxSteps);
+    }
+
+    #[test]
+    fn tohost_outside_ram_is_refused() {
+        let mut emu = SystemEmulator::new(4 * 1024 * 1024);
+        assert!(emu.set_tohost(0x1000_0000).is_err());
+        assert!(emu.set_tohost(0x8040_0000).is_err());
     }
 
     #[test]

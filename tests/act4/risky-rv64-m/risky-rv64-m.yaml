@@ -1,0 +1,574 @@
+# DRAFT — NOT VALIDATED. Adapted from spike-rv64-max.yaml
+# (riscv-arch-test, ACT4) by tests/act4 UDB adaptation, Stage 2.
+# It has NOT been checked against the UDB schema: that needs
+# Ruby/mise and the `act` CLI, which are not installed in this
+# sandbox. Do not run ACT4 against this file until it validates.
+#
+# What was verified against risky's code (crates/rv-core, rv-devices):
+#   - implemented_extensions: only what risky implements per
+#     crates/rv-core/src/versions.rs (Tier 1 + Stage 6 + Stage 2);
+#     S/Sm version 1.12.0 (risky is a 1.12 core with selected 1.13
+#     features). NOT claimed: V, H, Sdtrig, PMP, full Zfh, Zbc,
+#     Zbkb, Zbkx, Zknh, Sstvala (tval audit still owed).
+#   - misa is read-only (MUTABLE_MISA_* false); marchid/mimpid 0;
+#     misaligned AMOs trap (MISALIGNED_AMO false); misaligned
+#     loads/stores are handled byte-wise (granule 1, sequential_bytes);
+#     no PMP (0 entries); HPM counters are non-counting storage
+#     (HPM_COUNTER_EN all false, no events); ASID ignored (0);
+#     medeleg/mideleg freely writable (all delegatable).
+#   - CACHE_BLOCK_SIZE 64, PHYS_ADDR_WIDTH 56, MXLEN 64, MTVEC
+#     modes [0,1], FS legal values [0,1,2,3], little-endian.
+# Still to audit on a machine with the UDB toolchain:
+#   - every remaining param copied from spike (LRSC strategy,
+#     WFI behavior, PMA granularity, mtvec illegal-write behavior,
+#     COUNTINHIBIT/MCOUNTENABLE lists, MSTATUS_FS update precision,
+#     REPORT_* tval rules, STVEC modes/alignments).
+#   - the extension list itself: Zalasr/Zalrsc (LR/SC subsets),
+#     Smcntrpmf, and Zicclsm are kept on the strength of the
+#     implementation, not a UDB check.
+#
+$schema: config_schema.json#
+kind: architecture configuration
+type: fully configured
+name: risky-rv64-m
+description: "risky: RV64IMAFDC + B/Zacas/Zabha and the Sstc/Sv48/RVA22 set, M+S+U, no V, no H, no PMP\
+  \ yet, no Sdtrig. DRAFT \u2014 see the header comment for what is verified and what still needs audit."
+implemented_extensions:
+- name: A
+  version: = 2.1.0
+- name: B
+  version: = 1.0.0
+- name: C
+  version: = 2.0
+- name: D
+  version: = 2.2.0
+- name: F
+  version: = 2.2.0
+- name: I
+  version: = 2.1
+- name: M
+  version: = 2.0
+- name: S
+  version: = 1.12.0
+- name: Sm
+  version: = 1.12.0
+- name: Smcntrpmf
+  version: = 1.0.0
+- name: Ssccptr
+  version: = 1.0.0
+- name: Sscofpmf
+  version: = 1.0.0
+- name: Sscounterenw
+  version: = 1.0.0
+- name: Ssnpm
+  version: = 1.0.0
+- name: Sstc
+  version: = 1.0.0
+- name: Sstvecd
+  version: = 1.0.0
+- name: Supm
+  version: = 1.0.0
+- name: Sv39
+  version: = 1.0.0
+- name: Sv48
+  version: = 1.0.0
+- name: Svade
+  version: = 1.0.0
+- name: Svinval
+  version: = 1.0.0
+- name: Svnapot
+  version: = 1.0.0
+- name: Svpbmt
+  version: = 1.0.0
+- name: U
+  version: = 1.0.0
+- name: Zaamo
+  version: = 1.0.0
+- name: Zabha
+  version: = 1.0.0
+- name: Zacas
+  version: = 1.0.0
+- name: Zalasr
+  version: = 1.0.0
+- name: Zalrsc
+  version: = 1.0.0
+- name: Zawrs
+  version: = 1.0.0
+- name: Zba
+  version: = 1.0.0
+- name: Zbb
+  version: = 1.0.0
+- name: Zbs
+  version: = 1.0.0
+- name: Zca
+  version: = 1.0.0
+- name: Zcb
+  version: = 1.0.0
+- name: Zcd
+  version: = 1.0.0
+- name: Zcmop
+  version: = 1.0.0
+- name: Zfa
+  version: = 1.0.0
+- name: Zfhmin
+  version: = 1.0.0
+- name: Zicbom
+  version: = 1.0.0
+- name: Zicbop
+  version: = 1.0.0
+- name: Zicboz
+  version: = 1.0.0
+- name: Zicclsm
+  version: = 1.0.0
+- name: Zicntr
+  version: = 2.0
+- name: Zicond
+  version: = 1.0
+- name: Zicsr
+  version: = 2.0
+- name: Zifencei
+  version: = 2.0.0
+- name: Zihpm
+  version: = 2.0.0
+- name: Zimop
+  version: = 1.0.0
+params:
+  MEDELEG_DELEGATABLE:
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  MIDELEG_DELEGATABLE:
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  NON_STANDARD_EXTENSION_IMPLEMENTED: false
+  MISALIGNED_AMO: false
+  LRSC_RESERVATION_STRATEGY: reserve exactly enough to cover the access
+  LRSC_FAIL_ON_VA_SYNONYM: false
+  LRSC_MISALIGNED_BEHAVIOR: always raise access fault
+  LRSC_FAIL_ON_NON_EXACT_LRSC: false
+  MUTABLE_MISA_A: false
+  MUTABLE_MISA_M: false
+  MUTABLE_MISA_F: false
+  HW_MSTATUS_FS_DIRTY_UPDATE: precise
+  MSTATUS_FS_LEGAL_VALUES:
+  - 0
+  - 1
+  - 2
+  - 3
+  MUTABLE_MISA_D: false
+  MUTABLE_MISA_C: false
+  MUTABLE_MISA_B: false
+  CACHE_BLOCK_SIZE: 64
+  FORCE_UPGRADE_CBO_INVAL_TO_FLUSH: false
+  TIME_CSR_IMPLEMENTED: true
+  WFI_U_MODE: false
+  MUTABLE_MISA_U: false
+  U_MODE_ENDIANNESS: little
+  UXLEN:
+  - 64
+  TRAP_ON_ECALL_FROM_U: true
+  SEI_INTR_IMPL: true
+  SSI_INTR_IMPL: true
+  STI_INTR_IMPL: true
+  MUTABLE_MISA_S: false
+  ASID_WIDTH: 0
+  S_MODE_ENDIANNESS: little
+  SXLEN:
+  - 64
+  REPORT_VA_IN_MTVAL_ON_LOAD_PAGE_FAULT: true
+  REPORT_VA_IN_MTVAL_ON_STORE_AMO_PAGE_FAULT: true
+  REPORT_VA_IN_MTVAL_ON_INSTRUCTION_PAGE_FAULT: true
+  REPORT_VA_IN_STVAL_ON_BREAKPOINT: true
+  REPORT_VA_IN_STVAL_ON_LOAD_MISALIGNED: true
+  REPORT_VA_IN_STVAL_ON_STORE_AMO_MISALIGNED: true
+  REPORT_VA_IN_STVAL_ON_INSTRUCTION_MISALIGNED: true
+  REPORT_VA_IN_STVAL_ON_LOAD_ACCESS_FAULT: true
+  REPORT_VA_IN_STVAL_ON_STORE_AMO_ACCESS_FAULT: true
+  REPORT_VA_IN_STVAL_ON_INSTRUCTION_ACCESS_FAULT: true
+  REPORT_VA_IN_STVAL_ON_LOAD_PAGE_FAULT: true
+  REPORT_VA_IN_STVAL_ON_STORE_AMO_PAGE_FAULT: true
+  REPORT_VA_IN_STVAL_ON_INSTRUCTION_PAGE_FAULT: true
+  REPORT_ENCODING_IN_STVAL_ON_ILLEGAL_INSTRUCTION: true
+  STVAL_WIDTH: 64
+  SCOUNTENABLE_EN:
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  STVEC_MODES:
+  - 0
+  - 1
+  STVEC_BASE_ALIGNMENT_VECTORED: 4
+  SATP_MODE_BARE: true
+  TRAP_ON_ECALL_FROM_S: true
+  MEI_INTR_IMPL: true
+  MSI_INTR_IMPL: true
+  MTI_INTR_IMPL: true
+  WFI_FINITE: false
+  MXLEN: 64
+  PRECISE_SYNCHRONOUS_EXCEPTIONS: true
+  TRAP_ON_ECALL_FROM_M: true
+  TRAP_ON_EBREAK: true
+  MARCHID_IMPLEMENTED: false
+  MIMPID_IMPLEMENTED: false
+  VENDOR_ID_BANK: 0
+  VENDOR_ID_OFFSET: 0
+  MISALIGNED_LDST: true
+  MISALIGNED_LDST_EXCEPTION_PRIORITY: low
+  MISALIGNED_MAX_ATOMICITY_GRANULE_SIZE: 1
+  MISALIGNED_SPLIT_STRATEGY: sequential_bytes
+  TRAP_ON_UNIMPLEMENTED_INSTRUCTION: true
+  TRAP_ON_RESERVED_INSTRUCTION: true
+  TRAP_ON_UNIMPLEMENTED_CSR: true
+  TRAP_ON_ILLEGAL_WLRL: false
+  REPORT_VA_IN_MTVAL_ON_BREAKPOINT: true
+  REPORT_VA_IN_MTVAL_ON_LOAD_MISALIGNED: true
+  REPORT_VA_IN_MTVAL_ON_STORE_AMO_MISALIGNED: true
+  REPORT_VA_IN_MTVAL_ON_INSTRUCTION_MISALIGNED: true
+  REPORT_VA_IN_MTVAL_ON_LOAD_ACCESS_FAULT: true
+  REPORT_VA_IN_MTVAL_ON_STORE_AMO_ACCESS_FAULT: true
+  REPORT_VA_IN_MTVAL_ON_INSTRUCTION_ACCESS_FAULT: true
+  REPORT_ENCODING_IN_MTVAL_ON_ILLEGAL_INSTRUCTION: true
+  MTVAL_WIDTH: 64
+  CONFIG_PTR_ADDRESS: 0
+  PMA_GRANULARITY: 3
+  PHYS_ADDR_WIDTH: 56
+  M_MODE_ENDIANNESS: little
+  MISA_CSR_IMPLEMENTED: true
+  MTVEC_ACCESS: rw
+  MTVEC_MODES:
+  - 0
+  - 1
+  MTVEC_BASE_ALIGNMENT_DIRECT: 4
+  MTVEC_BASE_ALIGNMENT_VECTORED: 4
+  MTVEC_ILLEGAL_WRITE_BEHAVIOR: custom
+  NUM_PMP_ENTRIES: 0
+  PMP_GRANULARITY: 0
+  NUM_USABLE_PMP_ENTRIES: 0
+  PMP_NA4_SUPPORTED: false
+  PMP_NAPOT_SUPPORTED: false
+  PMP_TOR_SUPPORTED: false
+  HPM_COUNTER_EN:
+  - false
+  - false
+  - false
+  - false
+  - false
+  - false
+  - false
+  - false
+  - false
+  - false
+  - false
+  - false
+  - false
+  - false
+  - false
+  - false
+  - false
+  - false
+  - false
+  - false
+  - false
+  - false
+  - false
+  - false
+  - false
+  - false
+  - false
+  - false
+  - false
+  - false
+  - false
+  - false
+  HPM_COUNTER3_WIDTH: 64
+  HPM_COUNTER4_WIDTH: 64
+  HPM_COUNTER5_WIDTH: 64
+  HPM_COUNTER6_WIDTH: 64
+  HPM_COUNTER7_WIDTH: 64
+  HPM_COUNTER8_WIDTH: 64
+  HPM_COUNTER9_WIDTH: 64
+  HPM_COUNTER10_WIDTH: 64
+  HPM_COUNTER11_WIDTH: 64
+  HPM_COUNTER12_WIDTH: 64
+  HPM_COUNTER13_WIDTH: 64
+  HPM_COUNTER14_WIDTH: 64
+  HPM_COUNTER15_WIDTH: 64
+  HPM_COUNTER16_WIDTH: 64
+  HPM_COUNTER17_WIDTH: 64
+  HPM_COUNTER18_WIDTH: 64
+  HPM_COUNTER19_WIDTH: 64
+  HPM_COUNTER20_WIDTH: 64
+  HPM_COUNTER21_WIDTH: 64
+  HPM_COUNTER22_WIDTH: 64
+  HPM_COUNTER23_WIDTH: 64
+  HPM_COUNTER24_WIDTH: 64
+  HPM_COUNTER25_WIDTH: 64
+  HPM_COUNTER26_WIDTH: 64
+  HPM_COUNTER27_WIDTH: 64
+  HPM_COUNTER28_WIDTH: 64
+  HPM_COUNTER29_WIDTH: 64
+  HPM_COUNTER30_WIDTH: 64
+  HPM_COUNTER31_WIDTH: 64
+  HPM_EVENTS: []
+  MCOUNTINHIBIT_IMPLEMENTED: true
+  COUNTINHIBIT_EN:
+  - true
+  - false
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  MCOUNTENABLE_EN:
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  - true
+  NUM_EXTERNAL_GUEST_INTERRUPTS: 31
+  TINST_VALUE_ON_BREAKPOINT: always zero
+  TINST_VALUE_ON_FINAL_INSTRUCTION_GUEST_PAGE_FAULT: always zero
+  TINST_VALUE_ON_FINAL_LOAD_GUEST_PAGE_FAULT: always zero
+  TINST_VALUE_ON_FINAL_STORE_AMO_GUEST_PAGE_FAULT: always zero
+  TINST_VALUE_ON_INSTRUCTION_ADDRESS_MISALIGNED: always zero
+  TINST_VALUE_ON_LOAD_ACCESS_FAULT: always zero
+  TINST_VALUE_ON_LOAD_ADDRESS_MISALIGNED: always zero
+  TINST_VALUE_ON_LOAD_PAGE_FAULT: always zero
+  TINST_VALUE_ON_MCALL: always zero
+  TINST_VALUE_ON_SCALL: always zero
+  TINST_VALUE_ON_STORE_AMO_ACCESS_FAULT: always zero
+  TINST_VALUE_ON_STORE_AMO_ADDRESS_MISALIGNED: always zero
+  TINST_VALUE_ON_STORE_AMO_PAGE_FAULT: always zero
+  TINST_VALUE_ON_UCALL: always zero
+  TINST_VALUE_ON_VIRTUAL_INSTRUCTION: always zero
+  TINST_VALUE_ON_VSCALL: always zero
+  SUPPORTED_PMLEN_SMMPM:
+  - 0
+  - 7
+  - 16
+  SUPPORTED_PMLEN_SMNPM:
+  - 0
+  - 7
+  - 16
+  SUPPORTED_PMLEN_SSNPM:
+  - 0
+  - 7
+  - 16
+  RCID_WIDTH: 12
+  SCTRDEPTH_DEPTH_LEGAL_VALUES:
+  - 16
+  - 32
+  - 64
+  - 128
+  - 256
+  ZAWRS_NTO_IS_NOP: true
+  SSEED_READ_ONLY_ZERO: false
+  USEED_READ_ONLY_ZERO: false
+  TCONTROL_IMPLEMENTED: false
+  TDATA2_IMPLEMENTED: true
+  TDATA3_IMPLEMENTED: true
+  SCONTEXT_IMPLEMENTED: true

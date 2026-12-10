@@ -70,6 +70,11 @@ options:
                          round-robin, one step per hart per round;
                          the DTB lists all N harts and secondaries
                          start via SBI HSM hart-start.
+  --jit                system mode: run pure-integer blocks as
+                         native x86-64 code (Stage 9 JIT, optional
+                         backend; off by default, interpreter stays
+                         the fallback for everything else). Linux
+                         x86-64 only; silently a no-op elsewhere.
   --parallel           system mode: run one OS thread per hart
                          instead of stepping round-robin on one
                          thread. Single-threaded stays the default
@@ -104,8 +109,24 @@ options:
                          re-listens fresh after the restore,
                          detached. Snapshots are local test
                          artifacts, not part of any push.
+  --tohost ADDR        system mode only: poll the RAM word at
+                         physical address ADDR (hex, 0x... or
+                         plain) after every step and stop when it
+                         becomes nonzero — the riscv-tests
+                         protocol. Value 1 means pass;
+                         (test << 1) | 1 means that test failed.
+                         Sequential mode only (refused with
+                         --parallel, --gdb-port, --snapshot-at).
+  --sig-dump B,E,FILE   system mode only: when the run ends,
+                         write the RAM bytes [B, E) (hex
+                         addresses) to FILE — the RISCOF/ACT
+                         signature dump. The range must lie in
+                         RAM; a failed dump exits 1.
   --                     end of options
   -h, --help             show this help
+  --version              print the emulator and spec versions
+                         (ISA, privileged spec, SBI, RVA status;
+                         see rv-core/src/versions.rs) and exit 0
 
 The guest's exit code becomes this process's exit code. A guest
 trap, EBREAK, or exhausted step budget exits non-zero.
@@ -130,6 +151,7 @@ struct Args {
     kernel: bool,
     smp: usize,
     parallel: bool,
+    jit: bool,
     initrd: Option<String>,
     disk: Option<String>,
     bootargs: Option<String>,
@@ -137,7 +159,10 @@ struct Args {
     snapshot_at: Option<u64>,
     snapshot_save: Option<String>,
     snapshot_load: Option<String>,
+    tohost: Option<u64>,
+    sig_dump: Option<(u64, u64, String)>,
     smp_explicit: bool,
+    version: bool,
 }
 
 fn parse_args(argv: &[String]) -> Result<Args, String> {
@@ -156,6 +181,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         kernel: false,
         smp: 1,
         parallel: false,
+        jit: false,
         initrd: None,
         disk: None,
         bootargs: None,
@@ -163,7 +189,10 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         snapshot_at: None,
         snapshot_save: None,
         snapshot_load: None,
+        tohost: None,
+        sig_dump: None,
         smp_explicit: false,
+        version: false,
     };
     let mut i = 0;
     let mut seen_dashdash = false;
@@ -182,6 +211,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                 "--system" => args.system = true,
                 "--kernel" => args.kernel = true,
                 "--parallel" => args.parallel = true,
+                "--jit" => args.jit = true,
                 "--smp" => {
                     i += 1;
                     let n = argv.get(i).ok_or("--smp needs a hart count")?;
@@ -235,10 +265,38 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                     let f = argv.get(i).ok_or("--snapshot-load needs a file")?;
                     args.snapshot_load = Some(f.clone());
                 }
+                "--tohost" => {
+                    i += 1;
+                    let s = argv.get(i).ok_or("--tohost needs an address")?;
+                    let addr = u64::from_str_radix(s.strip_prefix("0x").unwrap_or(s), 16)
+                        .map_err(|_| format!("--tohost: '{s}' is not a hex address"))?;
+                    args.tohost = Some(addr);
+                }
+                "--sig-dump" => {
+                    i += 1;
+                    let s = argv.get(i).ok_or("--sig-dump needs BEGIN,END,FILE")?;
+                    let mut parts = s.splitn(3, ',');
+                    let hex = |p: Option<&str>| -> Result<u64, String> {
+                        let p = p.ok_or("--sig-dump needs BEGIN,END,FILE")?;
+                        u64::from_str_radix(p.strip_prefix("0x").unwrap_or(p), 16)
+                            .map_err(|_| format!("--sig-dump: '{p}' is not a hex address"))
+                    };
+                    let begin = hex(parts.next())?;
+                    let end = hex(parts.next())?;
+                    let file = parts
+                        .next()
+                        .ok_or("--sig-dump needs BEGIN,END,FILE")?
+                        .to_string();
+                    if end <= begin {
+                        return Err("--sig-dump: END must be greater than BEGIN".to_string());
+                    }
+                    args.sig_dump = Some((begin, end, file));
+                }
                 "--help" => {
                     println!("{USAGE}");
                     std::process::exit(0);
                 }
+                "--version" => args.version = true,
                 "--max-instructions" => {
                     i += 1;
                     let n = argv.get(i).ok_or("--max-instructions needs a number")?;
@@ -291,11 +349,20 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         }
         i += 1;
     }
+    // --version prints the versions and exits 0, whatever else
+    // was given: it must not fail on a missing program or on
+    // flags that only make sense with a program.
+    if args.version {
+        return Ok(args);
+    }
     if args.program.is_empty() && args.snapshot_load.is_none() {
         return Err("no program given".to_string());
     }
     if args.system && args.kernel {
         return Err("--system and --kernel are mutually exclusive".to_string());
+    }
+    if args.jit && !args.system && !args.kernel && args.snapshot_load.is_none() {
+        return Err("--jit needs --system or --kernel".to_string());
     }
     if args.gdb_port.is_some() && !args.system && !args.kernel && args.snapshot_load.is_none() {
         return Err("--gdb-port needs --system or --kernel".to_string());
@@ -327,6 +394,23 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             "--snapshot-load restores a snapshot instead of booting: it does not take --system, --kernel, --initrd or --bootargs"
                 .to_string(),
         );
+    }
+    if args.tohost.is_some() && !args.system && !args.kernel {
+        return Err("--tohost needs --system or --kernel".to_string());
+    }
+    if args.tohost.is_some() && args.parallel {
+        return Err(
+            "--tohost cannot be used with --parallel (tohost needs sequential mode)".to_string(),
+        );
+    }
+    if args.tohost.is_some() && args.gdb_port.is_some() {
+        return Err("--tohost cannot be used with --gdb-port".to_string());
+    }
+    if args.tohost.is_some() && args.snapshot_at.is_some() {
+        return Err("--tohost cannot be used with --snapshot-at".to_string());
+    }
+    if args.sig_dump.is_some() && !args.system && !args.kernel {
+        return Err("--sig-dump needs --system or --kernel".to_string());
     }
     Ok(args)
 }
@@ -512,11 +596,16 @@ fn finish_system_run(
     if args.stats {
         let s = emu.perf_stats();
         eprintln!(
-            "rv64-emu: stats instret={} decode_calls={} translate_calls={} translate_walks={} (translate/instr {:.2}, decode/instr {:.2}, walk/instr {:.2})",
+            "rv64-emu: stats instret={} decode_calls={} translate_calls={} translate_walks={} jit_compiled={} jit_hits={} jit_blocks_run={} jit_instrs_run={} jit_fallbacks={} (translate/instr {:.2}, decode/instr {:.2}, walk/instr {:.2})",
             s.instret,
             s.decode_calls,
             s.translate_calls,
             s.translate_walks,
+            s.jit_compiled,
+            s.jit_hits,
+            s.jit_blocks_run,
+            s.jit_instrs_run,
+            s.jit_fallbacks,
             s.translate_calls as f64 / s.instret.max(1) as f64,
             s.decode_calls as f64 / s.instret.max(1) as f64,
             s.translate_walks as f64 / s.instret.max(1) as f64,
@@ -537,7 +626,7 @@ fn finish_system_run(
             emu.dump_regs();
         }
     };
-    match result.outcome {
+    let code = match result.outcome {
         SystemOutcome::Halted(code) => {
             if args.dump_regs {
                 dump(emu);
@@ -561,6 +650,41 @@ fn finish_system_run(
             );
             ExitCode::SUCCESS
         }
+        SystemOutcome::Tohost(value) => {
+            // riscv-tests protocol: 1 = pass, (n << 1) | 1 =
+            // test n failed. Anything else is a malformed
+            // result word, not a pass. The test's trap handler
+            // also writes TESTNUM | 1337 (0x539) for an unhandled
+            // exception — that is not a test number, so report
+            // the raw value instead of decoding a bogus one.
+            // (A genuine failure of test 668 would write the
+            // same word, 1337 — the protocol cannot tell them
+            // apart, and riscv-tests number their cases well
+            // below 668.)
+            if value == 1 {
+                eprintln!("rv64-emu: tohost pass after {} instructions", result.steps);
+                ExitCode::SUCCESS
+            } else if value & 0x539 == 0x539 {
+                eprintln!(
+                    "rv64-emu: tohost fail: unhandled exception in the test (tohost {value:#x}) after {} instructions",
+                    result.steps
+                );
+                ExitCode::from(1)
+            } else if value & 1 == 1 {
+                eprintln!(
+                    "rv64-emu: tohost fail: riscv-test {} failed after {} instructions",
+                    value >> 1,
+                    result.steps
+                );
+                ExitCode::from(1)
+            } else {
+                eprintln!(
+                    "rv64-emu: tohost: unexpected value {value:#x} after {} instructions",
+                    result.steps
+                );
+                ExitCode::from(1)
+            }
+        }
         SystemOutcome::Failed(msg) => {
             eprintln!(
                 "rv64-emu: guest failed: {msg} at {pcs} after {} steps",
@@ -571,7 +695,29 @@ fn finish_system_run(
             }
             ExitCode::from(1)
         }
+    };
+    // --sig-dump: the RISCOF/ACT signature region, written after
+    // the run ends whatever the outcome was. A failed dump exits
+    // 1 — without the signature the harness cannot use the run.
+    if let Some((begin, end, file)) = &args.sig_dump {
+        let len = (*end - *begin) as usize;
+        match emu.ram_snapshot(*begin, len) {
+            Some(bytes) => match std::fs::write(file, &bytes) {
+                Ok(()) => eprintln!(
+                    "rv64-emu: sig-dump wrote {len} bytes [{begin:#x}, {end:#x}) to {file}"
+                ),
+                Err(e) => {
+                    eprintln!("rv64-emu: sig-dump: cannot write {file}: {e}");
+                    return ExitCode::from(1);
+                }
+            },
+            None => {
+                eprintln!("rv64-emu: sig-dump: range [{begin:#x}, {end:#x}) is outside RAM");
+                return ExitCode::from(1);
+            }
+        }
     }
+    code
 }
 
 /// System mode, restore path (`--snapshot-load`): rebuild the
@@ -627,6 +773,9 @@ fn run_system_restore(args: &Args, path: &str) -> ExitCode {
     emu.set_uart_echo(true);
     if args.parallel {
         emu.set_parallel(true);
+    }
+    if args.jit {
+        emu.set_jit(true);
     }
     let opts = SystemRunOptions {
         max_steps: args.max_instructions,
@@ -686,8 +835,17 @@ fn run_system(args: &Args, bytes: &[u8]) -> ExitCode {
     if args.parallel {
         emu.set_parallel(true);
     }
+    if args.jit {
+        emu.set_jit(true);
+    }
     if let (Some(at), Some(save)) = (args.snapshot_at, &args.snapshot_save) {
         emu.set_snapshot_checkpoint(at, save.clone());
+    }
+    if let Some(addr) = args.tohost {
+        if let Err(e) = emu.set_tohost(addr) {
+            eprintln!("rv64-emu: {e}");
+            return ExitCode::from(2);
+        }
     }
     let opts = SystemRunOptions {
         max_steps: args.max_instructions,
@@ -710,6 +868,10 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if args.version {
+        print!("{}", rv_core::version_report());
+        return ExitCode::SUCCESS;
+    }
 
     // A snapshot restore needs no program file (there is no
     // kernel to load); every other mode reads it up front.
@@ -827,6 +989,92 @@ mod tests {
 
     fn parse(argv: &[&str]) -> Result<Args, String> {
         parse_args(&argv.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn sig_dump_option_parses() {
+        let args = parse(&[
+            "--system",
+            "--sig-dump",
+            "0x80002000,0x80002010,sig.bin",
+            "prog",
+        ])
+        .unwrap();
+        assert_eq!(
+            args.sig_dump,
+            Some((0x8000_2000, 0x8000_2010, "sig.bin".to_string()))
+        );
+        // Needs system/kernel mode; END must exceed BEGIN.
+        assert!(parse(&["--sig-dump", "0x80002000,0x80002010,sig.bin", "prog"]).is_err());
+        assert!(parse(&[
+            "--system",
+            "--sig-dump",
+            "0x80002010,0x80002000,sig.bin",
+            "prog"
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn tohost_option_parses() {
+        let args = parse(&["--system", "--tohost", "0x80010000", "prog"]).unwrap();
+        assert_eq!(args.tohost, Some(0x8001_0000));
+        // Plain hex without the 0x prefix is accepted too.
+        let args = parse(&["--system", "--tohost", "80010000", "prog"]).unwrap();
+        assert_eq!(args.tohost, Some(0x8001_0000));
+        // Needs system/kernel mode, and refuses parallel, GDB,
+        // and snapshots (sequential-only, like the snapshot
+        // checkpoint).
+        assert!(parse(&["--tohost", "0x80010000", "prog"]).is_err());
+        assert!(parse(&["--system", "--tohost", "0x1", "--parallel", "prog"]).is_err());
+        assert!(parse(&["--system", "--tohost", "0x1", "--gdb-port", "1234", "prog"]).is_err());
+        assert!(parse(&[
+            "--system",
+            "--tohost",
+            "0x1",
+            "--snapshot-at",
+            "10",
+            "--snapshot-save",
+            "s",
+            "prog"
+        ])
+        .is_err());
+        assert!(parse(&["--system", "--tohost", "zz", "prog"]).is_err());
+        assert!(parse(&["--system", "--tohost"]).is_err());
+    }
+
+    #[test]
+    fn jit_option_parses_and_needs_system() {
+        // --jit is off by default.
+        let args = parse(&["--system", "prog"]).unwrap();
+        assert!(!args.jit);
+        // --jit parses in system mode.
+        let args = parse(&["--system", "--jit", "prog"]).unwrap();
+        assert!(args.jit);
+        // --jit without --system/--kernel is a usage error.
+        assert!(matches!(
+            parse(&["--jit", "prog"]),
+            Err(ref e) if e.contains("--jit needs --system or --kernel")
+        ));
+    }
+
+    #[test]
+    fn version_option_parses() {
+        // --version needs no program and no other flags.
+        let args = parse(&["--version"]).unwrap();
+        assert!(args.version);
+        assert!(args.program.is_empty());
+        // It also parses alongside other flags (main() prints
+        // the report and exits 0 before using them).
+        let args = parse(&["--kernel", "--version", "kernel"]).unwrap();
+        assert!(args.version);
+        // The printed report is the single source of truth in
+        // rv-core/src/versions.rs: it must state the honest
+        // privileged version, not full 1.13.
+        let report = rv_core::version_report();
+        assert!(report.contains("1.12 core"), "{report}");
+        assert!(report.contains("not full privileged 1.13"), "{report}");
+        assert!(report.contains("subset only"), "{report}");
     }
 
     #[test]

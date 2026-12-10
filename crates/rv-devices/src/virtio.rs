@@ -1,7 +1,7 @@
-//! Virtio-MMIO transport + devices (blk, gpu 2D, input).
+//! Virtio-MMIO transport + devices (blk, gpu 2D, input, net, rng).
 //!
 //! Ported from the proven core's `devices.rs`: split virtqueue
-//! (descriptor table, avail ring, used ring) shared by all three
+//! (descriptor table, avail ring, used ring) shared by all five
 //! devices. The transport is dual-mode, like QEMU's virtio-mmio:
 //! legacy (version 1) by default — queues programmed with
 //! QueueNum/QueueAlign/QueuePFN, one contiguous block per queue —
@@ -9,7 +9,29 @@
 //! programmed with Desc/Avail/Used + QueueReady, `VERSION_1`
 //! offered. Slots at 0x1000_1000 + slot*0x1000: slot 0 =
 //! virtio-blk (device 2), slot 1 = virtio-gpu (device 16),
-//! slot 2 = virtio-input (device 18), slot 3 = unused.
+//! slot 2 = virtio-input (device 18), slot 3 = virtio-net
+//! (device 1), slot 4 = virtio-rng (device 4).
+//!
+//! Virtio-net (Stage 5) has two queues: RX (queue 0) and TX
+//! (queue 1). Its backend is a loopback: every transmitted
+//! frame is delivered back to the guest on RX. That makes the
+//! device fully testable at the virtqueue level (feature
+//! negotiation, TX/RX, MAC, link status) without any host
+//! network access — and it is also the limit: there is no IP
+//! connectivity, no DHCP, no DNS, no NAT. A userspace NAT
+//! (SLIRP-like) backend is owed and would plug in where
+//! `VirtioNetState::pending_rx` is filled / drained; until
+//! then, do not advertise net as working end-to-end. The
+//! backend never bridges to the host LAN: no tap/tun, no raw
+//! socket, no host interface is ever opened.
+//!
+//! Virtio-rng (Stage 5) has one queue (queue 0). The guest
+//! posts writable buffers; the device fills them with host
+//! entropy from `/dev/urandom` and completes them. There is
+//! no `--deterministic` flag in the CLI, so production fills
+//! are always host entropy; a test-only seed
+//! (`VirtioMmio::set_rng_test_seed`) makes fills deterministic
+//! for unit tests only.
 //
 //! The register map is QEMU's (spec §4.2.2): Magic 0x000, Version
 //! 0x004, DeviceID 0x008, VendorID 0x00c, DeviceFeatures 0x010,
@@ -181,6 +203,23 @@ pub const VIRTIO_VERSION_MODERN: u32 = 2;
 pub const VIRTIO_F_VERSION_1: u64 = 1 << 32;
 /// virtio-blk feature bit 9: the device supports FLUSH requests.
 pub const VIRTIO_BLK_F_FLUSH: u64 = 1 << 9;
+/// virtio-net feature bit 5: the device has a MAC address in config.
+pub const VIRTIO_NET_F_MAC: u64 = 1 << 5;
+/// virtio-net feature bit 16: the device has a link-status field in config.
+pub const VIRTIO_NET_F_STATUS: u64 = 1 << 16;
+/// virtio-net config status bit 0: the link is up.
+pub const VIRTIO_NET_S_LINK_UP: u16 = 1;
+/// virtio-net default MAC: the QEMU OUI (52:54:00) with a fixed
+/// locally-chosen tail. Fixed, not random, so a guest sees the
+/// same MAC on every boot and `--stats` runs are reproducible.
+pub const VIRTIO_NET_DEFAULT_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
+/// virtio-net MTU advertised in config (Ethernet default).
+pub const VIRTIO_NET_MTU: u16 = 1500;
+/// virtio-net header size (spec §5.1.6): 10 bytes legacy, 12 bytes
+/// modern (the extra `num_buffers` u16). The guest's header size
+/// follows the negotiated transport, not the device's default.
+pub const VIRTIO_NET_HDR_LEGACY: usize = 10;
+pub const VIRTIO_NET_HDR_MODERN: usize = 12;
 /// Largest queue size the device offers (QueueNumMax).
 pub const VIRTIO_QUEUE_NUM_MAX: u16 = 256;
 
@@ -189,6 +228,8 @@ pub enum VirtioDeviceKind {
     Block,
     Gpu,
     Input,
+    Net,
+    Rng,
     Unused,
 }
 
@@ -225,6 +266,8 @@ pub struct VirtioMmio {
     pub blk: Option<VirtioBlkState>,
     pub gpu: Option<VirtioGpuState>,
     pub input: Option<VirtioInputState>,
+    pub net: Option<VirtioNetState>,
+    pub rng: Option<VirtioRngState>,
 }
 
 impl VirtioMmio {
@@ -255,6 +298,20 @@ impl VirtioMmio {
             ),
             VirtioDeviceKind::Gpu => (16, if legacy { 0 } else { VIRTIO_F_VERSION_1 }),
             VirtioDeviceKind::Input => (18, if legacy { 0 } else { VIRTIO_F_VERSION_1 }),
+            // Net offers MAC + STATUS either way (the guest reads
+            // the MAC from config and the link bit from status);
+            // no checksum / TSO / multiqueue offload is claimed,
+            // because the loopback backend does none of it.
+            // Rng offers no device-specific features.
+            VirtioDeviceKind::Net => (
+                1,
+                if legacy {
+                    VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS
+                } else {
+                    VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS | VIRTIO_F_VERSION_1
+                },
+            ),
+            VirtioDeviceKind::Rng => (4, if legacy { 0 } else { VIRTIO_F_VERSION_1 }),
             VirtioDeviceKind::Unused => (0, 0),
         };
         Self {
@@ -287,6 +344,54 @@ impl VirtioMmio {
             } else {
                 None
             },
+            net: if kind == VirtioDeviceKind::Net {
+                Some(VirtioNetState::default())
+            } else {
+                None
+            },
+            rng: if kind == VirtioDeviceKind::Rng {
+                Some(VirtioRngState::default())
+            } else {
+                None
+            },
+        }
+    }
+
+    /// Header size of a virtio-net packet buffer for this device:
+    /// 12 bytes once the guest negotiated `VIRTIO_F_VERSION_1`,
+    /// 10 bytes on the legacy transport. Used by the net queue
+    /// processors to strip / prepend the header.
+    pub fn net_hdr_len(&self) -> usize {
+        if self.driver_features & VIRTIO_F_VERSION_1 != 0 {
+            VIRTIO_NET_HDR_MODERN
+        } else {
+            VIRTIO_NET_HDR_LEGACY
+        }
+    }
+
+    /// Test-only: make virtio-rng fills deterministic (xorshift
+    /// stream from `seed`) instead of host entropy. Production
+    /// never calls this — there is no CLI flag for it, and the
+    /// guest must get real host entropy.
+    pub fn set_rng_test_seed(&mut self, seed: u64) {
+        if let Some(r) = &mut self.rng {
+            r.test_seed = Some(seed);
+        }
+    }
+
+    /// Host-side injection of a frame into the virtio-net RX
+    /// path: the frame is queued in `pending_rx` and delivered
+    /// the next time the RX queue is drained (a host RX pump or
+    /// the next queue notify). This is the seam a future
+    /// userspace-NAT backend calls; today only tests and the
+    /// loopback TX path use it. Returns false when this is not
+    /// a net device.
+    pub fn inject_net_frame(&mut self, frame: Vec<u8>) -> bool {
+        if let Some(n) = &mut self.net {
+            n.pending_rx.push_back(frame);
+            true
+        } else {
+            false
         }
     }
 
@@ -457,6 +562,19 @@ impl VirtioMmio {
         }
     }
 
+    /// Device-specific config read, for the virtio-pci transport
+    /// (its device-config capability maps here, at BAR0 + 0x3000).
+    /// The MMIO transport uses the same function through its
+    /// own `read` at 0x100+.
+    pub fn read_device_config(&self, offset: u64) -> u32 {
+        self.read_config(offset)
+    }
+
+    /// Device-specific config write, for the virtio-pci transport.
+    pub fn write_device_config(&mut self, offset: u64, value: u32) {
+        self.write_config(offset, value);
+    }
+
     fn read_config(&self, offset: u64) -> u32 {
         match self.kind {
             VirtioDeviceKind::Block => {
@@ -484,6 +602,15 @@ impl VirtioMmio {
                     0
                 }
             }
+            VirtioDeviceKind::Net => {
+                if let Some(n) = &self.net {
+                    n.read_config(offset)
+                } else {
+                    0
+                }
+            }
+            // virtio-rng has no config space.
+            VirtioDeviceKind::Rng => 0,
             VirtioDeviceKind::Unused => 0,
         }
     }
@@ -709,6 +836,128 @@ impl VirtioInputState {
             self.select = value as u8;
             self.subsel = (value >> 8) as u8;
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Virtio-net (device 1, Stage 5)
+// ---------------------------------------------------------------------------
+
+/// Host-side state of the virtio-net device.
+///
+/// Queues: RX is queue 0, TX is queue 1 (no control queue — the
+/// device does not offer `VIRTIO_NET_F_CTRL_VQ`, so the guest
+/// never expects control commands).
+///
+/// Backend: loopback only. A transmitted frame is appended to
+/// `pending_rx` and delivered back to the guest on the RX queue
+/// by the next drain. No host socket, tap/tun device, or raw
+/// socket is ever opened, so the guest can never reach the host
+/// LAN. `pending_rx` is also the seam a future userspace-NAT
+/// backend plugs into: it would append received frames here
+/// (via `VirtioMmio::inject_net_frame`) instead of TX doing it.
+/// `pending_rx` is snapshot state (see `snapshot.rs`); the
+/// counters are statistics only and are not snapshotted.
+pub struct VirtioNetState {
+    pub mac: [u8; 6],
+    /// Frames waiting to be delivered on RX (loopback echoes
+    /// and host-injected frames), in arrival order.
+    pub pending_rx: VecDeque<Vec<u8>>,
+    /// Frames transmitted by the guest (all time).
+    pub tx_frames: u64,
+    /// Frames delivered to the guest on RX (all time).
+    pub rx_frames: u64,
+    /// Frames dropped because no RX buffer was big enough.
+    pub rx_dropped: u64,
+}
+
+impl VirtioNetState {
+    /// `virtio_net_config` (spec §5.1.4): mac[6] at 0, status
+    /// u16 at 6, max_virtqueue_pairs u16 at 8, mtu u16 at 10.
+    /// Status is always LINK_UP: the loopback link is never down.
+    pub fn read_config(&self, offset: u64) -> u32 {
+        let mut cfg = [0u8; 12];
+        cfg[0..6].copy_from_slice(&self.mac);
+        cfg[6..8].copy_from_slice(&VIRTIO_NET_S_LINK_UP.to_le_bytes());
+        cfg[8..10].copy_from_slice(&1u16.to_le_bytes()); // one queue pair
+        cfg[10..12].copy_from_slice(&VIRTIO_NET_MTU.to_le_bytes());
+        let off = offset as usize;
+        if off >= cfg.len() {
+            return 0;
+        }
+        let mut word = [0u8; 4];
+        let n = (cfg.len() - off).min(4);
+        word[..n].copy_from_slice(&cfg[off..off + n]);
+        u32::from_le_bytes(word)
+    }
+}
+
+impl Default for VirtioNetState {
+    fn default() -> Self {
+        Self {
+            mac: VIRTIO_NET_DEFAULT_MAC,
+            pending_rx: VecDeque::new(),
+            tx_frames: 0,
+            rx_frames: 0,
+            rx_dropped: 0,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Virtio-rng (device 4, Stage 5)
+// ---------------------------------------------------------------------------
+
+/// Host-side state of the virtio-rng device. Stateless apart
+/// from the test-only seed: every request is filled from host
+/// entropy (`/dev/urandom`) at drain time, so there is nothing
+/// to snapshot and nothing to reset.
+#[derive(Default)]
+pub struct VirtioRngState {
+    /// Test-only deterministic fill (xorshift from this seed).
+    /// `None` in production: fills come from `/dev/urandom`.
+    pub test_seed: Option<u64>,
+}
+
+/// Fill `buf` with host entropy from `/dev/urandom`. On a read
+/// failure (no urandom — not expected on Linux), fall back to a
+/// xorshift stream seeded from the wall clock and the process
+/// id, so the device still returns bytes instead of stalling
+/// the guest. This is entropy for the guest's pool, not key
+/// material for the host: the fallback is documented, not
+/// silent.
+pub fn fill_random(buf: &mut [u8]) {
+    use std::io::Read;
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        if f.read_exact(buf).is_ok() {
+            return;
+        }
+    }
+    let mut seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9e37_79b9_7f4a_7c15)
+        ^ (std::process::id() as u64).wrapping_mul(0x2545_f491_4f6c_dd1d);
+    xorshift_fill(&mut seed, buf);
+}
+
+/// Deterministic xorshift64* fill, used only for the rng
+/// test-seed path (and as the `/dev/urandom` fallback above).
+/// The stream advances through `seed`, so successive fills
+/// differ even with a fixed seed.
+fn xorshift_fill(seed: &mut u64, buf: &mut [u8]) {
+    if *seed == 0 {
+        *seed = 0x9e37_79b9_7f4a_7c15;
+    }
+    for chunk in buf.chunks_mut(8) {
+        let mut x = *seed;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        *seed = x;
+        let v = x.wrapping_mul(0x2545_f491_4f6c_dd1d);
+        let n = chunk.len();
+        chunk.copy_from_slice(&v.to_le_bytes()[..n]);
     }
 }
 
@@ -948,7 +1197,7 @@ fn handle_gpu_cmd(
                     let mut dst = [0u8; 416];
                     dst[0..4].copy_from_slice(&VIRTIO_GPU_RESP_OK_DISPLAY_INFO.to_le_bytes());
                     dst[24..28].copy_from_slice(&1u32.to_le_bytes()); // num_scanouts
-                    // Entry 0 at 32: rect x=0, y=0, w, h; enabled.
+                                                                      // Entry 0 at 32: rect x=0, y=0, w, h; enabled.
                     dst[40..44].copy_from_slice(&gpu.scanout_width.to_le_bytes());
                     dst[44..48].copy_from_slice(&gpu.scanout_height.to_le_bytes());
                     dst[48..52].copy_from_slice(&1u32.to_le_bytes()); // enabled
@@ -1159,6 +1408,214 @@ pub fn process_input_queue(ram: &Ram, mmio: &mut VirtioMmio) -> usize {
     delivered
 }
 
+/// Drain the virtio-net queues (TX queue 1, then RX queue 0).
+/// TX frames are looped back into `pending_rx`; RX then
+/// delivers them to the guest's posted buffers.
+pub fn process_net_queues(ram: &Ram, mmio: &mut VirtioMmio) {
+    process_net_tx_queue(ram, mmio);
+    process_net_rx_queue(ram, mmio);
+}
+
+fn net_queue_ready(mmio: &VirtioMmio, q: usize) -> bool {
+    mmio.queues.len() > q
+        && mmio.queues[q].ready
+        && mmio.queues[q].desc_addr != 0
+        && mmio.queues[q].avail_addr != 0
+        && mmio.queues[q].used_addr != 0
+}
+
+/// Process the virtio-net TX queue (queue 1): strip the
+/// virtio-net header (10 bytes legacy, 12 modern) from each
+/// submitted chain and loop the frame back into `pending_rx`.
+/// A TX completion writes nothing back, so the used length is
+/// 0 (spec §2.6.8: the used length is the bytes the device
+/// wrote — here, none).
+fn process_net_tx_queue(ram: &Ram, mmio: &mut VirtioMmio) {
+    // Presence / readiness / header size first (whole-`mmio`
+    // borrows), then the disjoint `net` field borrow below —
+    // the two cannot overlap or the borrow checker refuses.
+    if mmio.net.is_none() || !net_queue_ready(mmio, 1) {
+        return;
+    }
+    let hdr_len = mmio.net_hdr_len();
+    let Some(net) = &mut mmio.net else {
+        return;
+    };
+    let avail_idx = match mmio.queues[1].avail_idx(ram) {
+        Some(i) => i,
+        None => return,
+    };
+    while mmio.queues[1].last_avail_idx != avail_idx {
+        let head = match mmio.queues[1].avail_head(ram, mmio.queues[1].last_avail_idx) {
+            Some(h) => h,
+            None => break,
+        };
+        let chain = match read_chain(ram, mmio.queues[1].desc_addr, head) {
+            Some(c) => c,
+            None => break,
+        };
+        // The whole readable chain is header + frame; the header
+        // is normally its own first descriptor, but treating the
+        // chain as one byte stream also handles a guest that
+        // packs header and data into one buffer.
+        let mut bytes: Vec<u8> = Vec::new();
+        for (addr, len, writable) in &chain {
+            if *writable {
+                continue;
+            }
+            if let Some(b) = ram.read_slice(*addr, *len as usize) {
+                bytes.extend_from_slice(&b);
+            }
+        }
+        if bytes.len() > hdr_len {
+            let frame = bytes[hdr_len..].to_vec();
+            net.pending_rx.push_back(frame);
+            net.tx_frames += 1;
+        }
+        mmio.queues[1].push_used(ram, head as u32, 0);
+        mmio.queues[1].last_avail_idx = mmio.queues[1].last_avail_idx.wrapping_add(1);
+        mmio.interrupt_status |= 1;
+        let avail_idx = match mmio.queues[1].avail_idx(ram) {
+            Some(i) => i,
+            None => break,
+        };
+        if mmio.queues[1].last_avail_idx == avail_idx {
+            break;
+        }
+    }
+}
+
+/// Process the virtio-net RX queue (queue 0): deliver each
+/// pending frame into a posted writable chain, prefixed with a
+/// zeroed virtio-net header. A frame that does not fit the
+/// chain's writable capacity is dropped (counted in
+/// `rx_dropped`) instead of being split — the guest posts
+/// buffers sized for the MTU, so a too-small buffer is a
+/// driver error, not a partial frame.
+fn process_net_rx_queue(ram: &Ram, mmio: &mut VirtioMmio) {
+    if mmio.net.is_none() || !net_queue_ready(mmio, 0) {
+        return;
+    }
+    let hdr_len = mmio.net_hdr_len();
+    let Some(net) = &mut mmio.net else {
+        return;
+    };
+    let avail_idx = match mmio.queues[0].avail_idx(ram) {
+        Some(i) => i,
+        None => return,
+    };
+    while mmio.queues[0].last_avail_idx != avail_idx && !net.pending_rx.is_empty() {
+        let head = match mmio.queues[0].avail_head(ram, mmio.queues[0].last_avail_idx) {
+            Some(h) => h,
+            None => break,
+        };
+        let chain = match read_chain(ram, mmio.queues[0].desc_addr, head) {
+            Some(c) => c,
+            None => break,
+        };
+        let frame = net.pending_rx.front().unwrap().clone();
+        let capacity: u32 = chain
+            .iter()
+            .filter(|(_, _, w)| *w)
+            .map(|(_, l, _)| *l)
+            .sum();
+        if (hdr_len + frame.len()) as u32 > capacity {
+            net.pending_rx.pop_front();
+            net.rx_dropped += 1;
+            continue;
+        }
+        // Write header (all zeros: no checksum offload, no GSO,
+        // one buffer) then the frame, across the writable
+        // descriptors in chain order.
+        let mut payload = vec![0u8; hdr_len];
+        payload.extend_from_slice(&frame);
+        let mut pos = 0usize;
+        for (addr, len, writable) in &chain {
+            if !*writable || pos >= payload.len() {
+                continue;
+            }
+            let n = (*len as usize).min(payload.len() - pos);
+            if !ram.write_slice(*addr, &payload[pos..pos + n]) {
+                break;
+            }
+            pos += n;
+        }
+        if pos != payload.len() {
+            // A RAM write failed mid-frame: drop the frame and
+            // do not consume the buffer — the next drain retries
+            // with the next posted buffer.
+            net.pending_rx.pop_front();
+            net.rx_dropped += 1;
+            continue;
+        }
+        net.pending_rx.pop_front();
+        net.rx_frames += 1;
+        mmio.queues[0].push_used(ram, head as u32, payload.len() as u32);
+        mmio.queues[0].last_avail_idx = mmio.queues[0].last_avail_idx.wrapping_add(1);
+        mmio.interrupt_status |= 1;
+        let avail_idx = match mmio.queues[0].avail_idx(ram) {
+            Some(i) => i,
+            None => break,
+        };
+        if mmio.queues[0].last_avail_idx == avail_idx {
+            break;
+        }
+    }
+}
+
+/// Process the virtio-rng request queue (queue 0): fill every
+/// writable buffer in each submitted chain with host entropy
+/// and complete it with the number of bytes written.
+pub fn process_rng_queue(ram: &Ram, mmio: &mut VirtioMmio) {
+    if mmio.rng.is_none() || !net_queue_ready(mmio, 0) {
+        return;
+    }
+    // Deterministic test stream, advanced across buffers and
+    // written back so successive fills differ.
+    let mut test_seed = mmio.rng.as_ref().unwrap().test_seed;
+    let avail_idx = match mmio.queues[0].avail_idx(ram) {
+        Some(i) => i,
+        None => return,
+    };
+    while mmio.queues[0].last_avail_idx != avail_idx {
+        let head = match mmio.queues[0].avail_head(ram, mmio.queues[0].last_avail_idx) {
+            Some(h) => h,
+            None => break,
+        };
+        let chain = match read_chain(ram, mmio.queues[0].desc_addr, head) {
+            Some(c) => c,
+            None => break,
+        };
+        let mut written = 0u32;
+        for (addr, len, writable) in &chain {
+            if !*writable || *len == 0 {
+                continue;
+            }
+            let mut buf = vec![0u8; *len as usize];
+            match &mut test_seed {
+                Some(seed) => xorshift_fill(seed, &mut buf),
+                None => fill_random(&mut buf),
+            }
+            if ram.write_slice(*addr, &buf) {
+                written += *len;
+            }
+        }
+        if let Some(r) = &mut mmio.rng {
+            r.test_seed = test_seed;
+        }
+        mmio.queues[0].push_used(ram, head as u32, written);
+        mmio.queues[0].last_avail_idx = mmio.queues[0].last_avail_idx.wrapping_add(1);
+        mmio.interrupt_status |= 1;
+        let avail_idx = match mmio.queues[0].avail_idx(ram) {
+            Some(i) => i,
+            None => break,
+        };
+        if mmio.queues[0].last_avail_idx == avail_idx {
+            break;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1232,6 +1689,43 @@ mod tests {
             let idx = self.avail_next;
             self.avail_next = self.avail_next.wrapping_add(1);
             self.set_avail(idx, head);
+        }
+
+        /// Program a second queue (e.g. virtio-net TX, queue 1)
+        /// at the given RAM addresses and mark it ready.
+        fn setup_q(&mut self, q: usize, desc: u64, avail: u64, used: u64) {
+            if self.mmio.queues.len() <= q {
+                self.mmio.queues.resize_with(q + 1, VirtQueue::new);
+            }
+            self.mmio.queues[q].desc_addr = desc;
+            self.mmio.queues[q].avail_addr = avail;
+            self.mmio.queues[q].used_addr = used;
+            self.mmio.queues[q].ready = true;
+        }
+
+        fn set_desc_q(&mut self, base: u64, idx: u16, addr: u64, len: u32, flags: u16, next: u16) {
+            let at = base + idx as u64 * 16;
+            assert!(self.ram.write_u64(at, addr));
+            assert!(self.ram.write_u32(at + 8, len));
+            assert!(self.ram.write_u16(at + 12, flags));
+            assert!(self.ram.write_u16(at + 14, next));
+        }
+
+        fn set_avail_q(&mut self, base: u64, idx: u16, head: u16) {
+            assert!(self.ram.write_u16(base + 2, idx + 1));
+            assert!(self.ram.write_u16(base + 4 + (idx as u64 % 256) * 2, head));
+        }
+
+        fn used_entry_q(&self, used_base: u64, slot: usize) -> (u32, u32) {
+            let base = used_base + 4 + slot as u64 * 8;
+            (
+                self.ram.read_u32(base).unwrap(),
+                self.ram.read_u32(base + 4).unwrap(),
+            )
+        }
+
+        fn used_idx_q(&self, used_base: u64) -> u16 {
+            self.ram.read_u16(used_base + 2).unwrap()
         }
 
         fn set_desc(&mut self, idx: u16, addr: u64, len: u32, flags: u16, next: u16) {
@@ -1380,11 +1874,7 @@ mod tests {
         h.submit(0);
         process_blk_queue(&h.ram, &mut h.mmio);
         assert_eq!(h.peek_u8(status), 0); // status OK
-        assert!(
-            h.peek(data, 512)
-                .iter()
-                .all(|&b| b == 0xaa)
-        );
+        assert!(h.peek(data, 512).iter().all(|&b| b == 0xaa));
         // Used length is the bytes the device *wrote* (spec §2.6.8):
         // the data buffer plus the status byte — not the readable
         // request header (the old code summed the whole chain,
@@ -1470,11 +1960,7 @@ mod tests {
         let resp = gpu_cmd(&mut h, &req, 24);
         process_gpu_queue(&h.ram, &mut h.mmio);
         assert_eq!(
-            u32::from_le_bytes(
-                h.peek(resp, 4)
-                    .try_into()
-                    .unwrap()
-            ),
+            u32::from_le_bytes(h.peek(resp, 4).try_into().unwrap()),
             VIRTIO_GPU_RESP_OK_NODATA
         );
         assert!(h.mmio.gpu.as_ref().unwrap().resources.contains_key(&7));
@@ -1490,11 +1976,7 @@ mod tests {
         let resp = gpu_cmd(&mut h, &req, 24);
         process_gpu_queue(&h.ram, &mut h.mmio);
         assert_eq!(
-            u32::from_le_bytes(
-                h.peek(resp, 4)
-                    .try_into()
-                    .unwrap()
-            ),
+            u32::from_le_bytes(h.peek(resp, 4).try_into().unwrap()),
             VIRTIO_GPU_RESP_OK_NODATA
         );
         let gpu = h.mmio.gpu.as_ref().unwrap();
@@ -1522,11 +2004,7 @@ mod tests {
         h.submit(0);
         process_gpu_queue(&h.ram, &mut h.mmio);
         assert_eq!(
-            u32::from_le_bytes(
-                h.peek(resp_addr, 4)
-                    .try_into()
-                    .unwrap()
-            ),
+            u32::from_le_bytes(h.peek(resp_addr, 4).try_into().unwrap()),
             VIRTIO_GPU_RESP_OK_NODATA
         );
 
@@ -1542,11 +2020,7 @@ mod tests {
         let resp = gpu_cmd(&mut h, &req, 24);
         process_gpu_queue(&h.ram, &mut h.mmio);
         assert_eq!(
-            u32::from_le_bytes(
-                h.peek(resp, 4)
-                    .try_into()
-                    .unwrap()
-            ),
+            u32::from_le_bytes(h.peek(resp, 4).try_into().unwrap()),
             VIRTIO_GPU_RESP_OK_NODATA
         );
         let gpu = h.mmio.gpu.as_ref().unwrap();
@@ -1562,43 +2036,23 @@ mod tests {
         let req = gpu_hdr(VIRTIO_GPU_CMD_GET_DISPLAY_INFO).to_vec();
         let resp = gpu_cmd(&mut h, &req, 416);
         process_gpu_queue(&h.ram, &mut h.mmio);
-        let rtype = u32::from_le_bytes(
-            h.peek(resp, 4)
-                .try_into()
-                .unwrap(),
-        );
+        let rtype = u32::from_le_bytes(h.peek(resp, 4).try_into().unwrap());
         assert_eq!(rtype, VIRTIO_GPU_RESP_OK_DISPLAY_INFO);
         assert_eq!(
-            u32::from_le_bytes(
-                h.peek(resp + 24, 4)
-                    .try_into()
-                    .unwrap()
-            ),
+            u32::from_le_bytes(h.peek(resp + 24, 4).try_into().unwrap()),
             1 // num_scanouts
         );
         // Entry 0 at offset 32: rect x, y, w, h, enabled, flags.
         assert_eq!(
-            u32::from_le_bytes(
-                h.peek(resp + 40, 4)
-                    .try_into()
-                    .unwrap()
-            ),
+            u32::from_le_bytes(h.peek(resp + 40, 4).try_into().unwrap()),
             1024
         );
         assert_eq!(
-            u32::from_le_bytes(
-                h.peek(resp + 44, 4)
-                    .try_into()
-                    .unwrap()
-            ),
+            u32::from_le_bytes(h.peek(resp + 44, 4).try_into().unwrap()),
             768
         );
         assert_eq!(
-            u32::from_le_bytes(
-                h.peek(resp + 48, 4)
-                    .try_into()
-                    .unwrap()
-            ),
+            u32::from_le_bytes(h.peek(resp + 48, 4).try_into().unwrap()),
             1 // enabled
         );
         assert_eq!(h.used_entry(0).1, 416); // used length is the full response
@@ -1607,11 +2061,7 @@ mod tests {
         let resp = gpu_cmd(&mut h, &req, 24);
         process_gpu_queue(&h.ram, &mut h.mmio);
         assert_eq!(
-            u32::from_le_bytes(
-                h.peek(resp, 4)
-                    .try_into()
-                    .unwrap()
-            ),
+            u32::from_le_bytes(h.peek(resp, 4).try_into().unwrap()),
             VIRTIO_GPU_RESP_ERR_UNSPEC
         );
     }
@@ -1687,11 +2137,7 @@ mod tests {
         h.submit(0);
         process_blk_queue(&h.ram, &mut h.mmio);
         assert_eq!(h.peek_u8(status), 0); // status OK
-        assert!(
-            h.peek(data, 512)
-                .iter()
-                .all(|&b| b == 0xaa)
-        );
+        assert!(h.peek(data, 512).iter().all(|&b| b == 0xaa));
         // Used length is the bytes the device wrote (data + status),
         // not the whole chain including the readable header.
         assert_eq!(h.used_entry(0), (0, 512 + 1));
@@ -1732,11 +2178,7 @@ mod tests {
         h.submit(0);
         process_blk_queue(&h.ram, &mut h.mmio);
         assert_eq!(h.peek_u8(status), 0);
-        assert!(
-            h.peek(data, 512)
-                .iter()
-                .all(|&b| b == 0xaa)
-        );
+        assert!(h.peek(data, 512).iter().all(|&b| b == 0xaa));
         assert_eq!(h.used_idx(), 1);
     }
 
@@ -1765,5 +2207,187 @@ mod tests {
         // Unknown selection: size 0.
         input.write(0x100, 0x42);
         assert_eq!((input.read(0x100) >> 16) & 0xff, 0);
+    }
+
+    // -- virtio-net / virtio-rng (Stage 5) --------------------
+
+    #[test]
+    fn net_device_identifies_and_negotiates_features() {
+        let mut net = VirtioMmio::new(VirtioDeviceKind::Net);
+        assert_eq!(net.read(0x008), 1);
+        // Legacy: MAC + STATUS, no VERSION_1.
+        net.write(0x014, 1);
+        assert_eq!(net.read(0x010), 0);
+        net.write(0x014, 0);
+        assert_eq!(
+            net.read(0x010),
+            (VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS) as u32
+        );
+        // Modern: VERSION_1 in the high bank.
+        let mut modern = VirtioMmio::new_modern(VirtioDeviceKind::Net);
+        assert_eq!(modern.read(0x004), VIRTIO_VERSION_MODERN);
+        modern.write(0x014, 1);
+        assert_eq!(modern.read(0x010), 1);
+        modern.write(0x014, 0);
+        assert_eq!(
+            modern.read(0x010),
+            (VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS) as u32
+        );
+        // Config: MAC at 0, link-up status at 6, one queue
+        // pair at 8, MTU 1500 at 10.
+        assert_eq!(&net.read(0x100).to_le_bytes(), b"\x52\x54\x00\x12");
+        assert_eq!(&net.read(0x104).to_le_bytes(), b"\x34\x56\x01\x00");
+        assert_eq!(net.read(0x108) & 0xffff, 1); // max_virtqueue_pairs
+        assert_eq!(net.read(0x108) >> 16, 1500); // mtu
+        assert_eq!(net.read(0x10c), 0);
+        // Config is read-only: a write does not change the MAC.
+        net.write(0x100, 0xdead_beef);
+        assert_eq!(&net.read(0x100).to_le_bytes(), b"\x52\x54\x00\x12");
+    }
+
+    #[test]
+    fn rng_device_identifies() {
+        let mut rng = VirtioMmio::new(VirtioDeviceKind::Rng);
+        assert_eq!(rng.read(0x008), 4);
+        rng.write(0x014, 0);
+        assert_eq!(rng.read(0x010), 0); // no device features
+        let mut modern = VirtioMmio::new_modern(VirtioDeviceKind::Rng);
+        modern.write(0x014, 1);
+        assert_eq!(modern.read(0x010), 1); // VERSION_1 only
+                                           // No config space.
+        assert_eq!(rng.read(0x100), 0);
+        assert_eq!(rng.read(0x104), 0);
+    }
+
+    /// Net harness addresses for the TX queue (queue 1), kept
+    /// clear of the queue-0 rings and the BUF buffers.
+    const TX_DESC: u64 = crate::RAM_BASE + 0x5000;
+    const TX_AVAIL: u64 = crate::RAM_BASE + 0x6000;
+    const TX_USED: u64 = crate::RAM_BASE + 0x7000;
+
+    #[test]
+    fn net_tx_loops_back_to_rx() {
+        let mut h = QueueHarness::new(VirtioDeviceKind::Net);
+        h.setup_q(1, TX_DESC, TX_AVAIL, TX_USED);
+        // RX buffer (queue 0, writable, 2048 bytes) at BUF+0x800.
+        let rx_buf = BUF + 0x800;
+        h.set_desc(0, rx_buf, 2048, VIRTQ_DESC_F_WRITE, 0);
+        h.submit(0);
+        // TX chain (queue 1): 10-byte legacy header + a frame
+        // split across two readable descriptors.
+        let frame: Vec<u8> = (0..100u8).collect();
+        let hdr = BUF;
+        let data = BUF + 0x100;
+        h.poke(hdr, &[0u8; 10]);
+        h.poke(data, &frame);
+        h.set_desc_q(TX_DESC, 0, hdr, 10, VIRTQ_DESC_F_NEXT, 1);
+        h.set_desc_q(TX_DESC, 1, data, 100, 0, 0);
+        h.set_avail_q(TX_AVAIL, 0, 0);
+        process_net_queues(&h.ram, &mut h.mmio);
+        let net = h.mmio.net.as_ref().unwrap();
+        assert_eq!(net.tx_frames, 1);
+        assert_eq!(net.rx_frames, 1);
+        assert!(net.pending_rx.is_empty());
+        // TX completion writes nothing back.
+        assert_eq!(h.used_entry_q(TX_USED, 0), (0, 0));
+        assert_eq!(h.used_idx_q(TX_USED), 1);
+        // RX got a zeroed 10-byte header plus the frame.
+        assert_eq!(h.used_entry(0), (0, 10 + 100));
+        assert_eq!(h.used_idx(), 1);
+        let got = h.peek(rx_buf, 110);
+        assert_eq!(&got[..10], &[0u8; 10]);
+        assert_eq!(&got[10..], &frame[..]);
+        assert_ne!(h.mmio.interrupt_status & 1, 0);
+    }
+
+    #[test]
+    fn net_modern_header_is_12_bytes() {
+        let mut h = QueueHarness::new(VirtioDeviceKind::Net);
+        // Negotiate VERSION_1 like a modern guest: the high
+        // feature bank bit 32 lands in driver_features.
+        h.mmio.write(0x024, 1);
+        h.mmio.write(0x020, 1);
+        assert_eq!(h.mmio.net_hdr_len(), 12);
+        h.setup_q(1, TX_DESC, TX_AVAIL, TX_USED);
+        let rx_buf = BUF + 0x800;
+        h.set_desc(0, rx_buf, 2048, VIRTQ_DESC_F_WRITE, 0);
+        h.submit(0);
+        let frame = vec![0xabu8; 20];
+        h.poke(BUF, &[0u8; 12]);
+        h.poke(BUF + 0x100, &frame);
+        h.set_desc_q(TX_DESC, 0, BUF, 12, VIRTQ_DESC_F_NEXT, 1);
+        h.set_desc_q(TX_DESC, 1, BUF + 0x100, 20, 0, 0);
+        h.set_avail_q(TX_AVAIL, 0, 0);
+        process_net_queues(&h.ram, &mut h.mmio);
+        assert_eq!(h.used_entry(0), (0, 12 + 20));
+        assert_eq!(&h.peek(rx_buf, 32)[12..], &frame[..]);
+    }
+
+    #[test]
+    fn net_injected_frame_is_delivered_and_oversize_is_dropped() {
+        // Inject path: a host/NAT backend would call this; the
+        // frame must reach the guest's RX buffer, and nothing
+        // else ever receives it (no host LAN: the only sink for
+        // a frame is pending_rx -> RX).
+        let mut h = QueueHarness::new(VirtioDeviceKind::Net);
+        let frame = vec![0x11u8; 64];
+        assert!(h.mmio.inject_net_frame(frame.clone()));
+        let rx_buf = BUF + 0x800;
+        h.set_desc(0, rx_buf, 2048, VIRTQ_DESC_F_WRITE, 0);
+        h.submit(0);
+        process_net_queues(&h.ram, &mut h.mmio);
+        assert_eq!(h.used_entry(0), (0, 10 + 64));
+        assert_eq!(&h.peek(rx_buf, 74)[10..], &frame[..]);
+        assert!(h.mmio.net.as_ref().unwrap().pending_rx.is_empty());
+
+        // Too-small RX buffer: the frame is dropped, the buffer
+        // is not consumed, and the drop is counted.
+        let mut h = QueueHarness::new(VirtioDeviceKind::Net);
+        assert!(h.mmio.inject_net_frame(vec![0x22u8; 100]));
+        h.set_desc(0, BUF + 0x800, 16, VIRTQ_DESC_F_WRITE, 0);
+        h.submit(0);
+        process_net_queues(&h.ram, &mut h.mmio);
+        let net = h.mmio.net.as_ref().unwrap();
+        assert_eq!(net.rx_dropped, 1);
+        assert_eq!(net.rx_frames, 0);
+        assert_eq!(h.used_idx(), 0);
+        assert!(net.pending_rx.is_empty());
+        // A non-net device refuses injection.
+        let mut blk = VirtioMmio::new(VirtioDeviceKind::Block);
+        assert!(!blk.inject_net_frame(vec![1, 2, 3]));
+    }
+
+    #[test]
+    fn rng_fills_buffers_with_test_seed_and_host_entropy() {
+        // Deterministic path: the buffer must equal the
+        // xorshift stream from the seed, and a second fill
+        // must continue the stream (not repeat it).
+        let mut h = QueueHarness::new(VirtioDeviceKind::Rng);
+        h.mmio.set_rng_test_seed(42);
+        h.set_desc(0, BUF, 64, VIRTQ_DESC_F_WRITE, 0);
+        h.submit(0);
+        process_rng_queue(&h.ram, &mut h.mmio);
+        assert_eq!(h.used_entry(0), (0, 64));
+        assert_eq!(h.used_idx(), 1);
+        let mut seed = 42u64;
+        let mut expected = vec![0u8; 64];
+        xorshift_fill(&mut seed, &mut expected);
+        assert_eq!(h.peek(BUF, 64), expected);
+        // Second request continues the stream.
+        h.set_desc(1, BUF + 0x100, 16, VIRTQ_DESC_F_WRITE, 0);
+        h.submit(1);
+        process_rng_queue(&h.ram, &mut h.mmio);
+        let mut expected2 = vec![0u8; 16];
+        xorshift_fill(&mut seed, &mut expected2);
+        assert_eq!(h.peek(BUF + 0x100, 16), expected2);
+
+        // Host-entropy path (no seed): fills the buffer; the
+        // content is unchecked — only the length is asserted.
+        let mut h = QueueHarness::new(VirtioDeviceKind::Rng);
+        h.set_desc(0, BUF, 32, VIRTQ_DESC_F_WRITE, 0);
+        h.submit(0);
+        process_rng_queue(&h.ram, &mut h.mmio);
+        assert_eq!(h.used_entry(0), (0, 32));
+        assert_ne!(h.mmio.interrupt_status & 1, 0);
     }
 }

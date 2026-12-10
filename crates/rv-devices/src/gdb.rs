@@ -6,50 +6,86 @@
 //! remote protocol over TCP (the `$payload#<checksum>` framing,
 //! `+`/`-` acks, `QStartNoAckMode`, Ctrl-C interrupt).
 //!
-//! Supported packets (RISC-V rv64, 66 registers: x0-x31, pc,
-//! f0-f31, fcsr — the layout real `gdb-multiarch` expects for
-//! riscv64 when no target description is supplied; the stub also
-//! answers `qXfer:features:read:target.xml` with the same layout):
+//! Supported packets (RISC-V rv64, 100 registers: x0-x31, pc,
+//! f0-f31, fcsr, plus 34 CSRs — the layout real
+//! `gdb-multiarch` expects for riscv64 when no target
+//! description is supplied; the stub also answers
+//! `qXfer:features:read:target.xml` with the same layout, and
+//! serves the included `riscv-64bit-cpu.xml`,
+//! `riscv-64bit-fpu.xml`, and `riscv-64bit-csr.xml` files):
 //!
 //! * `?` — halt reason (`S05`, SIGTRAP).
-//! * `qSupported`, `QStartNoAckMode`, `qXfer:features:read:target.xml`.
+//! * `qSupported`, `QStartNoAckMode`, `qXfer:features:read:*`.
 //! * `qfThreadInfo` / `qsThreadInfo`, `Hc` / `Hg`, `T` — harts
 //!   are GDB threads (thread id = hart id + 1; GDB thread 0 is
 //!   reserved, so hart 0 is thread 1). `Hc-1` / `Hg-1` mean all.
 //! * `g` / `G`, `p` / `P` — register read/write (little-endian
-//!   8-byte values, hex-encoded).
+//!   8-byte values, hex-encoded). Registers 66..99 are the CSRs
+//!   in [`CSR_REGS`] order (`cycle`, `time`, `instret`,
+//!   S CSRs, M CSRs); writes go through the CSR file's WARL /
+//!   read-only rules, so writing `misa` or `cycle` is ignored
+//!   and reads back the old value. `fflags` / `frm` are not
+//!   separate registers — they are the two halves of `fcsr`
+//!   (register 65).
 //! * `m` / `M` — memory read/write **through Sv39 translation**
 //!   (virtual addresses, as the guest sees them), byte by byte
 //!   so a read may cross a page boundary.
+//! * `X` — binary memory write, same target as `M` but with
+//!   GDB's escaped binary payload (`0x7d` + byte^`0x20` escapes
+//!   `$`, `#`, `}`, and `0x7d` itself). Added in Tier 2 Stage 3;
+//!   the packet reader carries raw bytes for this packet so
+//!   non-UTF-8 data is not mangled by a lossy string conversion.
 //! * `c` / `s` / `vCont` — continue (all harts, round-robin,
 //!   exactly the sequential runner's interleaving) and
-//!   single-step (current hart only). A continue stops on a
-//!   breakpoint, a Ctrl-C, a guest halt/failure, or the step
-//!   budget.
+//!   single-step (current hart only). `c` / `s` / `vCont;c` /
+//!   `vCont;s` accept an optional thread (`c:2`, `vCont;s:1`);
+//!   `vCont` also answers `t` (stop — a no-op while already
+//!   stopped, this is all-stop mode) and returns `E01` for
+//!   range stepping (`r`, not implemented). A continue stops on
+//!   a breakpoint, a watchpoint, a Ctrl-C, a guest halt/failure,
+//!   or the step budget.
 //! * `Z0` / `z0`, `Z1` / `z1` — software breakpoints. They are
 //!   **not** patched into guest memory (no `ebreak` overwrite, no
 //!   restore dance): the stub records the address and stops the
 //!   run when a hart's pc lands on it. That keeps a breakpoint
 //!   invisible to the guest and correct across the decode cache.
+//! * `Z2` / `z2` — hardware breakpoints: same pc-checked
+//!   behaviour as `Z0`/`Z1` (there is no breakpoint unit in
+//!   the CPU; from GDB's side the stop is identical — the
+//!   guest stops with pc on the address). Added in Stage 7.
+//! * `Z3` / `z3`, `Z4` / `z4` — read / write watchpoints
+//!   (Stage 7): installed in the CPU's memory-access path
+//!   (the translating bus checks every successful data
+//!   load/store against them), not by pc-checking. A hit
+//!   stops the guest after the triggering instruction has
+//!   retired (pc points at the next instruction) with the
+//!   correct stop reason (`T05rwatch:<addr>` /
+//!   `T05watch:<addr>`). The stub's own `m` / `M` / `X`
+//!   accesses do not trip a watchpoint; a faulting guest
+//!   access does not latch a hit; an AMO reports as a read
+//!   hit (its read is checked first); a multi-byte or vector
+//!   access reports after the whole instruction retires.
 //! * `qRcmd` monitor commands (the physical-memory diagnostic):
 //!   `phys <addr> <len>` reads **physical** memory (no
 //!   translation), `pte <va>` / `walk <va>` prints the Sv39
 //!   PTE chain for a VA, `satp` prints the current hart's satp,
-//!   `info` prints hart count + pcs, `help` lists them. This is
-//!   the diagnostic the Linux `__delay` stall needs: attach,
-//!   `monitor pte 0xffffffff80c02f58`, then
+//!   `info` prints hart count + pcs, `watch` lists the
+//!   installed breakpoints and watchpoints, `help` lists them.
+//!   This is the diagnostic the Linux `__delay` stall needs:
+//!   attach, `monitor pte 0xffffffff80c02f58`, then
 //!   `monitor phys 0x80e02f58 4`.
 //! * `k` / `D` — kill / detach: both end the run (the stub does
 //!   not keep the guest running headless after detach in this
 //!   stage — see the limits below).
 //!
-//! Limits (Stage 1): single-threaded only — `--parallel` is
-//! ignored with a warning when the stub is on, because the
-//! stub steps the harts itself round-robin. No hardware
-//! breakpoints/watchpoints (`Z2`/`Z3`/`Z4` are refused), no
-//! `X` binary-memory writes, no reverse execution, no
-//! non-stop mode, no symbol lookup (`qSymbol` is answered
-//! `OK` and ignored). The stub binds loopback only; do not
+//! Limits (Stage 1, as updated in Stages 3 and 7):
+//! single-threaded only — `--parallel` is ignored with a
+//! warning when the stub is on, because the stub steps the
+//! harts itself round-robin. No reverse execution, no
+//! non-stop mode (`vCont;t` is answered only because the
+//! target is already stopped — it is not non-stop), no symbol
+//! lookup (`qSymbol` is answered `OK` and ignored), no
+//! detach-keep-running. The stub binds loopback only; do not
 //! expose the port beyond the machine running the emulator.
 
 use std::collections::{HashSet, VecDeque};
@@ -57,25 +93,105 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
 
-use rv_core::PteWalk;
+use rv_core::{
+    PteWalk, Watchpoint, WatchpointHit, WatchpointKind, CSR_CYCLE, CSR_INSTRET, CSR_MARCHID,
+    CSR_MCAUSE, CSR_MCOUNTEREN, CSR_MCOUNTINHIBIT, CSR_MEDELEG, CSR_MENVCFG, CSR_MEPC, CSR_MHARTID,
+    CSR_MIDELEG, CSR_MIE, CSR_MIMPID, CSR_MIP, CSR_MISA, CSR_MSCRATCH, CSR_MSTATUS, CSR_MTVAL,
+    CSR_MTVEC, CSR_MVENDORID, CSR_SATP, CSR_SCAUSE, CSR_SCOUNTEREN, CSR_SCOUNTOVF, CSR_SENVCFG,
+    CSR_SEPC, CSR_SIE, CSR_SIP, CSR_SSCRATCH, CSR_SSTATUS, CSR_STIMECMP, CSR_STVAL, CSR_STVEC,
+    CSR_TIME,
+};
 
 use crate::system::{SystemOutcome, SystemRunResult};
 
 /// Register count in the `g` packet: 32 GPRs + pc + 32 FP regs
-/// + fcsr.
-pub const GDB_REG_COUNT: usize = 66;
+/// + fcsr + the CSRs in [`CSR_REGS`].
+pub const GDB_REG_COUNT: usize = GDB_REG_CSR_BASE + CSR_REGS.len();
 /// Index of `pc` in the register list.
 pub const GDB_REG_PC: usize = 32;
 /// Index of `fcsr` in the register list.
 pub const GDB_REG_FCSR: usize = 65;
+/// First CSR register number in the `g` packet (see [`CSR_REGS`]).
+pub const GDB_REG_CSR_BASE: usize = 66;
+
+/// The CSRs exposed to GDB as registers 66..99, in this order:
+/// the live counters, then the S CSRs, then the M CSRs. Each
+/// entry is (GDB name, CSR address). `fflags` / `frm` are not
+/// listed — they are the halves of `fcsr` (register 65). Vector
+/// CSRs (`vstart`/`vl`/`vtype`/…) and the VS/HS CSRs are not
+/// exposed in this stage: GDB's CSR feature is a flat list and
+/// the guest-visible VS values are the same storage the S CSRs
+/// already show when virtualized.
+pub const CSR_REGS: &[(&str, u16)] = &[
+    ("cycle", CSR_CYCLE),
+    ("time", CSR_TIME),
+    ("instret", CSR_INSTRET),
+    ("sstatus", CSR_SSTATUS),
+    ("sie", CSR_SIE),
+    ("stvec", CSR_STVEC),
+    ("scounteren", CSR_SCOUNTEREN),
+    ("senvcfg", CSR_SENVCFG),
+    ("stimecmp", CSR_STIMECMP),
+    ("sscratch", CSR_SSCRATCH),
+    ("sepc", CSR_SEPC),
+    ("scause", CSR_SCAUSE),
+    ("stval", CSR_STVAL),
+    ("sip", CSR_SIP),
+    ("satp", CSR_SATP),
+    ("scountovf", CSR_SCOUNTOVF),
+    ("mstatus", CSR_MSTATUS),
+    ("misa", CSR_MISA),
+    ("medeleg", CSR_MEDELEG),
+    ("mideleg", CSR_MIDELEG),
+    ("mie", CSR_MIE),
+    ("mtvec", CSR_MTVEC),
+    ("mcounteren", CSR_MCOUNTEREN),
+    ("menvcfg", CSR_MENVCFG),
+    ("mcountinhibit", CSR_MCOUNTINHIBIT),
+    ("mscratch", CSR_MSCRATCH),
+    ("mepc", CSR_MEPC),
+    ("mcause", CSR_MCAUSE),
+    ("mtval", CSR_MTVAL),
+    ("mip", CSR_MIP),
+    ("mvendorid", CSR_MVENDORID),
+    ("marchid", CSR_MARCHID),
+    ("mimpid", CSR_MIMPID),
+    ("mhartid", CSR_MHARTID),
+];
+
+/// The CSR feature XML, built from [`CSR_REGS`] so the file
+/// and the `g` layout cannot drift apart. Served for
+/// `qXfer:features:read:riscv-64bit-csr.xml`.
+pub fn csr_xml() -> String {
+    let mut s = String::from(
+        "<?xml version=\"1.0\"?>\n<!DOCTYPE feature SYSTEM \"gdb-target.dtd\">\n<feature name=\"org.gnu.gdb.riscv.csr\">\n",
+    );
+    for (i, (name, _)) in CSR_REGS.iter().enumerate() {
+        s.push_str(&format!(
+            "<reg name=\"{name}\" bitsize=\"64\" type=\"int\" regnum=\"{}\"/>\n",
+            GDB_REG_CSR_BASE + i
+        ));
+    }
+    s.push_str("</feature>\n");
+    s
+}
 
 /// Minimal riscv64 target description, matching the `g` layout
-/// above (x0-x31, pc, f0-f31, fcsr). Sent for
-/// `qXfer:features:read:target.xml`.
+/// above. Sent for `qXfer:features:read:target.xml`; it
+/// includes the cpu / fpu / csr feature files below, which
+/// GDB fetches with separate `qXfer:features:read:` requests.
 pub const TARGET_XML: &str = r#"<?xml version="1.0"?>
 <!DOCTYPE target SYSTEM "gdb-target.dtd">
-<target version="1.0">
+<target version="1.0" xmlns:xi="http://www.w3.org/2001/XInclude">
 <architecture>riscv:rv64</architecture>
+<xi:include href="riscv-64bit-cpu.xml"/>
+<xi:include href="riscv-64bit-fpu.xml"/>
+<xi:include href="riscv-64bit-csr.xml"/>
+</target>"#;
+
+/// The CPU feature file (`riscv-64bit-cpu.xml`): x0-x31 + pc.
+pub const CPU_XML: &str = r#"<?xml version="1.0"?>
+<!DOCTYPE feature SYSTEM "gdb-target.dtd">
 <feature name="org.gnu.gdb.riscv.cpu">
 <reg name="x0" bitsize="64" type="code_ptr" regnum="0"/>
 <reg name="x1" bitsize="64" type="code_ptr" regnum="1"/>
@@ -111,6 +227,11 @@ pub const TARGET_XML: &str = r#"<?xml version="1.0"?>
 <reg name="x31" bitsize="64" type="code_ptr" regnum="31"/>
 <reg name="pc" bitsize="64" type="code_ptr" regnum="32"/>
 </feature>
+"#;
+
+/// The FPU feature file (`riscv-64bit-fpu.xml`): f0-f31 + fcsr.
+pub const FPU_XML: &str = r#"<?xml version="1.0"?>
+<!DOCTYPE feature SYSTEM "gdb-target.dtd">
 <feature name="org.gnu.gdb.riscv.fpu">
 <reg name="f0" bitsize="64" type="ieee_double" regnum="33"/>
 <reg name="f1" bitsize="64" type="ieee_double" regnum="34"/>
@@ -146,7 +267,7 @@ pub const TARGET_XML: &str = r#"<?xml version="1.0"?>
 <reg name="f31" bitsize="64" type="ieee_double" regnum="64"/>
 <reg name="fcsr" bitsize="32" type="int" regnum="65"/>
 </feature>
-</target>"#;
+"#;
 
 /// The emulator surface the stub needs. Implemented for
 /// [`crate::system::SystemEmulator`]; the protocol tests use a
@@ -182,6 +303,15 @@ pub trait GdbTarget {
     fn step_single(&mut self, hart: usize, blocks: bool) -> (Option<SystemOutcome>, u64);
     /// `Some(hart)` when a hart's pc is in `breakpoints`.
     fn breakpoint_hit(&self, breakpoints: &HashSet<u64>) -> Option<usize>;
+    /// Install `wps` as this target's watchpoints (Stage 7,
+    /// Z3/Z4) on every hart's memory-access path. Replaces any
+    /// previous set and clears a latched hit.
+    fn set_watchpoints(&mut self, _wps: &[Watchpoint]) {}
+    /// `Some((hart, hit))` when a hart's last data access hit
+    /// an installed watchpoint, else `None`.
+    fn watch_hit(&self) -> Option<(usize, WatchpointHit)> {
+        None
+    }
 }
 
 /// GDB packet checksum: sum of the payload bytes mod 256.
@@ -191,12 +321,52 @@ pub fn packet_checksum(payload: &[u8]) -> u8 {
 
 /// Encode `payload` as one `$...#xx` packet (no ack handling).
 pub fn encode_packet(payload: &str) -> Vec<u8> {
+    encode_packet_bytes(payload.as_bytes())
+}
+
+/// Encode raw `payload` bytes as one `$...#xx` packet (no ack
+/// handling). Needed for binary packets such as `X`, whose
+/// payload is not valid UTF-8.
+pub fn encode_packet_bytes(payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(payload.len() + 4);
     out.push(b'$');
-    out.extend_from_slice(payload.as_bytes());
+    out.extend_from_slice(payload);
     out.push(b'#');
-    let sum = packet_checksum(payload.as_bytes());
+    let sum = packet_checksum(payload);
     out.extend_from_slice(format!("{sum:02x}").as_bytes());
+    out
+}
+
+/// Unescape a GDB binary payload: `0x7d` followed by a byte
+/// means that byte XOR `0x20`. Returns `None` on a trailing
+/// escape with no following byte.
+pub fn unescape_binary(data: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut it = data.iter();
+    while let Some(&b) = it.next() {
+        if b == 0x7d {
+            let escaped = *it.next()?;
+            out.push(escaped ^ 0x20);
+        } else {
+            out.push(b);
+        }
+    }
+    Some(out)
+}
+
+/// Escape binary data the way GDB does for `X` packets: `$`,
+/// `#`, `}`, and `0x7d` itself are sent as `0x7d` followed by
+/// the byte XOR `0x20`.
+pub fn escape_binary(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    for &b in data {
+        if b == b'$' || b == b'#' || b == b'}' || b == 0x7d {
+            out.push(0x7d);
+            out.push(b ^ 0x20);
+        } else {
+            out.push(b);
+        }
+    }
     out
 }
 
@@ -285,8 +455,10 @@ pub fn format_pte_walk(walk: &PteWalk) -> String {
 /// What [`GdbServer::read_packet`] returned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Incoming {
-    /// A complete packet payload.
-    Packet(String),
+    /// A complete packet payload, as raw bytes. Text packets
+    /// are UTF-8; binary packets (`X`) are not, so the payload
+    /// must not go through a lossy string conversion here.
+    Packet(Vec<u8>),
     /// A Ctrl-C byte (0x03) arrived outside a packet.
     Interrupt,
     /// The client closed the connection.
@@ -309,6 +481,11 @@ pub struct GdbServer {
     /// Breakpoint addresses (software, pc-checked — see the
     /// module docs).
     breakpoints: HashSet<u64>,
+    /// Watchpoints (Stage 7): Z3 read / Z4 write ranges, in
+    /// guest virtual addresses, installed in the target's
+    /// memory-access path. Z2 hardware breakpoints live in
+    /// `breakpoints` above (pc-checked, like Z0/Z1).
+    watchpoints: Vec<Watchpoint>,
 }
 
 impl GdbServer {
@@ -338,6 +515,7 @@ impl GdbServer {
             no_ack: false,
             current_hart: 0,
             breakpoints: HashSet::new(),
+            watchpoints: Vec::new(),
         }
     }
 
@@ -400,8 +578,7 @@ impl GdbServer {
             if !self.no_ack {
                 let _ = self.stream.write_all(b"+");
             }
-            let text = String::from_utf8_lossy(&payload).into_owned();
-            return Ok(Incoming::Packet(text));
+            return Ok(Incoming::Packet(payload));
         }
     }
 
@@ -471,6 +648,19 @@ impl GdbServer {
         format!("S05thread:{};", self.current_hart + 1)
     }
 
+    /// Stop reply for a watchpoint hit on `hart`: the reason
+    /// names the kind — `watch` for a write (Z4), `rwatch`
+    /// for a read (Z3), `awatch` for an access watchpoint —
+    /// and the address is the watchpoint's own address.
+    fn stop_reply_watch(&self, hart: usize, hit: WatchpointHit) -> String {
+        let reason = match hit.kind {
+            WatchpointKind::Read => "rwatch",
+            WatchpointKind::Write => "watch",
+            WatchpointKind::Access => "awatch",
+        };
+        format!("T05{reason}:{:x};thread:{};", hit.addr, hart + 1)
+    }
+
     /// Handle one `qRcmd` monitor command; returns the text to
     /// send back (hex-encoded by the caller).
     fn monitor<T: GdbTarget>(&mut self, target: &mut T, cmd: &str) -> String {
@@ -478,8 +668,31 @@ impl GdbServer {
         match parts.as_slice() {
             [] => "empty monitor command".to_string(),
             ["help"] => {
-                "monitor commands: phys <addr> <len> | pte <va> | walk <va> | satp | info | help"
+                "monitor commands: phys <addr> <len> | pte <va> | walk <va> | satp | info | watch | help"
                     .to_string()
+            }
+            ["watch"] => {
+                let mut out = String::new();
+                let mut bps: Vec<u64> = self.breakpoints.iter().copied().collect();
+                bps.sort_unstable();
+                for addr in bps {
+                    out.push_str(&format!("breakpoint {:#x}\n", addr));
+                }
+                for wp in &self.watchpoints {
+                    let kind = match wp.kind {
+                        WatchpointKind::Read => "read",
+                        WatchpointKind::Write => "write",
+                        WatchpointKind::Access => "access",
+                    };
+                    out.push_str(&format!(
+                        "watchpoint {kind} {:#x} len {}\n",
+                        wp.addr, wp.len
+                    ));
+                }
+                if out.is_empty() {
+                    out.push_str("no breakpoints or watchpoints\n");
+                }
+                out
             }
             ["satp"] => format!(
                 "hart {} satp {:#x}",
@@ -525,15 +738,23 @@ impl GdbServer {
     fn handle_query<T: GdbTarget>(
         &mut self,
         target: &mut T,
-        packet: &str,
+        packet: &[u8],
     ) -> std::io::Result<QueryAction> {
         let reply = |s: &str| Ok(QueryAction::Reply(s.to_string()));
+        // `X` is the one binary packet: handle it from the raw
+        // bytes before any lossy UTF-8 conversion, or non-UTF-8
+        // data would be mangled.
+        if packet.first() == Some(&b'X') {
+            return self.binary_write(target, &packet[1..]);
+        }
+        let packet = String::from_utf8_lossy(packet).into_owned();
+        let packet = packet.as_str();
         if packet == "?" {
             return reply(&self.stop_reply());
         }
         if let Some(rest) = packet.strip_prefix("qSupported") {
             let _ = rest;
-            return reply("PacketSize=4096;QStartNoAckMode+;QThreadInfo+;vContSupported+;swbreak+;hwbreak-;qXfer:features:read+");
+            return reply("PacketSize=4096;QStartNoAckMode+;QThreadInfo+;vContSupported+;swbreak+;hwbreak+;qXfer:features:read+");
         }
         if packet == "QStartNoAckMode" {
             self.no_ack = true;
@@ -542,16 +763,36 @@ impl GdbServer {
         if packet == "!" {
             return reply("OK");
         }
-        if let Some(rest) = packet.strip_prefix("qXfer:features:read:target.xml:") {
-            // `offset,length` after the colon; the whole xml fits
-            // in one reply for any sane length.
+        if let Some(rest) = packet.strip_prefix("qXfer:features:read:") {
+            // `file:offset,length`. The target description is
+            // split into `target.xml` (which includes the three
+            // feature files) plus `riscv-64bit-cpu.xml`,
+            // `riscv-64bit-fpu.xml`, and `riscv-64bit-csr.xml`
+            // (Stage 7). The reply is chunked to the requested
+            // length: `m<chunk>` while more follows, `l<chunk>`
+            // for the last chunk (or `l` past the end).
+            let Some((file, rest)) = rest.split_once(':') else {
+                return reply("E01");
+            };
             let mut it = rest.split(',');
             let offset: usize = it.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-            let _len: usize = it.next().and_then(|s| s.parse().ok()).unwrap_or(4096);
-            if offset >= TARGET_XML.len() {
+            let len: usize = it.next().and_then(|s| s.parse().ok()).unwrap_or(4096);
+            let content: String = match file {
+                "target.xml" => TARGET_XML.to_string(),
+                "riscv-64bit-cpu.xml" => CPU_XML.to_string(),
+                "riscv-64bit-fpu.xml" => FPU_XML.to_string(),
+                "riscv-64bit-csr.xml" => csr_xml(),
+                _ => return reply("E01"),
+            };
+            if offset >= content.len() {
                 return reply("l");
             }
-            return reply(&format!("l{}", &TARGET_XML[offset..]));
+            let end = (offset + len).min(content.len());
+            let chunk = &content[offset..end];
+            if end < content.len() {
+                return reply(&format!("m{chunk}"));
+            }
+            return reply(&format!("l{chunk}"));
         }
         if packet == "qfThreadInfo" {
             let ids: Vec<String> = (1..=target.hart_count())
@@ -675,38 +916,90 @@ impl GdbServer {
         if let Some(rest) = packet.strip_prefix("z1,") {
             return self.breakpoint(rest, false);
         }
+        if let Some(rest) = packet.strip_prefix("Z2,") {
+            // Hardware breakpoint (Stage 7): pc-checked, like
+            // Z0/Z1 — there is no breakpoint unit in the CPU,
+            // but the stop a client sees is identical.
+            return self.breakpoint(rest, true);
+        }
+        if let Some(rest) = packet.strip_prefix("z2,") {
+            return self.breakpoint(rest, false);
+        }
+        if let Some(rest) = packet.strip_prefix("Z3,") {
+            return self.watchpoint(target, rest, WatchpointKind::Read, true);
+        }
+        if let Some(rest) = packet.strip_prefix("z3,") {
+            return self.watchpoint(target, rest, WatchpointKind::Read, false);
+        }
+        if let Some(rest) = packet.strip_prefix("Z4,") {
+            return self.watchpoint(target, rest, WatchpointKind::Write, true);
+        }
+        if let Some(rest) = packet.strip_prefix("z4,") {
+            return self.watchpoint(target, rest, WatchpointKind::Write, false);
+        }
         if packet.starts_with('Z') || packet.starts_with('z') {
-            return reply("E01"); // Z2/Z3/Z4: watchpoints unsupported
+            return reply("E01"); // unknown Z type
         }
         if packet == "vCont?" {
             return reply("vCont;c;s;t");
         }
         if let Some(rest) = packet.strip_prefix("vCont;") {
-            // First action wins; `c`/`s` optionally carry a thread
-            // (`c:1`, `s:2`) which this stub ignores (continue /
-            // step always apply to the current hart / all harts).
+            // First action wins (all-stop mode: only one thread
+            // runs at a time in practice). `c`/`s` optionally
+            // carry a thread (`c:1`, `s:2`, GDB thread id =
+            // hart + 1); a thread outside 1..=hart_count is
+            // E01. `t` is stop — a no-op while already stopped.
+            // `r` (range step) is not implemented.
             let first = rest.split(';').next().unwrap_or("");
-            if first == "c" || first.starts_with("c:") {
-                return Ok(QueryAction::Run(RunKind::Continue));
+            let (action, tid) = match first.split_once(':') {
+                Some((a, t)) => (a, t.parse::<usize>().ok()),
+                None => (first, None),
+            };
+            if let Some(tid) = tid {
+                if tid < 1 || tid > target.hart_count() {
+                    return reply("E01");
+                }
+                self.current_hart = tid - 1;
             }
-            if first == "s" || first.starts_with("s:") {
-                return Ok(QueryAction::Run(RunKind::Step));
+            match action {
+                "c" => return Ok(QueryAction::Run(RunKind::Continue)),
+                "s" => return Ok(QueryAction::Run(RunKind::Step)),
+                "t" => return reply("OK"),
+                _ => return reply("E01"),
             }
-            if first == "t" {
-                return reply("OK");
-            }
-            return reply("E01");
         }
-        if packet == "c" || packet.starts_with("c") && parse_hex_u64(&packet[1..]).is_some() {
-            if packet.len() > 1 {
+        if packet == "c"
+            || packet.starts_with("c:") && packet[2..].parse::<usize>().is_ok()
+            || packet.starts_with("c") && parse_hex_u64(&packet[1..]).is_some()
+        {
+            if let Some(tid) = packet
+                .strip_prefix("c:")
+                .and_then(|t| t.parse::<usize>().ok())
+            {
+                if tid < 1 || tid > target.hart_count() {
+                    return reply("E01");
+                }
+                self.current_hart = tid - 1;
+            } else if packet.len() > 1 && !packet.starts_with("c:") {
                 if let Some(addr) = parse_hex_u64(&packet[1..]) {
                     target.set_reg(self.current_hart, GDB_REG_PC, addr);
                 }
             }
             return Ok(QueryAction::Run(RunKind::Continue));
         }
-        if packet == "s" || packet.starts_with("s") && parse_hex_u64(&packet[1..]).is_some() {
-            if packet.len() > 1 {
+        if packet == "s"
+            || packet.starts_with("s:") && packet[2..].parse::<usize>().is_ok()
+            || packet.starts_with("s") && parse_hex_u64(&packet[1..]).is_some()
+        {
+            if let Some(tid) = packet
+                .strip_prefix("s:")
+                .and_then(|t| t.parse::<usize>().ok())
+            {
+                if tid < 1 || tid > target.hart_count() {
+                    return reply("E01");
+                }
+                self.current_hart = tid - 1;
+            } else if packet.len() > 1 && !packet.starts_with("s:") {
                 if let Some(addr) = parse_hex_u64(&packet[1..]) {
                     target.set_reg(self.current_hart, GDB_REG_PC, addr);
                 }
@@ -746,8 +1039,8 @@ impl GdbServer {
         Ok(QueryAction::Reply("OK".to_string()))
     }
 
-    /// `Z0`/`z0` (and `Z1`/`z1`): `addr,kind` — record or drop
-    /// the address in the breakpoint set.
+    /// `Z0`/`z0` (and `Z1`/`z1`/`Z2`/`z2`): `addr,kind` — record
+    /// or drop the address in the breakpoint set.
     fn breakpoint(&mut self, rest: &str, insert: bool) -> std::io::Result<QueryAction> {
         let addr = rest.split(',').next().unwrap_or("");
         let Some(addr) = parse_hex_u64(addr) else {
@@ -759,6 +1052,84 @@ impl GdbServer {
             self.breakpoints.remove(&addr);
         }
         Ok(QueryAction::Reply("OK".to_string()))
+    }
+
+    /// `Z3`/`z3` (read) / `Z4`/`z4` (write) watchpoints
+    /// (Stage 7): `addr,len` — both hex. Insert records the
+    /// range in the server's list and installs the whole list
+    /// in the target's memory-access path; remove drops it and
+    /// re-installs the rest. Length 0 or over 4096 is refused.
+    fn watchpoint<T: GdbTarget>(
+        &mut self,
+        target: &mut T,
+        rest: &str,
+        kind: WatchpointKind,
+        insert: bool,
+    ) -> std::io::Result<QueryAction> {
+        let reply = |s: &str| Ok(QueryAction::Reply(s.to_string()));
+        let mut it = rest.split(',');
+        let (Some(addr), Some(len)) = (
+            it.next().and_then(parse_hex_u64),
+            it.next().and_then(parse_hex_u64),
+        ) else {
+            return reply("E01");
+        };
+        if len == 0 || len > 4096 {
+            return reply("E01");
+        }
+        if insert {
+            let wp = Watchpoint { addr, len, kind };
+            if !self.watchpoints.contains(&wp) {
+                self.watchpoints.push(wp);
+            }
+        } else {
+            self.watchpoints
+                .retain(|wp| !(wp.addr == addr && wp.len == len && wp.kind == kind));
+        }
+        target.set_watchpoints(&self.watchpoints);
+        reply("OK")
+    }
+
+    /// `X addr,length:data` — binary memory write (Tier 2
+    /// Stage 3). `rest` is the raw bytes after the leading
+    /// `X`: hex address, decimal length (same convention as
+    /// the `M` handler in this file), a `:`, then the escaped
+    /// binary payload. Returns `OK` on success, `E01` on a
+    /// parse error, a length mismatch, or a target error.
+    fn binary_write<T: GdbTarget>(
+        &mut self,
+        target: &mut T,
+        rest: &[u8],
+    ) -> std::io::Result<QueryAction> {
+        let reply = |s: &str| Ok(QueryAction::Reply(s.to_string()));
+        let Some(colon) = rest.iter().position(|&b| b == b':') else {
+            return reply("E01");
+        };
+        let (head, data_raw) = rest.split_at(colon);
+        let data_raw = &data_raw[1..];
+        let head = match std::str::from_utf8(head) {
+            Ok(h) => h,
+            Err(_) => return reply("E01"),
+        };
+        let Some((addr, len)) = head.split_once(',') else {
+            return reply("E01");
+        };
+        let (Some(addr), Some(len)) = (parse_hex_u64(addr), len.parse::<usize>().ok()) else {
+            return reply("E01");
+        };
+        if len > 65536 {
+            return reply("E01");
+        }
+        let Some(bytes) = unescape_binary(data_raw) else {
+            return reply("E01");
+        };
+        if bytes.len() != len {
+            return reply("E01");
+        }
+        match target.write_va(self.current_hart, addr, &bytes) {
+            Ok(()) => reply("OK"),
+            Err(_) => reply("E01"),
+        }
     }
 
     /// Serve one client until the run ends or the client goes
@@ -865,7 +1236,21 @@ impl GdbServer {
                             if steps >= max_steps && ended.is_none() {
                                 ended = Some(SystemOutcome::MaxSteps);
                             }
-                            if self.send_packet(&self.stop_reply()).is_err() {
+                            // Stage 7: a single step over a load /
+                            // store that hits a watchpoint stops
+                            // with the watch reason, not plain S05.
+                            let watch = target.watch_hit();
+                            if watch.is_some() {
+                                target.set_watchpoints(&self.watchpoints);
+                            }
+                            let reply = match watch {
+                                Some((hart, hit)) => {
+                                    self.current_hart = hart;
+                                    self.stop_reply_watch(hart, hit)
+                                }
+                                None => self.stop_reply(),
+                            };
+                            if self.send_packet(&reply).is_err() {
                                 return SystemRunResult {
                                     outcome: SystemOutcome::Failed(
                                         "GDB client disconnected".to_string(),
@@ -879,6 +1264,7 @@ impl GdbServer {
                             // 256 rounds so a Ctrl-C is noticed
                             // without a syscall per round.
                             let mut rounds: u64 = 0;
+                            let mut watch_stop: Option<(usize, WatchpointHit)> = None;
                             loop {
                                 if ended.is_some() {
                                     break;
@@ -888,6 +1274,20 @@ impl GdbServer {
                                 rounds += 1;
                                 if let Some(o) = outcome {
                                     ended = Some(o);
+                                    break;
+                                }
+                                // Stage 7: a data access in this
+                                // round hit a watchpoint — stop
+                                // with the watch reason. Checked
+                                // before the breakpoint / budget
+                                // arms: the hit describes the
+                                // access that just retired.
+                                if let Some((hart, hit)) = target.watch_hit() {
+                                    self.current_hart = hart;
+                                    watch_stop = Some((hart, hit));
+                                    // Re-install the list to clear
+                                    // the latched hit (re-arms it).
+                                    target.set_watchpoints(&self.watchpoints);
                                     break;
                                 }
                                 if let Some(hart) = target.breakpoint_hit(&self.breakpoints) {
@@ -906,7 +1306,11 @@ impl GdbServer {
                             // stopped this run; drop it so it is
                             // not re-reported as a second interrupt.
                             self.discard_pending_interrupts();
-                            if self.send_packet(&self.stop_reply()).is_err() {
+                            let reply = match watch_stop {
+                                Some((hart, hit)) => self.stop_reply_watch(hart, hit),
+                                None => self.stop_reply(),
+                            };
+                            if self.send_packet(&reply).is_err() {
                                 return SystemRunResult {
                                     outcome: SystemOutcome::Failed(
                                         "GDB client disconnected".to_string(),
@@ -1007,10 +1411,16 @@ mod tests {
 
     /// Fake target: 4 KiB of memory at VA == PA, pc advancing
     /// 4 bytes per step. Drives the protocol tests without an
-    /// emulator.
+    /// emulator. Each `step_round` simulates one guest store
+    /// to 0x1000 (so a Z4 write watchpoint can fire) and each
+    /// `step_single` simulates one guest load from 0x1000 (so
+    /// a Z3 read watchpoint can fire) — the memory path the
+    /// real target checks in its translating bus.
     struct FakeTarget {
         regs: [u64; GDB_REG_COUNT],
         mem: Vec<u8>,
+        watchpoints: Vec<Watchpoint>,
+        watch_hit: Option<WatchpointHit>,
     }
 
     impl FakeTarget {
@@ -1021,6 +1431,23 @@ mod tests {
             Self {
                 regs,
                 mem: vec![0x11; 8192],
+                watchpoints: Vec::new(),
+                watch_hit: None,
+            }
+        }
+
+        fn note_access(&mut self, addr: u64, len: u64, kind: WatchpointKind) {
+            if self.watch_hit.is_some() {
+                return;
+            }
+            for wp in &self.watchpoints {
+                if wp.matches(addr, len, kind) {
+                    self.watch_hit = Some(WatchpointHit {
+                        addr: wp.addr,
+                        kind: wp.kind,
+                    });
+                    return;
+                }
             }
         }
     }
@@ -1080,10 +1507,16 @@ mod tests {
         }
         fn step_round(&mut self) -> (Option<SystemOutcome>, u64) {
             self.regs[GDB_REG_PC] = self.regs[GDB_REG_PC].wrapping_add(4);
+            // Simulated guest store to 0x1000 (see the struct docs).
+            self.mem[0x1000] = 0xaa;
+            self.note_access(0x1000, 1, WatchpointKind::Write);
             (None, 1)
         }
         fn step_single(&mut self, _hart: usize, _blocks: bool) -> (Option<SystemOutcome>, u64) {
             self.regs[GDB_REG_PC] = self.regs[GDB_REG_PC].wrapping_add(4);
+            // Simulated guest load from 0x1000 (see the struct docs).
+            let _ = self.mem[0x1000];
+            self.note_access(0x1000, 1, WatchpointKind::Read);
             (None, 1)
         }
         fn breakpoint_hit(&self, breakpoints: &HashSet<u64>) -> Option<usize> {
@@ -1092,6 +1525,13 @@ mod tests {
             } else {
                 None
             }
+        }
+        fn set_watchpoints(&mut self, wps: &[Watchpoint]) {
+            self.watchpoints = wps.to_vec();
+            self.watch_hit = None;
+        }
+        fn watch_hit(&self) -> Option<(usize, WatchpointHit)> {
+            self.watch_hit.map(|hit| (0, hit))
         }
     }
 
@@ -1139,11 +1579,17 @@ mod tests {
         }
 
         fn send(&mut self, payload: &str) -> String {
-            self.stream.write_all(&encode_packet(payload)).unwrap();
+            self.send_raw(payload.as_bytes())
+        }
+
+        fn send_raw(&mut self, payload: &[u8]) -> String {
+            self.stream
+                .write_all(&encode_packet_bytes(payload))
+                .unwrap();
             // Stub acks our packet with '+'.
             let mut buf = [0u8; 1];
             self.stream.read_exact(&mut buf).unwrap();
-            assert_eq!(buf[0], b'+', "expected ack for {payload}");
+            assert_eq!(buf[0], b'+', "expected ack for packet");
             self.recv_packet()
         }
     }
@@ -1221,7 +1667,174 @@ mod tests {
         assert_eq!(stop, "S05thread:1;");
         let g = client.send("g");
         assert_eq!(regs_from_hex(&g).unwrap()[GDB_REG_PC], 0x1010);
-        assert_eq!(client.send("Z2,1000,4"), "E01"); // watchpoint refused
+        // Z2 hardware breakpoint (Stage 7): pc-checked like Z0.
+        assert_eq!(client.send("Z2,1018,4"), "OK");
+        let stop = client.send("c");
+        assert_eq!(stop, "S05thread:1;");
+        let g = client.send("g");
+        assert_eq!(regs_from_hex(&g).unwrap()[GDB_REG_PC], 0x1018);
+        assert_eq!(client.send("z2,1018,4"), "OK");
+        let _ = client.send("k");
+        let result = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            result.outcome,
+            SystemOutcome::Failed("killed by GDB".to_string())
+        );
+    }
+
+    #[test]
+    fn gdb_xml_features_and_csr_registers() {
+        // The CSR table and the `g` layout agree by construction.
+        assert_eq!(CSR_REGS.len(), 34);
+        assert_eq!(GDB_REG_COUNT, 100);
+        assert_eq!(GDB_REG_CSR_BASE, 66);
+        assert!(csr_xml().contains("reg name=\"satp\""));
+        assert!(csr_xml().contains("regnum=\"66\""));
+        let (port, rx) = run_server();
+        let mut client = TestClient::connect(port);
+        // qSupported now advertises hardware breakpoints.
+        let supported = client.send("qSupported");
+        assert!(supported.contains("hwbreak+"), "{supported}");
+        // target.xml includes the three feature files.
+        let target = client.send("qXfer:features:read:target.xml:0,4096");
+        assert!(target.starts_with('l'), "{target}");
+        assert!(target.contains("riscv-64bit-cpu.xml"), "{target}");
+        assert!(target.contains("riscv-64bit-fpu.xml"), "{target}");
+        assert!(target.contains("riscv-64bit-csr.xml"), "{target}");
+        // Each feature file serves separately.
+        let cpu = client.send("qXfer:features:read:riscv-64bit-cpu.xml:0,4096");
+        assert!(
+            cpu.starts_with('l') && cpu.contains("reg name=\"x0\""),
+            "{cpu}"
+        );
+        assert!(cpu.contains("reg name=\"pc\""), "{cpu}");
+        let fpu = client.send("qXfer:features:read:riscv-64bit-fpu.xml:0,4096");
+        assert!(
+            fpu.starts_with('l') && fpu.contains("reg name=\"f0\""),
+            "{fpu}"
+        );
+        assert!(fpu.contains("reg name=\"fcsr\""), "{fpu}");
+        // Chunking: a 100-byte first chunk is "more follows",
+        // and the chunks reassemble to the whole CSR file.
+        let first = client.send("qXfer:features:read:riscv-64bit-csr.xml:0,100");
+        assert!(first.starts_with('m'), "{first}");
+        let rest = client.send("qXfer:features:read:riscv-64bit-csr.xml:100,4096");
+        assert!(rest.starts_with('l'), "{rest}");
+        assert_eq!(format!("{}{}", &first[1..], &rest[1..]), csr_xml());
+        // Past the end is an empty last chunk.
+        assert_eq!(
+            client.send("qXfer:features:read:riscv-64bit-csr.xml:99999,100"),
+            "l"
+        );
+        assert_eq!(
+            client.send("qXfer:features:read:riscv-64bit-nope.xml:0,100"),
+            "E01"
+        );
+        // CSR registers read/write through p/P: reg 66 is
+        // `cycle` (0x42 in hex). The `g` packet is 100 regs.
+        let g = client.send("g");
+        assert_eq!(regs_from_hex(&g).unwrap().len(), GDB_REG_COUNT);
+        assert_eq!(client.send("p42"), "0000000000000000");
+        assert_eq!(client.send("P42=2a2a2a2a2a2a2a2a"), "OK");
+        assert_eq!(client.send("p42"), "2a2a2a2a2a2a2a2a");
+        assert_eq!(client.send("p63"), "0000000000000000"); // reg 99 (mhartid) exists
+        assert_eq!(client.send("p64"), "E01"); // reg 100 does not exist
+        let _ = client.send("k");
+        let _ = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
+    fn gdb_watchpoints_stop_with_watch_reason() {
+        let (port, rx) = run_server();
+        let mut client = TestClient::connect(port);
+        // Bad watchpoint requests are refused.
+        assert_eq!(client.send("Z3,zzzz,4"), "E01");
+        assert_eq!(client.send("Z3,1000,0"), "E01");
+        // Length over 4096 is refused (0x5000 > 4096).
+        assert_eq!(client.send("Z3,1000,5000"), "E01");
+        // Z4 write watchpoint: the fake target's continue
+        // simulates a guest store to 0x1000, so the run stops
+        // with the watch reason after one round (pc 0x1004).
+        assert_eq!(client.send("Z4,1000,4"), "OK");
+        let stop = client.send("c");
+        assert_eq!(stop, "T05watch:1000;thread:1;", "{stop}");
+        let g = client.send("g");
+        assert_eq!(regs_from_hex(&g).unwrap()[GDB_REG_PC], 0x1004);
+        assert_eq!(client.send("z4,1000,4"), "OK");
+        // The monitor lists installed watchpoints.
+        assert_eq!(client.send("Z3,1000,4"), "OK");
+        let rcmd = format!("qRcmd,{}", hex_encode(b"watch"));
+        let reply = client.send(&rcmd);
+        let text = String::from_utf8(hex_decode(&reply).unwrap()).unwrap();
+        assert!(text.contains("watchpoint read 0x1000 len 4"), "{text}");
+        // Z3 read watchpoint: the fake target's single-step
+        // simulates a guest load from 0x1000, so the step stops
+        // with the rwatch reason (pc 0x1008).
+        let stop = client.send("s");
+        assert_eq!(stop, "T05rwatch:1000;thread:1;", "{stop}");
+        let g = client.send("g");
+        assert_eq!(regs_from_hex(&g).unwrap()[GDB_REG_PC], 0x1008);
+        // vCont with a thread suffix steps the same hart;
+        // an out-of-range thread and range stepping are E01.
+        assert_eq!(client.send("vCont;c:9"), "E01");
+        assert_eq!(client.send("vCont;r"), "E01");
+        let stop = client.send("vCont;s:1");
+        assert_eq!(stop, "T05rwatch:1000;thread:1;", "{stop}");
+        // Remove the watchpoint: the next step is a plain stop.
+        assert_eq!(client.send("z3,1000,4"), "OK");
+        let stop = client.send("s");
+        assert_eq!(stop, "S05thread:1;", "{stop}");
+        let rcmd = format!("qRcmd,{}", hex_encode(b"watch"));
+        let reply = client.send(&rcmd);
+        let text = String::from_utf8(hex_decode(&reply).unwrap()).unwrap();
+        assert!(text.contains("no breakpoints or watchpoints"), "{text}");
+        let _ = client.send("k");
+        let result = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            result.outcome,
+            SystemOutcome::Failed("killed by GDB".to_string())
+        );
+    }
+
+    #[test]
+    fn binary_escape_round_trip() {
+        assert_eq!(unescape_binary(&[]), Some(vec![]));
+        assert_eq!(unescape_binary(b"abc"), Some(b"abc".to_vec()));
+        // $, #, }, and 0x7d itself are escaped as 0x7d, byte^0x20.
+        let raw = vec![0x24, 0x23, 0x7d, 0x7e, 0x00, 0xff, 0x11];
+        let escaped = escape_binary(&raw);
+        assert_eq!(unescape_binary(&escaped), Some(raw));
+        assert_eq!(unescape_binary(&[0x7d]), None); // trailing escape
+        assert_eq!(unescape_binary(&[0x41, 0x7d]), None);
+    }
+
+    #[test]
+    fn gdb_x_binary_write() {
+        let (port, rx) = run_server();
+        let mut client = TestClient::connect(port);
+        // Plain binary bytes, including non-UTF-8 values.
+        let mut packet = b"X1000,4:".to_vec();
+        packet.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+        assert_eq!(client.send_raw(&packet), "OK");
+        assert_eq!(client.send("m1000,4"), "deadbeef");
+        // Escaped bytes: $ # } 0x7d 0x00 0xff must survive.
+        let data = vec![0x24, 0x23, 0x7d, 0x00, 0xff, 0x41];
+        let mut packet = b"X1000,6:".to_vec();
+        packet.extend_from_slice(&escape_binary(&data));
+        assert_eq!(client.send_raw(&packet), "OK");
+        assert_eq!(client.send("m1000,6"), "24237d00ff41");
+        // Length mismatch, bad address, and trailing escape.
+        let mut packet = b"X1000,4:".to_vec();
+        packet.extend_from_slice(&[0x01, 0x02]);
+        assert_eq!(client.send_raw(&packet), "E01");
+        assert_eq!(client.send_raw(b"Xzzzz,4:deadbeef"), "E01");
+        let mut packet = b"X1000,1:".to_vec();
+        packet.push(0x7d);
+        assert_eq!(client.send_raw(&packet), "E01");
+        // Out of range.
+        let mut packet = b"X9000,4:".to_vec();
+        packet.extend_from_slice(&[0x01, 0x02, 0x03, 0x04]);
+        assert_eq!(client.send_raw(&packet), "E01");
         let _ = client.send("k");
         let result = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(

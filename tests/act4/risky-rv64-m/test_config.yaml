@@ -1,0 +1,14 @@
+# ACT4 test configuration for risky.
+#
+# Paths are relative to this file. The reference model is Sail
+# (sail_riscv_sim), which is NOT installed in this sandbox — a full
+# ACT4 run (build + DUT run + reference comparison) needs it, plus
+# the UDB toolchain (mise/uv/Ruby) to validate risky-rv64-m.yaml.
+# See tests/act4/README.md.
+name: risky-rv64-m
+compiler_exe: riscv64-unknown-elf-gcc # on PATH via tests/differential/fetch-toolchain.sh
+objdump_exe: riscv64-unknown-elf-objdump
+ref_model_exe: sail_riscv_sim # NOT INSTALLED here; owed on Joel's box
+udb_config: risky-rv64-m.yaml
+linker_script: link.ld
+dut_include_dir: . # Directory containing the risky rvmodel_macros.h

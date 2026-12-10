@@ -1,0 +1,18 @@
+# RISCOF DUT platform specification for risky (riscv-config format).
+#
+# Memory map of the system emulator (crates/rv-devices/src/bus.rs):
+#   RAM   0x80000000 .. 0x88000000 (128 MiB, default)
+#   UART  0x10000000 (NS16550)
+#   CLINT 0x02000000 (mtime 0x0200bff8, mtimecmp 0x02004000)
+#   PLIC  0x0c000000
+#   virtio 0x10001000...
+mtime:
+  implemented: true
+  address: 0xbff8
+mtimecmp:
+  implemented: true
+  address: 0x4000
+nmi:
+  label: nmi_vector
+reset:
+  label: reset_vector

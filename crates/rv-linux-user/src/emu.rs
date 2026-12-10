@@ -118,7 +118,17 @@ impl UserEmulator {
     }
 
     pub fn with_mem_size(mem_size: usize) -> Self {
-        let cpu = Cpu::new(FlatMemory::new(0, mem_size));
+        let mut cpu = Cpu::new(FlatMemory::new(0, mem_size));
+        // A Linux user process runs with FP enabled: the kernel
+        // lazily enables the FP unit on the first FP access, so
+        // from the process's point of view FP is simply available.
+        // The bare CPU resets with mstatus.FS = Off (correct for
+        // the system path, where the trap is how Linux learns to
+        // enable it), so the user emulator starts Dirty instead —
+        // otherwise every FP program traps on its first FP
+        // instruction. (Stage 2: the FS gate in the CPU broke the
+        // f/d corpus tests until this was added.)
+        cpu.csrs.set_fs_dirty();
         // Placeholder bridge state; replaced by load_elf with the
         // real heap/mmap bounds.
         let syscalls = SyscallState::new(0, HEAP_LIMIT, stack_bottom(mem_size));
@@ -413,10 +423,12 @@ mod tests {
     #[test]
     fn trap_stops_the_run() {
         let mut emu = UserEmulator::new();
-        // An ELF whose only instruction is FMV.D.X (funct7 0x79,
-        // which does not exist): illegal. (FLD used to be the
-        // example here; D landed in Round 4b.)
-        let fmvdx: u32 = (0x79 << 25) | (2 << 15) | (1 << 7) | 0x53;
+        // An ELF whose only instruction is the reserved rs2=2
+        // form of funct7 0x79: illegal. (FMV.D.X itself, rs2=0,
+        // exists — Stage 2 — so it can no longer serve as the
+        // illegal example. FLD used to be the example here; D
+        // landed in Round 4b.)
+        let fmvdx: u32 = (0x79 << 25) | (2 << 20) | (2 << 15) | (1 << 7) | 0x53;
         let elf = testelf::build_elf(
             0x10000 + testelf::header_size(1),
             &[testelf::SegmentSpec {

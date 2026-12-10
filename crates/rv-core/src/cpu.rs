@@ -28,14 +28,26 @@
 //! expand_compressed`) and executes with a 2-byte fall-through.
 
 use crate::csr::{
-    CsrFile, CSR_FCSR, CSR_FFLAGS, CSR_FRM, CSR_MCAUSE, CSR_MEDELEG, CSR_MEPC, CSR_MIDELEG,
-    CSR_MIE, CSR_MIP, CSR_MISA, CSR_MSTATUS, CSR_MTVAL, CSR_MTVEC, CSR_SATP, CSR_SCAUSE, CSR_SEPC,
-    CSR_SIP, CSR_STVAL, CSR_STVEC, MIP_MEIP, MIP_MSIP, MIP_MTIP, MIP_SEIP, MIP_SSIP, MIP_STIP,
-    MSTATUS_MIE, MSTATUS_MPIE, MSTATUS_MPP_MASK, MSTATUS_MPP_SHIFT, MSTATUS_MXR, MSTATUS_SIE,
-    MSTATUS_SPIE, MSTATUS_SPP_SHIFT, MSTATUS_SUM,
+    CsrFile, CSR_FCSR, CSR_FFLAGS, CSR_FRM, CSR_HCOUNTEREN, CSR_HEDELEG, CSR_HENVCFG, CSR_HGATP,
+    CSR_HGEIE, CSR_HGEIP, CSR_HIDELEG, CSR_HIE, CSR_HIP, CSR_HSTATUS, CSR_HTIMEDELTA, CSR_HTINST,
+    CSR_HTVAL, CSR_HVIP, CSR_MCAUSE, CSR_MCOUNTEREN, CSR_MEDELEG, CSR_MEPC, CSR_MIDELEG, CSR_MIE,
+    CSR_MIP, CSR_MISA, CSR_MSTATUS, CSR_MTINST, CSR_MTVAL, CSR_MTVAL2, CSR_MTVEC, CSR_SATP,
+    CSR_SCAUSE, CSR_SCOUNTEREN, CSR_SENVCFG, CSR_SEPC, CSR_SIE, CSR_SIP, CSR_SSCRATCH, CSR_SSTATUS,
+    CSR_STIMECMP, CSR_STVAL, CSR_STVEC, CSR_VCSR, CSR_VL, CSR_VLENB, CSR_VSATP, CSR_VSCAUSE,
+    CSR_VSEPC, CSR_VSIE, CSR_VSIP, CSR_VSSCRATCH, CSR_VSSTATUS, CSR_VSTART, CSR_VSTIMECMP,
+    CSR_VSTVAL, CSR_VSTVEC, CSR_VTYPE, CSR_VXRM, CSR_VXSAT, HSTATUS_GVA, HSTATUS_HU, HSTATUS_SPV,
+    HSTATUS_SPVP, HSTATUS_VTSR, HSTATUS_VTVM, HSTATUS_VTW, MIP_MEIP, MIP_MSIP, MIP_MTIP, MIP_SEIP,
+    MIP_SGEIP, MIP_SSIP, MIP_STIP, MIP_VSEIP, MIP_VSSIP, MIP_VSTIP, MSTATUS_FS_MASK,
+    MSTATUS_FS_OFF, MSTATUS_GVA, MSTATUS_MIE, MSTATUS_MPIE, MSTATUS_MPP_MASK, MSTATUS_MPP_SHIFT,
+    MSTATUS_MPRV, MSTATUS_MPV, MSTATUS_MXR, MSTATUS_SIE, MSTATUS_SPIE, MSTATUS_SPP_SHIFT,
+    MSTATUS_SUM, MSTATUS_TSR, MSTATUS_TVM, MSTATUS_TW, MSTATUS_VS_MASK, MSTATUS_VS_OFF,
 };
 use crate::decode::{CsrOp, CsrSrc, Instruction};
-use crate::mmu::{AmoOp, MemoryBus, Trap, TrapKind};
+use crate::mmu::{
+    is_block_terminator, pmp_entries_from_csrs, AmoOp, BlockInfo, MemoryBus, Trap, TrapKind,
+    BLOCK_INSTRS, CHAIN_MAX,
+};
+use crate::vector::{parse_vtype, VectorState, VLENB};
 
 /// Privilege modes (WARL encoding: U=0, S=1, M=3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -109,8 +121,25 @@ pub struct Cpu<B: MemoryBus> {
     /// (see [`Cpu::set_f32`]); f64 values are stored raw
     /// (see [`Cpu::set_f64`]).
     pub fregs: [u64; 32],
+    /// Vector state (RVV 1.0, Stage 3): 32 x 128-bit registers
+    /// plus vstart/vl/vtype/vxsat/vxrm. The live `vl`/`vtype`
+    /// values are also the vector CSRs' values (see
+    /// [`Cpu::execute_vector_csr`]).
+    pub vec: VectorState,
     pub pc: u64,
     pub privilege: PrivilegeMode,
+    /// Virtualization mode (H, Stage 4): true when executing
+    /// in a guest (VS/VU). `privilege` stays the nominal
+    /// privilege (Supervisor for VS, User for VU); `virt`
+    /// plus `privilege` together name the mode. Set by
+    /// SRET (from `hstatus`.SPV) and MRET (from
+    /// `mstatus`.MPV), cleared on traps into M/HS.
+    pub virt: bool,
+    /// Set by an HLV/HSV access that faults: the trap it
+    /// causes writes a guest virtual address to `stval`,
+    /// so `hstatus`.GVA must be 1 even though V=0 at trap
+    /// time. Consumed (cleared) by `take_trap`.
+    pub hlv_trap_gva: bool,
     /// This hart's id (0 for a single-hart CPU; the system runner
     /// sets it per hart). It names this CPU in the shared bus's
     /// LR/SC reservation registry and in SBI calls (TIME/IPI/HSM),
@@ -130,13 +159,25 @@ pub struct Cpu<B: MemoryBus> {
     /// Set by WFI: the CPU is asleep until an enabled pending
     /// interrupt arrives (see [`Cpu::step`]).
     pub wfi: bool,
-    /// Inline block loop (Tier 1b Stage B): when true, `step_inner`
-    /// retires up to [`BLOCK_MAX`] fall-through instructions in one
-    /// `step()` call. Default false — the system runner's `run()`
-    /// enables it for bulk runs; single-stepping (`step_hart`) and
-    /// `--trace` leave it off so one step still means one
-    /// instruction.
+    /// Inline block loop (Tier 1b Stage B, chained in Stage 6):
+    /// when true, `step_inner` retires up to [`CHAIN_MAX`]
+    /// instructions in one `step()` call, chaining blocks at
+    /// control transfers. Default false — the system runner's
+    /// `run()` enables it for bulk runs; single-stepping
+    /// (`step_hart`) and `--trace` leave it off so one step
+    /// still means one instruction.
     pub block_enabled: bool,
+    /// JIT (Stage 9, DBT): when true *and* `block_enabled`,
+    /// `step_inner` tries to run each fetched block natively
+    /// before falling back to the interpreter for that block.
+    /// Default false — the `--jit` CLI flag enables it. The
+    /// compiled blocks live in `jit_cache`; the interpreter
+    /// is always the fallback, and single-stepping / tracing
+    /// never use the JIT (blocks are off there anyway).
+    pub jit_enabled: bool,
+    /// Compiled-block cache for the JIT (Stage 9). Empty and
+    /// unused unless `jit_enabled`.
+    pub jit_cache: crate::jit::JitCache,
     /// Instructions attempted by the last `step()` call (retired
     /// ones plus, at most, one trapped/ecall/ebreak one): 0 for a
     /// halted step, 1 for a single instruction / trap / wait /
@@ -148,57 +189,42 @@ pub struct Cpu<B: MemoryBus> {
     pub retired_this_step: u64,
 }
 
-/// Max instructions retired by one `step()` call when blocks are
-/// enabled (see [`Cpu::block_enabled`]). 32 keeps the interrupt
-/// latency of a block tiny (a pending interrupt is taken at the
-/// next step, at most 32 instructions later) while skipping the
-/// `step()` wrapper + runner overhead for 31 of 32 instructions.
-const BLOCK_MAX: u64 = 32;
-
-/// Whether executing `instr` must end a block after it retires:
-/// it changes machine state the loop cannot see (a CSR write, a
-/// fence, a privilege change, sleep). A CSR op writes iff it is
-/// CSRRW, or CSRRS/CSRRC with a nonzero source (rs1 != x0 /
-/// zimm != 0) — the read-only forms are plain reads and the block
-/// continues past them.
+/// Whether executing `instr` must end a block after it retires.
+/// Delegates to [`is_block_terminator`] in mmu.rs, which the
+/// block builder uses too, so the two cannot drift apart.
 fn block_terminates(instr: &Instruction) -> bool {
-    match instr {
-        Instruction::Csr { op, src, .. } => match op {
-            CsrOp::Write => true,
-            CsrOp::Set | CsrOp::Clear => match src {
-                CsrSrc::Reg(r) => *r != 0,
-                CsrSrc::Imm(i) => *i != 0,
-            },
-        },
-        Instruction::Fence
-        | Instruction::FenceI
-        | Instruction::SfenceVma { .. }
-        | Instruction::Wfi
-        | Instruction::Mret
-        | Instruction::Sret => true,
-        _ => false,
-    }
+    is_block_terminator(instr)
 }
 
 impl<B: MemoryBus> Cpu<B> {
     pub fn new(bus: B) -> Self {
         let mut csrs = CsrFile::new();
-        // misa: MXL=2 (64-bit) | A | C | D | F | I | M | S | U.
+        // misa: MXL=2 (64-bit) | A | B | C | D | F | H | I | M | S | U | V.
+        // (Stage 2: the B bit was missing even though Zba/Zbb/Zbs
+        // are implemented — the DTB claims them, so misa must too.)
+        // (Stage 3: the V bit, 1 << 21, for RVV 1.0.)
+        // (Stage 4: the H bit, 1 << 7, for the hypervisor extension.)
         let misa: u64 = (2u64 << 62)
             | (1 << 0)
+            | (1 << 1)
             | (1 << 2)
             | (1 << 3)
             | (1 << 5)
+            | (1 << 7)
             | (1 << 8)
             | (1 << 12)
             | (1 << 18)
-            | (1 << 20);
+            | (1 << 20)
+            | (1 << 21);
         csrs.raw_write(CSR_MISA, misa);
         Self {
             regs: [0; 32],
             fregs: [0; 32],
+            vec: VectorState::new(),
             pc: 0,
             privilege: PrivilegeMode::Machine,
+            virt: false,
+            hlv_trap_gva: false,
             hart_id: 0,
             reservation: None,
             csrs,
@@ -209,6 +235,8 @@ impl<B: MemoryBus> Cpu<B> {
             wfi: false,
             decode_calls: 0,
             block_enabled: false,
+            jit_enabled: false,
+            jit_cache: crate::jit::JitCache::new(),
             retired_this_step: 0,
         }
     }
@@ -244,9 +272,18 @@ impl<B: MemoryBus> Cpu<B> {
         self.bus.shared_time().unwrap_or(self.cycles)
     }
 
-    /// Read an FP register as f32 (low 32 bits; NaN-boxing is ignored on read).
+    /// Read an FP register as f32: if the register is not
+    /// NaN-boxed (upper 32 bits not all 1s), the value read is
+    /// the canonical NaN. (Stage 2: the old code returned the raw
+    /// low 32 bits, so fsgnj.s on a register filled by fmv.d.x
+    /// with a non-boxed pattern gave the wrong value — riscv-tests
+    /// move test 40.)
     pub fn f32_of(&self, i: usize) -> f32 {
-        f32::from_bits(self.fregs[i] as u32)
+        if self.fregs[i] & 0xffff_ffff_0000_0000 == 0xffff_ffff_0000_0000 {
+            f32::from_bits(self.fregs[i] as u32)
+        } else {
+            F32_QNAN
+        }
     }
 
     /// Read an FP register as f64 (raw bits).
@@ -266,6 +303,126 @@ impl<B: MemoryBus> Cpu<B> {
     pub fn set_f64(&mut self, i: usize, value: f64) {
         self.fregs[i] = value.to_bits();
         self.csrs.set_fs_dirty();
+    }
+
+    /// Read an FP register as f16 bits: if the register is not
+    /// NaN-boxed (upper 48 bits not all 1s), the value read is
+    /// the canonical half NaN (0x7e00). Same rule as `f32_of`.
+    pub fn f16_of(&self, i: usize) -> u16 {
+        if self.fregs[i] & 0xffff_ffff_ffff_0000 == 0xffff_ffff_ffff_0000 {
+            self.fregs[i] as u16
+        } else {
+            F16_QNAN_BITS
+        }
+    }
+
+    /// Store a half, NaN-boxed: upper 48 bits all 1s.
+    pub fn set_f16(&mut self, i: usize, bits: u16) {
+        self.fregs[i] = 0xffff_ffff_ffff_0000 | bits as u64;
+        self.csrs.set_fs_dirty();
+    }
+
+    /// Convert f32 to f16 bits, returning the bits plus the fflags
+    /// the conversion would set (NV on a signaling-NaN input — any
+    /// NaN canonicalizes; OF+NX on overflow to infinity; UF+NX when
+    /// an inexact result is subnormal or zero; NX when rounding
+    /// changed the value). `rtz` selects round-toward-zero;
+    /// otherwise round-to-nearest-even (same simplification as the
+    /// f32/f64 converters in this file). Pure: FROUND.H reuses it
+    /// without the conversion flags (FROUND sets at most NV, and NX
+    /// only for FROUNDNX).
+    fn f16_convert_f32(a: f32, rtz: bool) -> (u16, u64) {
+        let bits = a.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let exp32 = ((bits >> 23) & 0xff) as i32;
+        let mant32 = bits & 0x7f_ffff;
+        if exp32 == 0xff {
+            if mant32 != 0 {
+                let flags = if f32_is_signaling_nan(a) { FF_NV } else { 0 };
+                return (F16_QNAN_BITS, flags);
+            }
+            return (sign | 0x7c00, 0);
+        }
+        if exp32 == 0 && mant32 == 0 {
+            return (sign, 0);
+        }
+        let e = exp32 - 127; // unbiased exponent
+                             // Round `kept` (the bits kept after dropping `shift` low
+                             // bits of `full`) per the rounding mode; returns
+                             // (rounded value, inexact).
+        let round = |full: u64, shift: u32| -> (u64, bool) {
+            if shift == 0 {
+                return (full, false);
+            }
+            let kept = full >> shift;
+            let rem = full & ((1u64 << shift) - 1);
+            let half = 1u64 << (shift - 1);
+            let up = if rtz {
+                false
+            } else if rem > half {
+                true
+            } else {
+                rem == half && kept & 1 == 1
+            };
+            (kept + up as u64, rem != 0)
+        };
+        if e >= -14 {
+            // Normal half: 10 mantissa bits kept from the 23-bit
+            // f32 mantissa.
+            if e > 15 {
+                return (sign | 0x7c00, FF_OF | FF_NX);
+            }
+            let (mut m, inexact) = round(mant32 as u64, 13);
+            if m == 1024 {
+                // Rounded up into the next exponent.
+                m = 0;
+                if e == 15 {
+                    return (sign | 0x7c00, FF_OF | FF_NX);
+                }
+                return (sign | (((e + 16) as u16) << 10) | m as u16, 0);
+            }
+            (
+                sign | (((e + 15) as u16) << 10) | m as u16,
+                if inexact { FF_NX } else { 0 },
+            )
+        } else if e >= -24 {
+            // Subnormal half (or zero): value = k * 2^-24 with
+            // k = (2^23 + mant) >> (-(e + 1)).
+            let full = (1u64 << 23) | mant32 as u64;
+            let shift = (-(e + 1)) as u32;
+            let (k, inexact) = round(full, shift);
+            if k == 0 {
+                return (sign, if inexact { FF_UF | FF_NX } else { 0 });
+            }
+            if k == 1024 {
+                // Rounded up to the smallest normal.
+                return (sign | (1 << 10), if inexact { FF_NX } else { 0 });
+            }
+            (sign | k as u16, if inexact { FF_UF | FF_NX } else { 0 })
+        } else {
+            // Underflows to zero.
+            (sign, FF_UF | FF_NX)
+        }
+    }
+
+    /// Convert f32 to f16 bits (FCVT.H.S / the f32 half of FCVT.H.D
+    /// input handling), setting fflags from
+    /// [`Self::f16_convert_f32`].
+    fn fcvt_f16_from_f32(&mut self, a: f32, rtz: bool) -> u16 {
+        let (bits, flags) = Self::f16_convert_f32(a, rtz);
+        if flags != 0 {
+            self.set_fflags(flags);
+        }
+        bits
+    }
+
+    /// Convert f64 to f16 bits (FCVT.H.D). Goes through f32 with the
+    /// same rounding mode; this can double-round in pathological
+    /// cases (a value whose f32 rounding and f16 rounding disagree),
+    /// the same class of caveat as FDIV/FSQRT in this file.
+    fn fcvt_f16_from_f64(&mut self, a: f64, rtz: bool) -> u16 {
+        let f = fcvt_f32_from_f64(a, rtz);
+        self.fcvt_f16_from_f32(f, rtz)
     }
 
     /// Execute one instruction (fetch, decode, execute), taking any
@@ -289,6 +446,12 @@ impl<B: MemoryBus> Cpu<B> {
             self.retired_this_step = 0;
             return StepOutcome::Halted;
         }
+        // Stage 7 (GDB watchpoints): a hit from the previous
+        // step was already consumed by the caller (the GDB
+        // serve loop reads it before stepping again); drop it
+        // here so a hit can only ever describe the step that
+        // just ran, never a stale one from an earlier step.
+        self.bus.clear_watch_hit();
         self.cycles = self.cycles.wrapping_add(1);
         // A translating bus (Sv39) needs this step's satp / privilege
         // / SUM / MXR before the first fetch.
@@ -327,88 +490,272 @@ impl<B: MemoryBus> Cpu<B> {
     }
 
     fn step_inner(&mut self, pc: u64) -> StepOutcome {
-        // Block loop (Tier 1b Stage B): when `block_enabled`,
-        // retire up to BLOCK_MAX fall-through instructions in one
-        // `step()` call, skipping the wrapper + runner overhead
-        // for all but the first. A block ends at the cap, at a
-        // control transfer whose target is not the fall-through,
+        // Single-step path (block loop off, e.g. `step_hart` and
+        // `--trace`): exactly one instruction, as before.
+        if !self.block_enabled {
+            return self.step_single(pc);
+        }
+        // Block chaining (Stage 6): when `block_enabled`, retire
+        // up to CHAIN_MAX instructions in one `step()` call by
+        // fetching one decoded block at a time from the bus
+        // (cached in the bus's block table on a hit) and, when a
+        // block ends with a control transfer, jumping straight
+        // to the successor block at its target instead of
+        // returning to the dispatcher. A block ends at the cap,
         // at a block-terminating instruction (CSR write, fence,
-        // WFI, MRET/SRET), or at a trap/ecall/ebreak. One cycle
-        // per attempted instruction (`step()` added the first);
-        // `retired_this_step` counts attempted instructions for
-        // the runner's step accounting.
+        // WFI, MRET/SRET, vector op), or at a trap/ecall/ebreak.
+        // A pending interrupt is checked at every block
+        // boundary, so chaining never delays one by more than
+        // one block. One cycle per attempted instruction
+        // (`step()` added the first); `retired_this_step`
+        // counts attempted instructions for the runner's step
+        // accounting.
+        let mut buf = [crate::mmu::Decoded {
+            instr: Instruction::Illegal(0),
+            raw: 0,
+            len: 2,
+            cached: false,
+        }; BLOCK_INSTRS];
         let mut retired: u64 = 0;
+        let mut attempted: u64 = 0;
         let mut cur_pc = pc;
         loop {
-            // Second and later instructions in the block: `step()`
-            // added one cycle for the first only.
-            if retired > 0 {
-                self.cycles = self.cycles.wrapping_add(1);
+            // Interrupt check at each block boundary (not only
+            // at the step cap): break out so `step()` takes it
+            // on the next call, at most one block late.
+            if retired > 0 && self.pending_enabled_interrupt() {
+                break;
             }
-            // Fetch + decode in one bus call (a translating bus
-            // serves this from its decode cache; a plain bus
-            // fetches and decodes inline). `cached` reports
-            // whether `decode()` ran, so the profiling counter
-            // counts real decodes only.
-            let decoded = match self.bus.fetch_decoded(cur_pc) {
-                Ok(d) => d,
+            if retired >= CHAIN_MAX {
+                break;
+            }
+            let info: BlockInfo = match self.bus.fetch_block(cur_pc, &mut buf) {
+                Ok(info) => info,
                 Err(trap) => {
-                    // The bus reports the right kind (an Sv39 fetch
-                    // page fault survives; see FlatMemory::fetch_u16).
+                    if attempted > 0 {
+                        self.cycles = self.cycles.wrapping_add(1);
+                    }
                     self.take_trap(trap, cur_pc);
                     self.retired_this_step = retired + 1;
                     return StepOutcome::Trapped(trap);
                 }
             };
-            if !decoded.cached {
-                self.decode_calls += 1;
-            }
-            let (instr, raw, len) = (decoded.instr, decoded.raw, decoded.len);
-            match self.execute(instr, cur_pc, raw, len) {
-                Ok(ExecResult::Next(next_pc)) => {
-                    self.pc = next_pc;
-                    self.instret = self.instret.wrapping_add(1);
-                    retired += 1;
-                    // Continue the block only while enabled, under
-                    // the cap, past a block-safe instruction, to
-                    // the fall-through address (a branch/jump whose
-                    // target is the fall-through is safe to pass).
-                    if !self.block_enabled
-                        || retired >= BLOCK_MAX
-                        || block_terminates(&instr)
-                        || next_pc != cur_pc.wrapping_add(len)
-                    {
-                        break;
+            if info.len == 0 {
+                // Empty block with no fault (e.g. a zero-length
+                // build): do not spin — treat as a trap-free
+                // end of chaining for this step.
+                if let Some((fault_pc, trap)) = info.fault {
+                    if attempted > 0 {
+                        self.cycles = self.cycles.wrapping_add(1);
                     }
-                    cur_pc = next_pc;
-                }
-                Ok(ExecResult::Ecall(kind)) => {
-                    // ECALL is a taken trap like any other: *epc is
-                    // the ECALL's own address (the handler advances
-                    // it past the instruction before returning),
-                    // *tval is 0.
-                    self.instret = self.instret.wrapping_add(1);
-                    let trap = Trap::new(kind, 0);
-                    self.take_trap(trap, cur_pc);
-                    self.retired_this_step = retired + 1;
-                    return StepOutcome::Ecall(kind);
-                }
-                Ok(ExecResult::Ebreak) => {
-                    self.instret = self.instret.wrapping_add(1);
-                    let trap = Trap::new(TrapKind::Breakpoint, cur_pc);
-                    self.take_trap(trap, cur_pc);
-                    self.retired_this_step = retired + 1;
-                    return StepOutcome::Ebreak;
-                }
-                Err(trap) => {
-                    self.take_trap(trap, cur_pc);
+                    self.take_trap(trap, fault_pc);
                     self.retired_this_step = retired + 1;
                     return StepOutcome::Trapped(trap);
                 }
+                break;
             }
+            // JIT (Stage 9): try to run this block natively
+            // before interpreting it. The fetched block is
+            // already validated by the block cache (epochs /
+            // generation), and the JIT cache additionally
+            // checks the raw instruction words, so a compiled
+            // block can only ever run for these exact bytes.
+            // A JIT block contains no memory/CSR/FP/vector
+            // access, so it cannot trap, cannot hit a
+            // watchpoint, and its only effects are register
+            // writes and the exit pc. On any decline (not
+            // IR-lowerable, no native backend, zero retired)
+            // the interpreter below runs the block instead.
+            // `decode_calls` is counted the same way as in
+            // the interpreter loop, so `--stats` stays
+            // comparable between the two engines.
+            if self.jit_enabled {
+                let mut state = crate::jit::JitState::new(self.regs, cur_pc);
+                // The JIT call may retire at most the rest
+                // of this step's CHAIN_MAX budget (see
+                // jit.rs: the native code exits on budget).
+                let budget = CHAIN_MAX - retired;
+                if let Some(exit) = self
+                    .jit_cache
+                    .run_block(&mut state, &buf, &info, cur_pc, budget)
+                {
+                    if exit.retired > 0 {
+                        for decoded in buf.iter().take(info.len) {
+                            if !decoded.cached {
+                                self.decode_calls += 1;
+                            }
+                        }
+                        self.regs = state.regs;
+                        self.regs[0] = 0;
+                        self.pc = exit.pc;
+                        self.instret = self.instret.wrapping_add(exit.retired);
+                        // `step()` already counted one cycle
+                        // for the first instruction of the
+                        // step; every further attempted
+                        // instruction costs one more.
+                        let extra = exit.retired - if attempted == 0 { 1 } else { 0 };
+                        self.cycles = self.cycles.wrapping_add(extra);
+                        attempted += exit.retired;
+                        retired += exit.retired;
+                        cur_pc = exit.pc;
+                        if retired >= CHAIN_MAX {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+            }
+            // Execute the block's instructions in order. The
+            // block was built as fall-through instructions
+            // ending (at most) in one control transfer, so
+            // `next_pc` is the fall-through for every instr
+            // except possibly the last.
+            let retired_before_block = retired;
+            let mut stop_chaining = info.ends_terminator;
+            let mut block_fault: Option<(u64, Trap)> = None;
+            for decoded in buf.iter().take(info.len) {
+                let decoded = *decoded;
+                if !decoded.cached {
+                    self.decode_calls += 1;
+                }
+                let (instr, raw, len) = (decoded.instr, decoded.raw, decoded.len);
+                let instr_pc = cur_pc;
+                if attempted > 0 {
+                    self.cycles = self.cycles.wrapping_add(1);
+                }
+                attempted += 1;
+                match self.execute(instr, instr_pc, raw, len) {
+                    Ok(ExecResult::Next(next_pc)) => {
+                        self.pc = next_pc;
+                        self.instret = self.instret.wrapping_add(1);
+                        retired += 1;
+                        cur_pc = next_pc;
+                        // Stage 7 (GDB watchpoints): a data access
+                        // in this instruction hit a watchpoint —
+                        // stop chaining here, after the triggering
+                        // instruction has retired (pc already
+                        // points at the next instruction, as a
+                        // real watchpoint stop does). The serve
+                        // loop reads the latched hit and reports
+                        // it; the rest of the block never runs.
+                        if self.bus.watch_hit().is_some() {
+                            stop_chaining = true;
+                            break;
+                        }
+                        if block_terminates(&instr) {
+                            stop_chaining = true;
+                            break;
+                        }
+                        if next_pc != instr_pc.wrapping_add(len) {
+                            // Control transfer: this was the
+                            // block's last instruction; the
+                            // outer loop chains to the block
+                            // at `next_pc`.
+                            break;
+                        }
+                        if retired >= CHAIN_MAX {
+                            break;
+                        }
+                    }
+                    Ok(ExecResult::Ecall(kind)) => {
+                        self.instret = self.instret.wrapping_add(1);
+                        let trap = Trap::new(kind, 0);
+                        self.take_trap(trap, instr_pc);
+                        self.retired_this_step = retired + 1;
+                        return StepOutcome::Ecall(kind);
+                    }
+                    Ok(ExecResult::Ebreak) => {
+                        self.instret = self.instret.wrapping_add(1);
+                        let trap = Trap::new(TrapKind::Breakpoint, instr_pc);
+                        self.take_trap(trap, instr_pc);
+                        self.retired_this_step = retired + 1;
+                        return StepOutcome::Ebreak;
+                    }
+                    Err(trap) => {
+                        self.take_trap(trap, instr_pc);
+                        self.retired_this_step = retired + 1;
+                        return StepOutcome::Trapped(trap);
+                    }
+                }
+            }
+            // A fetch fault part-way through the block: take it
+            // only once the whole fetched prefix has executed,
+            // in order. If the inner loop broke early (CHAIN_MAX
+            // mid-block), the fault waits for a later step, when
+            // the block is re-fetched and the remaining prefix
+            // instructions execute first.
+            if retired == retired_before_block + info.len as u64 {
+                if let Some((fault_pc, trap)) = info.fault {
+                    block_fault = Some((fault_pc, trap));
+                }
+            }
+            if let Some((fault_pc, trap)) = block_fault {
+                if attempted > 0 {
+                    self.cycles = self.cycles.wrapping_add(1);
+                }
+                self.take_trap(trap, fault_pc);
+                self.retired_this_step = retired + 1;
+                return StepOutcome::Trapped(trap);
+            }
+            if stop_chaining || retired >= CHAIN_MAX {
+                break;
+            }
+            // Otherwise chain: `cur_pc` is the successor
+            // block's start (fall-through, or the control
+            // transfer's target) — fetch it next iteration.
         }
         self.retired_this_step = retired;
         StepOutcome::Ran
+    }
+
+    /// One instruction, no blocks: the pre-Stage-6
+    /// `step_inner` for `block_enabled == false` (single
+    /// stepping and `--trace` — one step still means one
+    /// instruction). Fetch + decode in one bus call (a
+    /// translating bus serves this from its decode cache; a
+    /// plain bus fetches and decodes inline). `cached`
+    /// reports whether `decode()` ran, so the profiling
+    /// counter counts real decodes only.
+    fn step_single(&mut self, pc: u64) -> StepOutcome {
+        let decoded = match self.bus.fetch_decoded(pc) {
+            Ok(d) => d,
+            Err(trap) => {
+                self.take_trap(trap, pc);
+                self.retired_this_step = 1;
+                return StepOutcome::Trapped(trap);
+            }
+        };
+        if !decoded.cached {
+            self.decode_calls += 1;
+        }
+        let (instr, raw, len) = (decoded.instr, decoded.raw, decoded.len);
+        match self.execute(instr, pc, raw, len) {
+            Ok(ExecResult::Next(next_pc)) => {
+                self.pc = next_pc;
+                self.instret = self.instret.wrapping_add(1);
+                self.retired_this_step = 1;
+                StepOutcome::Ran
+            }
+            Ok(ExecResult::Ecall(kind)) => {
+                self.instret = self.instret.wrapping_add(1);
+                let trap = Trap::new(kind, 0);
+                self.take_trap(trap, pc);
+                self.retired_this_step = 1;
+                StepOutcome::Ecall(kind)
+            }
+            Ok(ExecResult::Ebreak) => {
+                self.instret = self.instret.wrapping_add(1);
+                let trap = Trap::new(TrapKind::Breakpoint, pc);
+                self.take_trap(trap, pc);
+                self.retired_this_step = 1;
+                StepOutcome::Ebreak
+            }
+            Err(trap) => {
+                self.take_trap(trap, pc);
+                self.retired_this_step = 1;
+                StepOutcome::Trapped(trap)
+            }
+        }
     }
 
     /// Run up to `max_steps` instructions, stopping early on any
@@ -446,23 +793,140 @@ impl<B: MemoryBus> Cpu<B> {
     //   so an SSIP set via sip never fired.
     // ------------------------------------------------------------------
 
+    /// Effective privilege for loads/stores: when MPRV (mstatus
+    /// bit 17) is set and the hart is in M-mode, data accesses
+    /// use MPP's privilege instead of M. MPP=2 is reserved and
+    /// reads as U here, matching `mret`. Fetches are never
+    /// affected (the MMU takes the data privilege only for
+    /// loads/stores). (Stage 2: MPRV was unimplemented, which
+    /// broke riscv-tests napot and si dirty — an M-mode guest
+    /// with MPRV=1/MPP=S stored to a virtual address bare.)
+    pub fn data_privilege(&self) -> u64 {
+        let mstatus = self.csrs.raw(CSR_MSTATUS);
+        if mstatus & MSTATUS_MPRV != 0 && self.privilege == PrivilegeMode::Machine {
+            let mpp = (mstatus & MSTATUS_MPP_MASK) >> MSTATUS_MPP_SHIFT;
+            if mpp == 2 {
+                0
+            } else {
+                mpp
+            }
+        } else {
+            self.privilege as u64
+        }
+    }
+
+    /// Effective virtualization mode for loads/stores (H,
+    /// Stage 4): when MPRV=1 in M-mode, an explicit access
+    /// uses `mstatus`.MPV as its virtualization mode and MPP
+    /// as its nominal privilege. Otherwise the current V.
+    pub fn data_virt(&self) -> bool {
+        let mstatus = self.csrs.raw(CSR_MSTATUS);
+        if mstatus & MSTATUS_MPRV != 0 && self.privilege == PrivilegeMode::Machine {
+            mstatus & MSTATUS_MPV != 0
+        } else {
+            self.virt
+        }
+    }
+
     /// Push the current satp / privilege / SUM / MXR into the bus so
-    /// a translating bus (Sv39) sees this step's state.
+    /// a translating bus (Sv39) sees this step's state. Also pushes
+    /// the pointer-masking mode (Supm/Ssnpm): `senvcfg`.PMM is
+    /// bits 33:32 (menvcfg.PMM is M-mode only and is not applied —
+    /// M-mode is never masked). And the data privilege (MPRV):
+    /// pushed after `set_vm_state`, which resets it to the current
+    /// privilege, so the MPRV value is the one that sticks.
+    /// (H, Stage 4): also pushes the hypervisor state
+    /// (`hgatp`/`vsatp`/V) so the bus's two-stage translation
+    /// tracks it, and uses the VS status bits (vsstatus SUM/MXR)
+    /// for guest accesses — the HS-level bits must not leak into
+    /// a guest's translation.
     fn sync_vm_state(&mut self) {
         let mstatus = self.csrs.raw(CSR_MSTATUS);
-        self.bus.set_vm_state(
-            self.csrs.raw(CSR_SATP),
-            self.privilege as u64,
-            mstatus & MSTATUS_SUM != 0,
+        let virt = self.data_virt();
+        let (sum, mxr) = if virt {
+            let vs = self.csrs.raw(CSR_VSSTATUS);
+            (vs & MSTATUS_SUM != 0, vs & MSTATUS_MXR != 0)
+        } else {
+            (mstatus & MSTATUS_SUM != 0, mstatus & MSTATUS_MXR != 0)
+        };
+        self.bus
+            .set_vm_state(self.csrs.raw(CSR_SATP), self.data_privilege(), sum, mxr);
+        self.bus.set_data_privilege(self.data_privilege());
+        self.bus.set_hypervisor_state(
+            self.csrs.raw(CSR_HGATP),
+            self.csrs.raw(CSR_VSATP),
+            virt,
             mstatus & MSTATUS_MXR != 0,
         );
+        self.bus.set_pmm((self.csrs.raw(CSR_SENVCFG) >> 32) & 3);
+        // PMP (Stage 8): pushed on every step, like the VM
+        // state above — a PMP CSR write is visible to the next
+        // access, and the bus flushes its caches on a change.
+        self.bus.set_pmp(&pmp_entries_from_csrs(&self.csrs));
+    }
+
+    /// Push a one-off bus state for a hypervisor load/store
+    /// (HLV/HSV, Stage 4): the guest's translation (vsatp +
+    /// hgatp, V=1), with the effective privilege from
+    /// `hstatus`.SPVP (VS when SPVP=1, VU when SPVP=0).
+    /// `vsstatus`.SUM applies instead of the HS-level SUM
+    /// bit, and HS-level `sstatus`.MXR applies to both
+    /// stages (it is the G-stage MXR; the first stage uses
+    /// `vsstatus`.MXR, pushed via `set_vm_state`). MPRV is
+    /// overridden by HLV/HSV. Call [`Cpu::sync_vm_state`]
+    /// afterwards to restore the normal state.
+    fn sync_hlv_state(&mut self) {
+        let mstatus = self.csrs.raw(CSR_MSTATUS);
+        let hstatus = self.csrs.raw(CSR_HSTATUS);
+        let vsstatus = self.csrs.raw(CSR_VSSTATUS);
+        let eff_priv = if hstatus & HSTATUS_SPVP != 0 { 1 } else { 0 };
+        self.bus.set_vm_state(
+            self.csrs.raw(CSR_SATP),
+            eff_priv,
+            vsstatus & MSTATUS_SUM != 0,
+            vsstatus & MSTATUS_MXR != 0,
+        );
+        self.bus.set_data_privilege(eff_priv);
+        self.bus.set_hypervisor_state(
+            self.csrs.raw(CSR_HGATP),
+            self.csrs.raw(CSR_VSATP),
+            true,
+            mstatus & MSTATUS_MXR != 0,
+        );
+        self.bus.set_pmm((self.csrs.raw(CSR_SENVCFG) >> 32) & 3);
+        self.bus.set_pmp(&pmp_entries_from_csrs(&self.csrs));
     }
 
     /// Pending interrupts: raw MIP, plus SSIP from the SIP register
     /// (sip.SSIP is the writable supervisor software-interrupt
-    /// pending bit; mip.SSIP mirrors it).
+    /// pending bit; mip.SSIP mirrors it), plus STIP derived from
+    /// Sstc (`time >= stimecmp`). The derived bit survives the
+    /// system runner overwriting the raw STIP bit, and it is what
+    /// makes a guest that arms `stimecmp` directly (rather than
+    /// through SBI TIME) actually get its timer interrupt.
+    /// (H, Stage 4): plus the VS timer — VSTIP is derived from
+    /// `vstimecmp` against the guest's time (`time +
+    /// htimedelta`) — and the injected VS bits from `hvip`.
     fn effective_mip(&self) -> u64 {
-        self.csrs.raw(CSR_MIP) | (self.csrs.raw(CSR_SIP) & MIP_SSIP)
+        let stip = if self.csrs.raw(CSR_STIMECMP) <= self.time_value() {
+            MIP_STIP
+        } else {
+            0
+        };
+        let vstip = if self.csrs.raw(CSR_VSTIMECMP)
+            <= self
+                .time_value()
+                .wrapping_add(self.csrs.raw(CSR_HTIMEDELTA))
+        {
+            MIP_VSTIP
+        } else {
+            0
+        };
+        self.csrs.raw(CSR_MIP)
+            | (self.csrs.raw(CSR_SIP) & MIP_SSIP)
+            | (self.csrs.raw(CSR_HVIP) & (MIP_VSSIP | MIP_VSTIP | MIP_VSEIP))
+            | stip
+            | vstip
     }
 
     /// True when any interrupt is both pending and enabled
@@ -500,11 +964,67 @@ impl<B: MemoryBus> Cpu<B> {
     /// never use the vectored offset). `instr_pc` is the faulting
     /// instruction's address — for ECALL/EBREAK too: the handler
     /// advances `*epc` past the instruction before returning.
+    ///
+    /// (H, Stage 4): three targets. A trap from a guest (V=1)
+    /// whose cause is delegated by both `medeleg` (to HS) and
+    /// `hedeleg` (to VS) goes to VS, writing `vsepc` /
+    /// `vscause` / `vstval` and using `vstvec` — guest-page
+    /// faults (20/21/23) and virtual-instruction (22) are never
+    /// delegated to VS. A trap delegated by `medeleg` alone goes
+    /// to HS, writing `sepc` / `scause` / `stval` and `hstatus`
+    /// SPV (the V at trap time), SPVP (the nominal privilege,
+    /// only when V=1 before the trap), and GVA (1 when the trap
+    /// writes a guest virtual address to `stval`, or when an
+    /// HLV/HSV access faulted), plus `htval` = GPA>>2 on a
+    /// guest-page fault. Otherwise it goes to M, writing
+    /// `mstatus` MPV/GVA the same way and `mtval2` = GPA>>2 on
+    /// a guest-page fault. `htinst`/`mtinst` are written 0:
+    /// transformed-instruction reporting is not implemented.
     fn take_trap(&mut self, trap: Trap, instr_pc: u64) {
         let cause = trap.kind.cause();
-        let delegated = self.privilege != PrivilegeMode::Machine
-            && (self.csrs.raw(CSR_MEDELEG) >> cause) & 1 == 1;
-        if delegated {
+        let was_virt = self.virt;
+        let pre_priv = self.privilege;
+        // GVA: the trap wrote a guest virtual address to
+        // `stval`/`mtval` — a fault whose `tval` is a guest VA
+        // (misaligned, access fault, breakpoint, page fault,
+        // guest-page fault) taken from a guest, or an HLV/HSV
+        // access that faulted from HS-mode (SPV=0, GVA=1).
+        let gva = self.hlv_trap_gva
+            || (was_virt
+                && matches!(
+                    cause,
+                    0 | 1 | 3 | 4 | 5 | 6 | 7 | 12 | 13 | 15 | 20 | 21 | 23
+                ));
+        self.hlv_trap_gva = false;
+        let to_vs = was_virt
+            && cause < 20
+            && (self.csrs.raw(CSR_MEDELEG) >> cause) & 1 == 1
+            && (self.csrs.raw(CSR_HEDELEG) >> cause) & 1 == 1;
+        if to_vs {
+            self.csrs.raw_write(CSR_VSEPC, instr_pc);
+            self.csrs.raw_write(CSR_VSCAUSE, cause);
+            self.csrs.raw_write(CSR_VSTVAL, trap.tval);
+            let vs = self.csrs.raw(CSR_VSSTATUS);
+            let sie = vs & MSTATUS_SIE != 0;
+            let mut ns = vs & !MSTATUS_SIE;
+            if sie {
+                ns |= MSTATUS_SPIE;
+            } else {
+                ns &= !MSTATUS_SPIE;
+            }
+            let spp = if pre_priv == PrivilegeMode::Supervisor {
+                1
+            } else {
+                0
+            };
+            ns = (ns & !(1 << MSTATUS_SPP_SHIFT)) | (spp << MSTATUS_SPP_SHIFT);
+            self.csrs.raw_write(CSR_VSSTATUS, ns);
+            self.privilege = PrivilegeMode::Supervisor;
+            self.virt = true;
+            self.pc = self.csrs.raw(CSR_VSTVEC) & !0x3;
+        } else if pre_priv != PrivilegeMode::Machine
+            && (self.csrs.raw(CSR_MEDELEG) >> cause) & 1 == 1
+        {
             self.csrs.raw_write(CSR_SEPC, instr_pc);
             self.csrs.raw_write(CSR_SCAUSE, cause);
             self.csrs.raw_write(CSR_STVAL, trap.tval);
@@ -516,14 +1036,33 @@ impl<B: MemoryBus> Cpu<B> {
             } else {
                 ns &= !MSTATUS_SPIE;
             }
-            let spp = if self.privilege == PrivilegeMode::Supervisor {
+            let spp = if pre_priv == PrivilegeMode::Supervisor {
                 1
             } else {
                 0
             };
             ns = (ns & !(1 << MSTATUS_SPP_SHIFT)) | (spp << MSTATUS_SPP_SHIFT);
             self.csrs.raw_write(CSR_MSTATUS, ns);
+            let hs = self.csrs.raw(CSR_HSTATUS);
+            let mut nh = hs & !(HSTATUS_SPV | HSTATUS_SPVP | HSTATUS_GVA);
+            if was_virt {
+                nh |= HSTATUS_SPV;
+                if pre_priv == PrivilegeMode::Supervisor {
+                    nh |= HSTATUS_SPVP;
+                }
+            }
+            if gva {
+                nh |= HSTATUS_GVA;
+            }
+            self.csrs.raw_write(CSR_HSTATUS, nh);
+            if matches!(cause, 20 | 21 | 23) {
+                self.csrs.raw_write(CSR_HTVAL, trap.tval >> 2);
+            } else {
+                self.csrs.raw_write(CSR_HTVAL, 0);
+            }
+            self.csrs.raw_write(CSR_HTINST, 0);
             self.privilege = PrivilegeMode::Supervisor;
+            self.virt = false;
             self.pc = self.csrs.raw(CSR_STVEC) & !0x3;
         } else {
             self.csrs.raw_write(CSR_MEPC, instr_pc);
@@ -537,9 +1076,26 @@ impl<B: MemoryBus> Cpu<B> {
             } else {
                 nm &= !MSTATUS_MPIE;
             }
-            nm = (nm & !MSTATUS_MPP_MASK) | ((self.privilege as u64) << MSTATUS_MPP_SHIFT);
+            nm = (nm & !MSTATUS_MPP_MASK) | ((pre_priv as u64) << MSTATUS_MPP_SHIFT);
+            if was_virt {
+                nm |= MSTATUS_MPV;
+            } else {
+                nm &= !MSTATUS_MPV;
+            }
+            if gva {
+                nm |= MSTATUS_GVA;
+            } else {
+                nm &= !MSTATUS_GVA;
+            }
             self.csrs.raw_write(CSR_MSTATUS, nm);
+            if matches!(cause, 20 | 21 | 23) {
+                self.csrs.raw_write(CSR_MTVAL2, trap.tval >> 2);
+            } else {
+                self.csrs.raw_write(CSR_MTVAL2, 0);
+            }
+            self.csrs.raw_write(CSR_MTINST, 0);
             self.privilege = PrivilegeMode::Machine;
+            self.virt = false;
             self.pc = self.csrs.raw(CSR_MTVEC) & !0x3;
         }
         self.clear_reservation();
@@ -550,11 +1106,59 @@ impl<B: MemoryBus> Cpu<B> {
     /// set, `*tval` is 0, and `*tvec` uses the vectored offset
     /// (base + 4*cause) when the mode bits are 1. Delegation via
     /// mideleg, as in [`Cpu::take_trap`].
+    ///
+    /// (H, Stage 4): a VS-level interrupt (VSSIP 2 / VSTIP 6 /
+    /// VSEIP 10) delegated by both `mideleg` and `hideleg` goes
+    /// to VS, reported in `vscause` as the S-level code (1/5/9)
+    /// — the VS interrupt is translated into the supervisor
+    /// interrupt it shadows. Otherwise delegation goes to HS
+    /// (updating `hstatus` SPV/SPVP, GVA=0) or M (updating
+    /// `mstatus` MPV, GVA=0, `mtval2`=0).
     fn take_interrupt(&mut self, cause: u64) {
         let stored = cause | (1u64 << 63);
-        let delegated = self.privilege != PrivilegeMode::Machine
-            && (self.csrs.raw(CSR_MIDELEG) >> cause) & 1 == 1;
-        if delegated {
+        let was_virt = self.virt;
+        let pre_priv = self.privilege;
+        let vs_cause = match cause {
+            2 => Some(1),
+            6 => Some(5),
+            10 => Some(9),
+            _ => None,
+        };
+        let to_vs = was_virt
+            && vs_cause.is_some()
+            && (self.csrs.raw(CSR_MIDELEG) >> cause) & 1 == 1
+            && (self.csrs.raw(CSR_HIDELEG) >> cause) & 1 == 1;
+        if to_vs {
+            let vc = vs_cause.unwrap();
+            self.csrs.raw_write(CSR_VSEPC, self.pc);
+            self.csrs.raw_write(CSR_VSCAUSE, vc | (1u64 << 63));
+            self.csrs.raw_write(CSR_VSTVAL, 0);
+            let vs = self.csrs.raw(CSR_VSSTATUS);
+            let sie = vs & MSTATUS_SIE != 0;
+            let mut ns = vs & !MSTATUS_SIE;
+            if sie {
+                ns |= MSTATUS_SPIE;
+            } else {
+                ns &= !MSTATUS_SPIE;
+            }
+            let spp = if pre_priv == PrivilegeMode::Supervisor {
+                1
+            } else {
+                0
+            };
+            ns = (ns & !(1 << MSTATUS_SPP_SHIFT)) | (spp << MSTATUS_SPP_SHIFT);
+            self.csrs.raw_write(CSR_VSSTATUS, ns);
+            self.privilege = PrivilegeMode::Supervisor;
+            self.virt = true;
+            let tvec = self.csrs.raw(CSR_VSTVEC);
+            self.pc = if tvec & 0x3 == 1 {
+                (tvec & !0x3).wrapping_add(4 * vc)
+            } else {
+                tvec & !0x3
+            };
+        } else if pre_priv != PrivilegeMode::Machine
+            && (self.csrs.raw(CSR_MIDELEG) >> cause) & 1 == 1
+        {
             self.csrs.raw_write(CSR_SEPC, self.pc);
             self.csrs.raw_write(CSR_SCAUSE, stored);
             self.csrs.raw_write(CSR_STVAL, 0);
@@ -566,14 +1170,24 @@ impl<B: MemoryBus> Cpu<B> {
             } else {
                 ns &= !MSTATUS_SPIE;
             }
-            let spp = if self.privilege == PrivilegeMode::Supervisor {
+            let spp = if pre_priv == PrivilegeMode::Supervisor {
                 1
             } else {
                 0
             };
             ns = (ns & !(1 << MSTATUS_SPP_SHIFT)) | (spp << MSTATUS_SPP_SHIFT);
             self.csrs.raw_write(CSR_MSTATUS, ns);
+            let hs = self.csrs.raw(CSR_HSTATUS);
+            let mut nh = hs & !(HSTATUS_SPV | HSTATUS_SPVP | HSTATUS_GVA);
+            if was_virt {
+                nh |= HSTATUS_SPV;
+                if pre_priv == PrivilegeMode::Supervisor {
+                    nh |= HSTATUS_SPVP;
+                }
+            }
+            self.csrs.raw_write(CSR_HSTATUS, nh);
             self.privilege = PrivilegeMode::Supervisor;
+            self.virt = false;
             let tvec = self.csrs.raw(CSR_STVEC);
             self.pc = if tvec & 0x3 == 1 {
                 (tvec & !0x3).wrapping_add(4 * cause)
@@ -592,9 +1206,18 @@ impl<B: MemoryBus> Cpu<B> {
             } else {
                 nm &= !MSTATUS_MPIE;
             }
-            nm = (nm & !MSTATUS_MPP_MASK) | ((self.privilege as u64) << MSTATUS_MPP_SHIFT);
+            nm = (nm & !MSTATUS_MPP_MASK) | ((pre_priv as u64) << MSTATUS_MPP_SHIFT);
+            if was_virt {
+                nm |= MSTATUS_MPV;
+            } else {
+                nm &= !MSTATUS_MPV;
+            }
+            nm &= !MSTATUS_GVA;
             self.csrs.raw_write(CSR_MSTATUS, nm);
+            self.csrs.raw_write(CSR_MTVAL2, 0);
+            self.csrs.raw_write(CSR_MTINST, 0);
             self.privilege = PrivilegeMode::Machine;
+            self.virt = false;
             let tvec = self.csrs.raw(CSR_MTVEC);
             self.pc = if tvec & 0x3 == 1 {
                 (tvec & !0x3).wrapping_add(4 * cause)
@@ -607,11 +1230,16 @@ impl<B: MemoryBus> Cpu<B> {
 
     /// Take the highest-priority pending enabled interrupt, if one
     /// can be taken now. Priority (spec): MEI > MSI > MTI > SEI >
-    /// SSI > STI. An interrupt is enabled when its bit is set in
-    /// both mip and mie. It is taken when its target privilege (S if
-    /// delegated and the hart is not in M-mode, else M) is above the
-    /// current privilege, or equal to it with the target's global
-    /// enable bit (SIE/MIE) set. Returns the taken cause, or None.
+    /// SSI > STI > VSEI > VSSI > VSTI > SGEI. An interrupt is enabled
+    /// when its bit is set in both mip and mie. It is taken when its
+    /// target privilege is above the current mode, or equal to it
+    /// with the target's global enable bit (VSIE/SIE/MIE) set.
+    /// (H, Stage 4): VS-level interrupts (2/6/10) target VS when
+    /// V=1 and delegated by both `mideleg` and `hideleg`; SGEI (12)
+    /// targets HS. A VS interrupt is takeable from VU, or from VS
+    /// with `vsstatus`.SIE set — never from HS/M/U. An HS-target
+    /// interrupt is takeable from VS/VU/U, or from HS with SIE set.
+    /// Returns the taken cause, or None.
     fn check_interrupts(&mut self) -> Option<u64> {
         let pending = self.effective_mip() & self.csrs.raw(CSR_MIE);
         if pending == 0 {
@@ -619,34 +1247,37 @@ impl<B: MemoryBus> Cpu<B> {
         }
         let mstatus = self.csrs.raw(CSR_MSTATUS);
         let mideleg = self.csrs.raw(CSR_MIDELEG);
-        const ORDER: [(u64, u64); 6] = [
+        let hideleg = self.csrs.raw(CSR_HIDELEG);
+        const ORDER: [(u64, u64); 10] = [
             (MIP_MEIP, 11),
             (MIP_MSIP, 3),
             (MIP_MTIP, 7),
             (MIP_SEIP, 9),
             (MIP_SSIP, 1),
             (MIP_STIP, 5),
+            (MIP_VSEIP, 10),
+            (MIP_VSSIP, 2),
+            (MIP_VSTIP, 6),
+            (MIP_SGEIP, 12),
         ];
+        let cur_is_hs = !self.virt && self.privilege == PrivilegeMode::Supervisor;
+        let cur_is_vs = self.virt && self.privilege == PrivilegeMode::Supervisor;
+        let cur_is_vu = self.virt && self.privilege == PrivilegeMode::User;
         for (bit, cause) in ORDER {
             if pending & bit == 0 {
                 continue;
             }
-            let to_s = self.privilege != PrivilegeMode::Machine && (mideleg >> cause) & 1 == 1;
-            let takeable = match self.privilege {
-                // Delegation never applies in M-mode; only MIE gates.
-                PrivilegeMode::Machine => mstatus & MSTATUS_MIE != 0,
-                // An M-target interrupt is taken from S regardless of
-                // MIE; an S-target one needs SIE.
-                PrivilegeMode::Supervisor => {
-                    if to_s {
-                        mstatus & MSTATUS_SIE != 0
-                    } else {
-                        true
-                    }
-                }
-                // U-mode is below both targets: any enabled pending
-                // interrupt is taken, regardless of SIE/MIE.
-                PrivilegeMode::User => true,
+            let is_vs = matches!(cause, 2 | 6 | 10);
+            let to_vs =
+                self.virt && is_vs && (mideleg >> cause) & 1 == 1 && (hideleg >> cause) & 1 == 1;
+            let to_s =
+                !to_vs && self.privilege != PrivilegeMode::Machine && (mideleg >> cause) & 1 == 1;
+            let takeable = if to_vs {
+                cur_is_vu || (cur_is_vs && self.csrs.raw(CSR_VSSTATUS) & MSTATUS_SIE != 0)
+            } else if to_s {
+                !cur_is_hs || mstatus & MSTATUS_SIE != 0
+            } else {
+                self.privilege != PrivilegeMode::Machine || mstatus & MSTATUS_MIE != 0
             };
             if takeable {
                 self.wfi = false;
@@ -662,6 +1293,8 @@ impl<B: MemoryBus> Cpu<B> {
     /// MRET instruction's body (which additionally requires M-mode)
     /// and the user-mode syscall bridge's return path after a taken
     /// ECALL (see [`Cpu::return_from_ecall`]).
+    /// (H, Stage 4): V is restored from `mstatus`.MPV, unless
+    /// MPP=3 (returning to M-mode), in which case V stays 0.
     pub fn mret(&mut self) {
         let mstatus = self.csrs.raw(CSR_MSTATUS);
         let mpp = (mstatus & MSTATUS_MPP_MASK) >> MSTATUS_MPP_SHIFT;
@@ -674,6 +1307,7 @@ impl<B: MemoryBus> Cpu<B> {
             nm &= !MSTATUS_MIE;
         }
         self.csrs.raw_write(CSR_MSTATUS, nm);
+        self.virt = mstatus & MSTATUS_MPV != 0 && mpp != 3;
         self.privilege = match mpp {
             0 => PrivilegeMode::User,
             1 => PrivilegeMode::Supervisor,
@@ -686,7 +1320,39 @@ impl<B: MemoryBus> Cpu<B> {
     /// Perform an SRET: restore the privilege from SPP (and SIE from
     /// SPIE), set SPIE=1 and SPP=U, and jump to SEPC. The SRET
     /// instruction additionally requires S-mode or M-mode.
+    /// (H, Stage 4): in VS-mode the VS registers are used
+    /// (`vsstatus` SPIE/SIE/SPP, `vsepc`) and V stays 1; in
+    /// HS-mode V is set from `hstatus`.SPV.
     pub fn sret(&mut self) {
+        if self.virt {
+            let vs = self.csrs.raw(CSR_VSSTATUS);
+            let spie = vs & MSTATUS_SPIE != 0;
+            let spp = (vs >> MSTATUS_SPP_SHIFT) & 1;
+            let mut ns = vs & !MSTATUS_SPIE;
+            ns |= MSTATUS_SPIE;
+            if spie {
+                ns |= MSTATUS_SIE;
+            } else {
+                ns &= !MSTATUS_SIE;
+            }
+            ns &= !(1 << MSTATUS_SPP_SHIFT);
+            self.csrs.raw_write(CSR_VSSTATUS, ns);
+            self.privilege = if spp == 1 {
+                PrivilegeMode::Supervisor
+            } else {
+                PrivilegeMode::User
+            };
+            self.virt = true;
+            self.pc = self.csrs.raw(CSR_VSEPC);
+            return;
+        }
+        self.sret_hs();
+    }
+
+    /// The HS-mode half of SRET (shared with HRET): restore the
+    /// privilege from SPP (and SIE from SPIE), set SPIE=1 and
+    /// SPP=U, set V from `hstatus`.SPV, and jump to SEPC.
+    fn sret_hs(&mut self) {
         let mstatus = self.csrs.raw(CSR_MSTATUS);
         let spie = mstatus & MSTATUS_SPIE != 0;
         let spp = (mstatus >> MSTATUS_SPP_SHIFT) & 1;
@@ -699,12 +1365,21 @@ impl<B: MemoryBus> Cpu<B> {
         }
         ns &= !(1 << MSTATUS_SPP_SHIFT);
         self.csrs.raw_write(CSR_MSTATUS, ns);
+        self.virt = self.csrs.raw(CSR_HSTATUS) & HSTATUS_SPV != 0;
         self.privilege = if spp == 1 {
             PrivilegeMode::Supervisor
         } else {
             PrivilegeMode::User
         };
         self.pc = self.csrs.raw(CSR_SEPC);
+    }
+
+    /// Perform an HRET: return from a hypervisor trap in HS-mode.
+    /// Identical to the HS-mode SRET above; the HRET instruction
+    /// additionally requires HS-mode or M-mode (in VS-mode it is
+    /// a virtual instruction, in U-mode illegal).
+    pub fn hret(&mut self) {
+        self.sret_hs();
     }
 
     /// Return from a taken ECALL the way the user-mode syscall bridge
@@ -718,6 +1393,30 @@ impl<B: MemoryBus> Cpu<B> {
 
     fn illegal(&self, raw: u32) -> Trap {
         Trap::new(TrapKind::IllegalInstruction, raw as u64)
+    }
+
+    /// FS gating: when mstatus.FS is Off, the FP unit is
+    /// inaccessible and any FP instruction (or FP CSR access)
+    /// traps as illegal. Linux relies on this for lazy FP state
+    /// — it starts tasks with FS=Off and enables FP on the first
+    /// FP trap — so an ungated FP op would silently leak FP state
+    /// between tasks.
+    fn check_fs(&self, raw: u32) -> Result<(), Trap> {
+        if self.csrs.raw(CSR_MSTATUS) & MSTATUS_FS_MASK == MSTATUS_FS_OFF {
+            Err(self.illegal(raw))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// VS=Off: the vector unit is inaccessible — any vector
+    /// instruction (including `vset*`) traps as illegal.
+    fn check_vs(&self, raw: u32) -> Result<(), Trap> {
+        if self.csrs.raw(CSR_MSTATUS) & MSTATUS_VS_MASK == MSTATUS_VS_OFF {
+            Err(self.illegal(raw))
+        } else {
+            Ok(())
+        }
     }
 
     fn execute(
@@ -823,34 +1522,62 @@ impl<B: MemoryBus> Cpu<B> {
             } => {
                 let a = self.reg(rs1);
                 let shamt = (imm as u64) & 0x3f;
-                let value = match funct3 {
-                    0 => a.wrapping_add(imm as u64), // ADDI
-                    1 => a << shamt,                 // SLLI
-                    2 => {
+                // B (Zbb/Zbs) shares funct3 1/5 with the shifts; the
+                // decoder guarantees only the validated funct7/rs2
+                // combinations reach here (see decode.rs).
+                let value = match (funct7, funct3) {
+                    (_, 0) => a.wrapping_add(imm as u64), // ADDI
+                    (0x00, 1) | (0x01, 1) => a << shamt,  // SLLI
+                    (0x30, 1) => match (imm as u64) & 0x1f {
+                        // CLZ / CTZ / CPOP / SEXT.B / SEXT.H: the
+                        // unary operand selector is imm[4:0].
+                        0 => a.leading_zeros() as u64,        // CLZ
+                        1 => a.trailing_zeros() as u64,       // CTZ
+                        2 => a.count_ones() as u64,           // CPOP
+                        4 => crate::decode::sext8(a as u8),   // SEXT.B
+                        5 => crate::decode::sext16(a as u16), // SEXT.H
+                        _ => return Err(self.illegal(raw)),
+                    },
+                    // funct7 bit 0 is shamt[5] on RV64 (see
+                    // decode.rs): the high-shamt forms 0x15/0x25/
+                    // 0x35 execute identically to 0x14/0x24/0x34.
+                    (0x14, 1) | (0x15, 1) => a | (1u64 << shamt), // BSETI
+                    (0x24, 1) | (0x25, 1) => a & !(1u64 << shamt), // BCLRI
+                    (0x34, 1) | (0x35, 1) => a ^ (1u64 << shamt), // BINVI
+                    (_, 2) => {
                         if (a as i64) < imm {
                             1
                         } else {
                             0
                         }
                     } // SLTI
-                    3 => {
+                    (_, 3) => {
                         if a < imm as u64 {
                             1
                         } else {
                             0
                         }
                     } // SLTIU
-                    4 => a ^ (imm as u64),           // XORI
-                    5 => {
-                        if funct7 & 0x20 != 0 {
-                            ((a as i64) >> shamt) as u64 // SRAI
-                        } else {
-                            a >> shamt // SRLI
+                    (_, 4) => a ^ (imm as u64),                   // XORI
+                    (0x00, 5) | (0x01, 5) => a >> shamt,          // SRLI
+                    (0x20, 5) | (0x21, 5) => ((a as i64) >> shamt) as u64, // SRAI
+                    (0x30, 5) | (0x31, 5) => a.rotate_right(shamt as u32), // RORI
+                    (0x24, 5) | (0x25, 5) => (a >> shamt) & 1,    // BEXTI
+                    (0x14, 5) => {
+                        // ORC.B (decoder guarantees rs2 == 7):
+                        // each byte becomes 0x00 or 0xff.
+                        let mut r = 0u64;
+                        for i in 0..8 {
+                            if (a >> (i * 8)) & 0xff != 0 {
+                                r |= 0xffu64 << (i * 8);
+                            }
                         }
+                        r
                     }
-                    6 => a | (imm as u64), // ORI
-                    7 => a & (imm as u64), // ANDI
-                    _ => unreachable!("decoder validates op-imm funct3"),
+                    (0x35, 5) => a.swap_bytes(), // REV8 (decoder guarantees rs2 == 24)
+                    (_, 6) => a | (imm as u64),  // ORI
+                    (_, 7) => a & (imm as u64),  // ANDI
+                    _ => return Err(self.illegal(raw)),
                 };
                 self.set_reg(rd, value);
                 Ok(ExecResult::Next(next))
@@ -864,11 +1591,39 @@ impl<B: MemoryBus> Cpu<B> {
             } => {
                 let a = self.reg(rs1);
                 let shamt = (imm as u64) & 0x1f;
+                // SLLI.UW: imm[11:6] == 0x02 (funct7 0x04/0x05 by
+                // shamt bit 5); the 6-bit shamt is imm[5:0].
+                let shamt6 = (imm as u64) & 0x3f;
                 let value = match funct3 {
                     0 => crate::decode::sext32((a as u32).wrapping_add(imm as u32)), // ADDIW
-                    1 => crate::decode::sext32((a as u32) << shamt),                 // SLLIW
+                    1 => match funct7 {
+                        0x00 => crate::decode::sext32((a as u32) << shamt), // SLLIW
+                        // SLLI.UW: zero-extend rs1[31:0], shift
+                        // by the 6-bit shamt, keep the full 64-bit
+                        // result — no sign-extension (Stage 2:
+                        // riscv-tests slli_uw test 6: 1<<31 must
+                        // stay 0x80000000, not 0xffffffff80000000).
+                        0x04 | 0x05 => (a as u32 as u64) << shamt6, // SLLI.UW
+                        0x30 => {
+                            // CLZW / CTZW / CPOPW: selector is
+                            // imm[4:0]; result is the 32-bit count,
+                            // sign-extended.
+                            let w = a as u32;
+                            let n = match (imm as u64) & 0x1f {
+                                0 => w.leading_zeros(),
+                                1 => w.trailing_zeros(),
+                                2 => w.count_ones(),
+                                _ => return Err(self.illegal(raw)),
+                            };
+                            crate::decode::sext32(n)
+                        }
+                        _ => return Err(self.illegal(raw)),
+                    },
                     5 => {
-                        if funct7 & 0x20 != 0 {
+                        if funct7 == 0x30 {
+                            // RORIW (32-bit rotate, sign-extended).
+                            crate::decode::sext32((a as u32).rotate_right(shamt as u32))
+                        } else if funct7 & 0x20 != 0 {
                             crate::decode::sext32(((a as i32) >> shamt) as u32) // SRAIW
                         } else {
                             crate::decode::sext32((a as u32) >> shamt) // SRLIW
@@ -959,6 +1714,71 @@ impl<B: MemoryBus> Cpu<B> {
                             a.wrapping_rem(b)
                         }
                     }
+                    // B (Zba/Zbb/Zbs) and Zicond. The decoder
+                    // guarantees only the validated funct7/funct3
+                    // combinations reach here.
+                    // sh*add shifts rs1 (a), not rs2 (b): (a << n) + b.
+                    // (Stage 2: riscv-tests rv64uzba-p-sh1add test 4
+                    // caught the swapped form a + (b << n), which
+                    // the old unit test below had also encoded.)
+                    (0x10, 2) => (a << 1).wrapping_add(b), // SH1ADD
+                    (0x10, 4) => (a << 2).wrapping_add(b), // SH2ADD
+                    (0x10, 6) => (a << 3).wrapping_add(b), // SH3ADD
+                    (0x05, 4) => {
+                        if (a as i64) < (b as i64) {
+                            a
+                        } else {
+                            b
+                        }
+                    } // MIN
+                    (0x05, 5) => {
+                        if a < b {
+                            a
+                        } else {
+                            b
+                        }
+                    } // MINU
+                    (0x05, 6) => {
+                        if (a as i64) > (b as i64) {
+                            a
+                        } else {
+                            b
+                        }
+                    } // MAX
+                    (0x05, 7) => {
+                        if a > b {
+                            a
+                        } else {
+                            b
+                        }
+                    } // MAXU
+                    (0x07, 5) => {
+                        if b == 0 {
+                            0
+                        } else {
+                            a
+                        }
+                    } // CZERO.EQZ (Zicond)
+                    (0x07, 7) => {
+                        if b != 0 {
+                            0
+                        } else {
+                            a
+                        }
+                    } // CZERO.NEZ (Zicond)
+                    (0x14, 1) => a | (1u64 << (b & 63)),   // BSET
+                    (0x24, 1) => a & !(1u64 << (b & 63)),  // BCLR
+                    (0x24, 5) => (a >> (b & 63)) & 1,      // BEXT
+                    (0x34, 1) => a ^ (1u64 << (b & 63)),   // BINV
+                    (0x30, 1) => a.rotate_left((b & 63) as u32), // ROL
+                    (0x30, 5) => a.rotate_right((b & 63) as u32), // ROR
+                    // andn/orn/xnor are funct7 0x20 (0100000),
+                    // not 0x40: the old 0x40 encoding trapped
+                    // real compiler output as illegal (Stage 2:
+                    // riscv-tests rv64uzbb-p-andn).
+                    (0x20, 4) => !(a ^ b), // XNOR
+                    (0x20, 6) => a | !b,   // ORN
+                    (0x20, 7) => a & !b,   // ANDN
                     _ => return Err(self.illegal(raw)),
                 };
                 self.set_reg(rd, value);
@@ -1021,6 +1841,16 @@ impl<B: MemoryBus> Cpu<B> {
                             crate::decode::sext32((a as u32).wrapping_rem(b as u32))
                         }
                     }
+                    // B (Zba/Zbb): ADD.UW / SH*.UW add the
+                    // zero-extended 32-bit rs1 (shifted) to the full
+                    // 64-bit rs2 — no 32-bit truncation of the sum.
+                    (0x04, 0) => (a as u32 as u64).wrapping_add(b), // ADD.UW
+                    (0x04, 4) => a & 0xffff,                        // ZEXT.H
+                    (0x10, 2) => ((a as u32 as u64) << 1).wrapping_add(b), // SH1ADD.UW
+                    (0x10, 4) => ((a as u32 as u64) << 2).wrapping_add(b), // SH2ADD.UW
+                    (0x10, 6) => ((a as u32 as u64) << 3).wrapping_add(b), // SH3ADD.UW
+                    (0x30, 1) => crate::decode::sext32((a as u32).rotate_left((b & 31) as u32)), // ROLW
+                    (0x30, 5) => crate::decode::sext32((a as u32).rotate_right((b & 31) as u32)), // RORW
                     _ => return Err(self.illegal(raw)),
                 };
                 self.set_reg(rd, value);
@@ -1036,11 +1866,40 @@ impl<B: MemoryBus> Cpu<B> {
                 self.bus.fence_i();
                 Ok(ExecResult::Next(next))
             }
+            Instruction::Cbo { funct7, rs1 } => {
+                // Cache-block ops (Zicbom/Zicboz). This emulator
+                // has no caches, so CLEAN/FLUSH/INVAL are NOPs
+                // except that the address is still translated (a
+                // bad address faults, as on hardware). CBO.ZERO
+                // really zeroes one 64-byte block (the block size
+                // advertised in the DTB).
+                let addr = self.reg(rs1);
+                match funct7 {
+                    0..=2 => {
+                        let _ = self.bus.read_u8(addr)?;
+                        Ok(ExecResult::Next(next))
+                    }
+                    4 => {
+                        let base = addr & !63;
+                        for off in (0..64u64).step_by(8) {
+                            self.bus.write_u64(base + off, 0)?;
+                        }
+                        Ok(ExecResult::Next(next))
+                    }
+                    _ => Err(self.illegal(raw)),
+                }
+            }
             Instruction::Ecall => {
-                let kind = match self.privilege {
-                    PrivilegeMode::User => TrapKind::EcallU,
-                    PrivilegeMode::Supervisor => TrapKind::EcallS,
-                    PrivilegeMode::Machine => TrapKind::EcallM,
+                // (H, Stage 4): ECALL from VS-mode is cause 10
+                // (EcallVS); from VU-mode it is cause 8, like U.
+                let kind = if self.virt && self.privilege == PrivilegeMode::Supervisor {
+                    TrapKind::EcallVS
+                } else {
+                    match self.privilege {
+                        PrivilegeMode::User => TrapKind::EcallU,
+                        PrivilegeMode::Supervisor => TrapKind::EcallS,
+                        PrivilegeMode::Machine => TrapKind::EcallM,
+                    }
                 };
                 Ok(ExecResult::Ecall(kind))
             }
@@ -1053,26 +1912,79 @@ impl<B: MemoryBus> Cpu<B> {
                 Ok(ExecResult::Next(self.pc))
             }
             Instruction::Sret => {
-                // SRET needs S-mode or M-mode (mstatus.TSR is 0 here,
-                // so no extra restriction in S-mode).
-                if self.privilege == PrivilegeMode::User {
+                // SRET needs S-mode or M-mode; with mstatus.TSR=1
+                // it traps from S-mode too. (Stage 2: the old code
+                // never checked TSR, so riscv-tests illegal test 2
+                // fell through past bad8's sret instead of trapping.)
+                // (H, Stage 4): in VS-mode, hstatus.VTSR=1 makes
+                // SRET a virtual-instruction exception instead.
+                if self.virt {
+                    if self.csrs.raw(CSR_HSTATUS) & HSTATUS_VTSR != 0 {
+                        return Err(Trap::new(TrapKind::VirtualInstruction, raw as u64));
+                    }
+                } else if self.privilege == PrivilegeMode::User
+                    || (self.privilege == PrivilegeMode::Supervisor
+                        && self.csrs.raw(CSR_MSTATUS) & MSTATUS_TSR != 0)
+                {
                     return Err(self.illegal(raw));
                 }
                 self.sret();
+                Ok(ExecResult::Next(self.pc))
+            }
+            Instruction::Hret => {
+                // HRET needs HS-mode or M-mode. In VS-mode it is
+                // a virtual-instruction exception; in U-mode (V=0)
+                // it is illegal.
+                if self.virt {
+                    return Err(Trap::new(TrapKind::VirtualInstruction, raw as u64));
+                }
+                if self.privilege == PrivilegeMode::User {
+                    return Err(self.illegal(raw));
+                }
+                self.hret();
                 Ok(ExecResult::Next(self.pc))
             }
             Instruction::Wfi => {
                 // Legal in any mode here (mstatus.TW is 0). Sleep
                 // until an enabled pending interrupt arrives; step()
                 // handles the wake.
+                // (H, Stage 4): in VS-mode, hstatus.VTW=1 (with
+                // mstatus.TW=0) makes WFI a virtual-instruction
+                // exception.
+                if self.virt
+                    && self.csrs.raw(CSR_HSTATUS) & HSTATUS_VTW != 0
+                    && self.csrs.raw(CSR_MSTATUS) & MSTATUS_TW == 0
+                {
+                    return Err(Trap::new(TrapKind::VirtualInstruction, raw as u64));
+                }
                 self.wfi = true;
                 Ok(ExecResult::Next(next))
             }
+            Instruction::Mop { rd } => {
+                // Zimop: MOP.R.n / MOP.RR.n write 0 to x[rd].
+                self.set_reg(rd, 0);
+                Ok(ExecResult::Next(next))
+            }
             Instruction::SfenceVma { rs1, rs2 } => {
-                // SFENCE.VMA needs S-mode or M-mode. It flushes
-                // the TLB (see MemoryBus::sfence_vma); rs1/rs2 name
-                // the address/ASID registers (x0 = all).
-                if self.privilege == PrivilegeMode::User {
+                // SFENCE.VMA needs S-mode or M-mode; with
+                // mstatus.TVM=1 it traps from S-mode too. (Stage 2:
+                // the old code never checked TVM, so riscv-tests
+                // illegal test 2 fell through past bad6's sfence.vma
+                // instead of trapping.) It flushes the TLB (see
+                // MemoryBus::sfence_vma); rs1/rs2 name the
+                // address/ASID registers (x0 = all).
+                // (H, Stage 4): in VS-mode, hstatus.VTVM=1 makes
+                // SFENCE.VMA a virtual-instruction exception; with
+                // VTVM=0 it flushes the guest's translations like
+                // any other SFENCE.VMA here.
+                if self.virt {
+                    if self.csrs.raw(CSR_HSTATUS) & HSTATUS_VTVM != 0 {
+                        return Err(Trap::new(TrapKind::VirtualInstruction, raw as u64));
+                    }
+                } else if self.privilege == PrivilegeMode::User
+                    || (self.privilege == PrivilegeMode::Supervisor
+                        && self.csrs.raw(CSR_MSTATUS) & MSTATUS_TVM != 0)
+                {
                     return Err(self.illegal(raw));
                 }
                 let va = if rs1 == 0 { None } else { Some(self.regs[rs1]) };
@@ -1080,8 +1992,31 @@ impl<B: MemoryBus> Cpu<B> {
                 self.bus.sfence_vma(va, asid);
                 Ok(ExecResult::Next(next))
             }
+            Instruction::Hfence { gvma, rs1, rs2 } => {
+                // HFENCE.VVMA / HFENCE.GVMA (H, Stage 4): valid
+                // in M/HS only — in VS-mode a virtual-instruction
+                // exception, in U-mode illegal. HFENCE.GVMA in
+                // HS-mode with mstatus.TVM=1 is illegal (TVM
+                // traps the G-stage fence so M can shadow it).
+                // Both just flush the whole TLB here.
+                if self.virt {
+                    return Err(Trap::new(TrapKind::VirtualInstruction, raw as u64));
+                }
+                if self.privilege == PrivilegeMode::User
+                    || (gvma
+                        && self.privilege == PrivilegeMode::Supervisor
+                        && self.csrs.raw(CSR_MSTATUS) & MSTATUS_TVM != 0)
+                {
+                    return Err(self.illegal(raw));
+                }
+                let _ = (rs1, rs2);
+                self.bus.sfence_vma(None, None);
+                Ok(ExecResult::Next(next))
+            }
+            Instruction::Hlv { kind, rd, rs1 } => self.execute_hlv(kind, rd, rs1, raw, next),
+            Instruction::Hsv { kind, rs1, rs2 } => self.execute_hsv(kind, rs1, rs2, raw, next),
             Instruction::Csr { op, csr, rd, src } => {
-                self.execute_csr(op, csr, rd, src)?;
+                self.execute_csr(raw, op, csr, rd, src)?;
                 Ok(ExecResult::Next(next))
             }
             Instruction::Amo {
@@ -1104,9 +2039,18 @@ impl<B: MemoryBus> Cpu<B> {
                 rs1,
                 imm,
                 is_double,
+                is_half,
             } => {
+                // FS=Off: the FP unit is inaccessible — any FP
+                // instruction traps as illegal (Stage 2: the old
+                // code never checked, so riscv-tests csr test 13
+                // — fsw with FS off must not store — stored 0.0).
+                self.check_fs(raw)?;
                 let addr = self.reg(rs1).wrapping_add(imm as u64);
-                if is_double {
+                if is_half {
+                    let v = self.bus.read_u16(addr)?;
+                    self.set_f16(rd, v);
+                } else if is_double {
                     let v = self.bus.read_u64(addr)?;
                     self.set_f64(rd, f64::from_bits(v));
                 } else {
@@ -1120,9 +2064,20 @@ impl<B: MemoryBus> Cpu<B> {
                 rs2,
                 imm,
                 is_double,
+                is_half,
             } => {
+                self.check_fs(raw)?;
                 let addr = self.reg(rs1).wrapping_add(imm as u64);
-                if is_double {
+                // A store moves the raw low bits (FSW/FSH are bit
+                // stores like FMV.X.W/H — riscv-tests ldst test 3
+                // stores the raw low 32 bits of a register holding
+                // a double, not the canonical NaN); a double store
+                // moves the raw 64 bits. Value reads (FSGNJ.S,
+                // FADD.S, FCLASS.S, ...) canonicalize via
+                // f32_of/f16_of instead — see those accessors.
+                if is_half {
+                    self.bus.write_u16(addr, self.fregs[rs2] as u16)?;
+                } else if is_double {
                     self.bus.write_u64(addr, self.fregs[rs2])?;
                 } else {
                     self.bus.write_u32(addr, self.fregs[rs2] as u32)?;
@@ -1138,6 +2093,7 @@ impl<B: MemoryBus> Cpu<B> {
                 rs3,
                 is_double,
             } => {
+                self.check_fs(raw)?;
                 self.execute_fma(opcode, rd, [rs1, rs2, rs3], is_double, raw)?;
                 Ok(ExecResult::Next(next))
             }
@@ -1148,21 +2104,175 @@ impl<B: MemoryBus> Cpu<B> {
                 rs1,
                 rs2,
             } => {
+                self.check_fs(raw)?;
                 self.execute_fp_op(funct7, funct3, rd, rs1, rs2, raw)?;
+                Ok(ExecResult::Next(next))
+            }
+            Instruction::VSet {
+                kind,
+                rd,
+                rs1,
+                rs2,
+                imm,
+            } => {
+                self.check_vs(raw)?;
+                let vl = self.execute_vset(kind, rs1, rs2, imm, raw)?;
+                self.set_reg(rd, vl);
+                self.csrs.set_vs_dirty();
+                Ok(ExecResult::Next(next))
+            }
+            Instruction::VLoad {
+                eew,
+                nf,
+                mop,
+                vm,
+                vd,
+                rs1,
+                vs2,
+            } => {
+                self.check_vs(raw)?;
+                self.execute_vload(eew, nf, mop, vm, vd, rs1, vs2, raw)?;
+                self.csrs.set_vs_dirty();
+                Ok(ExecResult::Next(next))
+            }
+            Instruction::VStore {
+                eew,
+                nf,
+                mop,
+                vm,
+                vd,
+                rs1,
+                vs2,
+            } => {
+                self.check_vs(raw)?;
+                self.execute_vstore(eew, nf, mop, vm, vd, rs1, vs2, raw)?;
+                self.csrs.set_vs_dirty();
+                Ok(ExecResult::Next(next))
+            }
+            Instruction::VOp {
+                funct6,
+                funct3,
+                vm,
+                vd,
+                vs1,
+                vs2,
+            } => {
+                self.check_vs(raw)?;
+                self.execute_vop(funct6, funct3, vm, vd, vs1, vs2, raw)?;
+                self.csrs.set_vs_dirty();
                 Ok(ExecResult::Next(next))
             }
             Instruction::Illegal(raw) => Err(self.illegal(raw)),
         }
     }
 
-    /// Execute one AMO / LR / SC instruction (opcode 0x2f).
+    /// Hypervisor load (HLV/HLVX, H, Stage 4): load from guest
+    /// memory with the guest's translation, effective privilege
+    /// from `hstatus`.SPVP. Valid in M/HS, or in U when
+    /// `hstatus`.HU=1; in VS-mode it is a virtual-instruction
+    /// exception. The bus state is switched to the guest's for
+    /// the access and restored after (also on a fault — the
+    /// next `step()` re-syncs, but restoring here keeps the
+    /// faulting step's state consistent for the trap handler).
+    /// `kind`: 0=B, 1=BU, 2=H, 3=HU, 4=W, 5=WU, 6=D, 7=X.HU,
+    /// 8=X.WU.
+    fn execute_hlv(
+        &mut self,
+        kind: u32,
+        rd: usize,
+        rs1: usize,
+        raw: u32,
+        next: u64,
+    ) -> Result<ExecResult, Trap> {
+        if self.virt {
+            return Err(Trap::new(TrapKind::VirtualInstruction, raw as u64));
+        }
+        if self.privilege == PrivilegeMode::User && self.csrs.raw(CSR_HSTATUS) & HSTATUS_HU == 0 {
+            return Err(self.illegal(raw));
+        }
+        let addr = self.reg(rs1);
+        let hlvx = matches!(kind, 7 | 8);
+        self.sync_hlv_state();
+        if hlvx {
+            self.bus.set_hlvx(true);
+        }
+        let result = (|| {
+            Ok(match kind {
+                0 => crate::decode::sext(self.bus.read_u8(addr)? as u64, 8),
+                1 => self.bus.read_u8(addr)? as u64,
+                2 => crate::decode::sext(self.bus.read_u16(addr)? as u64, 16),
+                3 => self.bus.read_u16(addr)? as u64,
+                4 => crate::decode::sext(self.bus.read_u32(addr)? as u64, 32),
+                5 => self.bus.read_u32(addr)? as u64,
+                6 => self.bus.read_u64(addr)?,
+                7 => crate::decode::sext(self.bus.read_u16(addr)? as u64, 16),
+                8 => self.bus.read_u32(addr)? as u64,
+                _ => unreachable!("decoder validates HLV kind"),
+            })
+        })();
+        if hlvx {
+            self.bus.set_hlvx(false);
+        }
+        self.sync_vm_state();
+        let value = match result {
+            Ok(v) => v,
+            Err(t) => {
+                self.hlv_trap_gva = true;
+                return Err(t);
+            }
+        };
+        self.set_reg(rd, value);
+        Ok(ExecResult::Next(next))
+    }
+
+    /// Hypervisor store (HSV, H, Stage 4): the store half of
+    /// HLV — same privilege rules and bus-state switch.
+    /// `kind`: 0=B, 1=H, 2=W, 3=D.
+    fn execute_hsv(
+        &mut self,
+        kind: u32,
+        rs1: usize,
+        rs2: usize,
+        raw: u32,
+        next: u64,
+    ) -> Result<ExecResult, Trap> {
+        if self.virt {
+            return Err(Trap::new(TrapKind::VirtualInstruction, raw as u64));
+        }
+        if self.privilege == PrivilegeMode::User && self.csrs.raw(CSR_HSTATUS) & HSTATUS_HU == 0 {
+            return Err(self.illegal(raw));
+        }
+        let addr = self.reg(rs1);
+        let value = self.reg(rs2);
+        self.sync_hlv_state();
+        let result = match kind {
+            0 => self.bus.write_u8(addr, value as u8),
+            1 => self.bus.write_u16(addr, value as u16),
+            2 => self.bus.write_u32(addr, value as u32),
+            3 => self.bus.write_u64(addr, value),
+            _ => unreachable!("decoder validates HSV kind"),
+        };
+        self.sync_vm_state();
+        if let Err(t) = result {
+            self.hlv_trap_gva = true;
+            return Err(t);
+        }
+        Ok(ExecResult::Next(next))
+    }
+
+    /// Execute one AMO / LR / SC / AMOCAS instruction (opcode 0x2f).
     ///
     /// All accesses go through the [`MemoryBus`], so permission and
-    /// alignment faults surface as traps. Misaligned AMO/LR/SC
-    /// addresses fault as Store/AMO address misaligned (cause 6),
-    /// per the spec. LR sets [`Cpu::reservation`]; SC succeeds only
-    /// while the reservation still names this address, and always
-    /// clears it (success or failure).
+    /// alignment faults surface as traps. Misaligned addresses fault
+    /// as Store/AMO address misaligned (cause 6), per the spec.
+    /// LR sets [`Cpu::reservation`]; SC succeeds only while the
+    /// reservation still names this address, and always clears it
+    /// (success or failure). LR/SC have no B/H form (Zabha omits
+    /// them). AMOCAS (Zacas, funct5 5) compares the loaded value
+    /// with `rd` and stores `rs2` on a match, returning the old
+    /// value in `rd`; the Q form uses register pairs (rd/rd+1,
+    /// rs2/rs2+1), which must be even-numbered, and an x0 pair
+    /// reads as zero (compare/swap) or discards the result (rd).
     fn execute_amo(
         &mut self,
         funct3: u32,
@@ -1173,49 +2283,109 @@ impl<B: MemoryBus> Cpu<B> {
         raw: u32,
     ) -> Result<(), Trap> {
         let addr = self.reg(rs1);
-        let is_w = match funct3 {
-            2 => true,
-            3 => false,
+        // Width: 0 = B (Zabha), 1 = H (Zabha), 2 = W, 3 = D,
+        // 4 = Q (AMOCAS only, Zacas).
+        let size: u64 = match funct3 {
+            0 => 1,
+            1 => 2,
+            2 => 4,
+            3 => 8,
+            4 => 16,
             _ => return Err(self.illegal(raw)),
         };
-        let size: u64 = if is_w { 4 } else { 8 };
         if !addr.is_multiple_of(size) {
             return Err(Trap::new(TrapKind::StoreAddressMisaligned, addr));
         }
         let b = self.reg(rs2);
         match funct5 {
             2 => {
-                // LR: load and set the reservation, in this CPU
-                // and in the shared bus (so another hart's store
-                // to this address invalidates it — see
+                // LR: W/D only — no B/H form. Load and set the
+                // reservation, in this CPU and in the shared bus
+                // (so another hart's store to this address
+                // invalidates it — see
                 // `MemoryBus::reservation_valid`). The bus call
                 // does both the load and the registration, so the
                 // two cannot interleave with another hart's store.
+                if !matches!(size, 4 | 8) {
+                    return Err(self.illegal(raw));
+                }
                 let value = self.bus.lr(self.hart_id, addr, size)?;
                 self.reservation = Some(addr);
                 self.set_reg(rd, value);
                 Ok(())
             }
             3 => {
-                // SC: store only if the reservation is still valid —
-                // this hart's field AND the shared registry (a
-                // store by another hart clears the registry entry
-                // even though this hart's field still names it).
-                // The bus call checks the registry and writes
-                // atomically; it also clears the registry either
-                // way, and `clear_reservation` below clears this
-                // CPU's field. Short-circuit: when this CPU holds
-                // no reservation the bus is never asked to write.
-                let ok = self.reservation == Some(addr)
-                    && self.bus.sc(self.hart_id, addr, size, b)?;
+                // SC: W/D only. Store only if the reservation is
+                // still valid — this hart's field AND the shared
+                // registry (a store by another hart clears the
+                // registry entry even though this hart's field
+                // still names it). The bus call checks the
+                // registry and writes atomically; it also clears
+                // the registry either way, and `clear_reservation`
+                // below clears this CPU's field. Short-circuit:
+                // when this CPU holds no reservation the bus is
+                // never asked to write.
+                if !matches!(size, 4 | 8) {
+                    return Err(self.illegal(raw));
+                }
+                let ok =
+                    self.reservation == Some(addr) && self.bus.sc(self.hart_id, addr, size, b)?;
                 self.clear_reservation();
                 self.set_reg(rd, if ok { 0 } else { 1 });
                 Ok(())
             }
+            5 => {
+                // AMOCAS (Zacas): compare with rd, store rs2 on a
+                // match, return the old value in rd.
+                if size == 16 {
+                    // Q: register pairs, even-numbered. An x0
+                    // pair reads as zero (compare/swap) or
+                    // discards the whole result (rd).
+                    if !rd.is_multiple_of(2) || !rs2.is_multiple_of(2) {
+                        return Err(self.illegal(raw));
+                    }
+                    let (clo, chi) = if rd == 0 {
+                        (0, 0)
+                    } else {
+                        (self.reg(rd), self.reg(rd + 1))
+                    };
+                    let (slo, shi) = if rs2 == 0 {
+                        (0, 0)
+                    } else {
+                        (self.reg(rs2), self.reg(rs2 + 1))
+                    };
+                    let (old_lo, old_hi) = self.bus.cas_q(addr, clo, chi, slo, shi)?;
+                    if old_lo == clo && old_hi == chi && self.reservation == Some(addr) {
+                        self.clear_reservation();
+                    }
+                    if rd != 0 {
+                        self.set_reg(rd, old_lo);
+                        self.set_reg(rd + 1, old_hi);
+                    }
+                    return Ok(());
+                }
+                let compare = self.reg(rd);
+                let old = self.bus.cas(addr, size, compare, b)?;
+                // A successful swap is a store to the reserved
+                // address: it invalidates the reservation (the
+                // bus write already cleared the shared registry
+                // entry for every hart, including this one).
+                let matched = match size {
+                    1 => old as u8 == compare as u8,
+                    2 => old as u16 == compare as u16,
+                    4 => old as u32 == compare as u32,
+                    _ => old == compare,
+                };
+                if matched && self.reservation == Some(addr) {
+                    self.clear_reservation();
+                }
+                self.set_reg(rd, old);
+                Ok(())
+            }
             _ => {
                 // AMO: read old, compute the new value, store it,
-                // return the old value (sign-extended for W). The
-                // bus call is atomic across harts; the default
+                // return the old value (sign-extended for B/H/W).
+                // The bus call is atomic across harts; the default
                 // trait implementation (private bus) is the old
                 // read + compute + write.
                 let op = match funct5 {
@@ -1391,9 +2561,14 @@ impl<B: MemoryBus> Cpu<B> {
         Ok(())
     }
 
-    /// Execute one FP-OP instruction (opcode 0x53, single-precision).
-    /// Double-precision forms (odd funct7, plus FCVT.S.D 0x22) go to
-    /// [`Self::execute_fp_op_d`].
+    /// Execute one FP-OP instruction (opcode 0x53, single-precision
+    /// or half-precision destination). Double-precision destinations
+    /// (odd funct7) go to [`Self::execute_fp_op_d`]. Note the fmt
+    /// bits are funct7[1:0] (00=S, 01=D, 10=H), so 0x20 is FP-to-FP
+    /// to S, 0x60 is float-to-int (.S), and 0x68 is int-to-float (.S)
+    /// — the proven core had 0x20/0x60 swapped and 0x22/0x23
+    /// mislabelled as FCVT.S.D / FCVT.D.S (they are FCVT.H.D /
+    /// FCVT.Q.S); see ROUNDLOG.md.
     fn execute_fp_op(
         &mut self,
         funct7: u32,
@@ -1403,7 +2578,7 @@ impl<B: MemoryBus> Cpu<B> {
         rs2: usize,
         raw: u32,
     ) -> Result<(), Trap> {
-        if funct7 & 1 == 1 || funct7 == 0x22 {
+        if funct7 & 1 == 1 {
             return self.execute_fp_op_d(funct7, funct3, rd, rs1, rs2, raw);
         }
         match funct7 {
@@ -1468,42 +2643,220 @@ impl<B: MemoryBus> Cpu<B> {
                 Ok(())
             }
             0x14 => {
-                // FMIN / FMAX: a signaling NaN sets NV and yields the
-                // canonical NaN; a quiet NaN yields the other operand.
+                // FMIN / FMAX (funct3 0/1): a signaling NaN sets
+                // NV but the result is still the other operand
+                // (both NaN gives the canonical NaN); a quiet
+                // NaN yields the other operand with no flag.
+                // (Stage 2: the old code returned the canonical
+                // NaN for any signaling NaN, failing riscv-tests
+                // fmin test 20 — fmax(1.0, sNaN) must give 1.0
+                // with NV set.) FMINM / FMAXM (Zfa, funct3 2/3):
+                // any NaN input yields the canonical NaN (NV
+                // only if it is signaling).
                 let a = self.f32_of(rs1);
                 let b = self.f32_of(rs2);
-                if f32_is_signaling_nan(a) || f32_is_signaling_nan(b) {
+                let any_nan = a.is_nan() || b.is_nan();
+                let any_snan = f32_is_signaling_nan(a) || f32_is_signaling_nan(b);
+                if matches!(funct3, 2 | 3) && any_nan {
+                    if any_snan {
+                        self.set_fflags(FF_NV);
+                    }
+                    self.set_f32(rd, F32_QNAN);
+                    return Ok(());
+                }
+                if any_snan {
                     self.set_fflags(FF_NV);
+                }
+                if a.is_nan() && b.is_nan() {
                     self.set_f32(rd, F32_QNAN);
                     return Ok(());
                 }
                 let r = match funct3 {
-                    0 => fmin_f32(a, b),
-                    1 => fmax_f32(a, b),
+                    0 | 2 => fmin_f32(a, b),
+                    1 | 3 => fmax_f32(a, b),
                     _ => return Err(self.illegal(raw)),
                 };
                 self.set_f32(rd, r);
                 Ok(())
             }
+            0x16 => {
+                // FMINM.H / FMAXM.H (Zfa; decoder guarantees
+                // funct3 2/3): any NaN input yields the canonical
+                // half NaN (NV only if signaling); otherwise the
+                // min/max operand's bits, with -0 winning for min
+                // and +0 for max on ties.
+                let a = self.f16_of(rs1);
+                let b = self.f16_of(rs2);
+                if (a & 0x7c00 == 0x7c00 && a & 0x03ff != 0)
+                    || (b & 0x7c00 == 0x7c00 && b & 0x03ff != 0)
+                {
+                    if f16_is_signaling_nan(a) || f16_is_signaling_nan(b) {
+                        self.set_fflags(FF_NV);
+                    }
+                    self.set_f16(rd, F16_QNAN_BITS);
+                    return Ok(());
+                }
+                let av = f16_to_f32(a);
+                let bv = f16_to_f32(b);
+                let pick_a = if funct3 == 2 {
+                    av < bv || (av == bv && a & 0x8000 != 0)
+                } else {
+                    av > bv || (av == bv && a & 0x8000 == 0)
+                };
+                self.set_f16(rd, if pick_a { a } else { b });
+                Ok(())
+            }
             0x20 => {
-                // FCVT.W / FCVT.WU / FCVT.L / FCVT.LU.S (rs2 selects,
-                // funct3 is rm).
-                let a = self.f32_of(rs1);
-                let v = self.fcvt_int_f32(a, rs2, funct3)?;
-                self.set_reg(rd, v);
+                // FP-to-FP, destination S (decoder guarantees rs2
+                // in {1, 2, 4, 5}, funct3 is rm): FCVT.S.D /
+                // FCVT.S.H, and FROUND.S / FROUNDNX.S (Zfa, rs2
+                // 4/5): round to an integer-valued float. Zero and
+                // inf are copied; a NaN canonicalizes (NV only if
+                // signaling); FROUNDNX also sets NX when inexact.
+                if matches!(rs2, 4 | 5) {
+                    let a = self.f32_of(rs1);
+                    if a.is_nan() {
+                        if f32_is_signaling_nan(a) {
+                            self.set_fflags(FF_NV);
+                        }
+                        self.set_f32(rd, F32_QNAN);
+                        return Ok(());
+                    }
+                    if a == 0.0 || a.is_infinite() {
+                        self.set_f32(rd, a);
+                        return Ok(());
+                    }
+                    let rm = if funct3 == 7 {
+                        (self.csrs.raw(CSR_FRM) & 0x7) as u32
+                    } else {
+                        funct3
+                    };
+                    let r = round_to_integral_f64(a as f64, rm) as f32;
+                    if rs2 == 5 && (r as f64) != a as f64 {
+                        self.set_fflags(FF_NX);
+                    }
+                    self.set_f32(rd, r);
+                    return Ok(());
+                }
+                match rs2 {
+                    1 => {
+                        // FCVT.S.D: f64 -> f32.
+                        let a = self.f64_of(rs1);
+                        let rtz = self.rm_is_rtz(funct3);
+                        let r = if a.is_nan() {
+                            if f64_is_signaling_nan(a) {
+                                self.set_fflags(FF_NV);
+                            }
+                            F32_QNAN
+                        } else {
+                            let r = fcvt_f32_from_f64(a, rtz);
+                            // OF/UF/NX via the f32 result: reuse the
+                            // f32 flag helper with the exact f64
+                            // value (hi = a).
+                            self.arith_fflags(r, a, 0.0, false);
+                            r
+                        };
+                        self.set_f32(rd, r);
+                        Ok(())
+                    }
+                    2 => {
+                        // FCVT.S.H (Zfhmin): f16 -> f32, exact; a
+                        // NaN canonicalizes (sNaN sets NV).
+                        let h = self.f16_of(rs1);
+                        if h & 0x7c00 == 0x7c00 && h & 0x03ff != 0 {
+                            if f16_is_signaling_nan(h) {
+                                self.set_fflags(FF_NV);
+                            }
+                            self.set_f32(rd, F32_QNAN);
+                        } else {
+                            self.set_f32(rd, f16_to_f32(h));
+                        }
+                        Ok(())
+                    }
+                    _ => Err(self.illegal(raw)),
+                }
+            }
+            0x22 => {
+                // FP-to-FP, destination H (Zfhmin; decoder
+                // guarantees rs2 in {0, 1, 4, 5}, funct3 is rm):
+                // FCVT.H.S / FCVT.H.D, and FROUND.H / FROUNDNX.H
+                // (Zfa, rs2 4/5). FROUND.H reuses the pure f16
+                // conversion core without its conversion flags
+                // (an integral half value converts back exactly).
+                if matches!(rs2, 4 | 5) {
+                    let h = self.f16_of(rs1);
+                    if h & 0x7c00 == 0x7c00 && h & 0x03ff != 0 {
+                        if f16_is_signaling_nan(h) {
+                            self.set_fflags(FF_NV);
+                        }
+                        self.set_f16(rd, F16_QNAN_BITS);
+                        return Ok(());
+                    }
+                    if h & 0x7c00 == 0x7c00 || h & 0x7fff == 0 {
+                        self.set_f16(rd, h);
+                        return Ok(());
+                    }
+                    let rm = if funct3 == 7 {
+                        (self.csrs.raw(CSR_FRM) & 0x7) as u32
+                    } else {
+                        funct3
+                    };
+                    let v = f16_to_f32(h) as f64;
+                    let rounded = round_to_integral_f64(v, rm) as f32;
+                    let (bits, _) = Self::f16_convert_f32(rounded, false);
+                    if rs2 == 5 && (rounded as f64) != v {
+                        self.set_fflags(FF_NX);
+                    }
+                    self.set_f16(rd, bits);
+                    return Ok(());
+                }
+                let rtz = self.rm_is_rtz(funct3);
+                let r = match rs2 {
+                    0 => self.fcvt_f16_from_f32(self.f32_of(rs1), rtz),
+                    1 => self.fcvt_f16_from_f64(self.f64_of(rs1), rtz),
+                    _ => return Err(self.illegal(raw)),
+                };
+                self.set_f16(rd, r);
+                Ok(())
+            }
+            0x52 => {
+                // FLEQ.H / FLTQ.H (Zfa; decoder guarantees funct3
+                // 4/5): quiet comparisons — NV only on a signaling
+                // NaN input.
+                let a = self.f16_of(rs1);
+                let b = self.f16_of(rs2);
+                if f16_is_signaling_nan(a) || f16_is_signaling_nan(b) {
+                    self.set_fflags(FF_NV);
+                }
+                let av = f16_to_f32(a);
+                let bv = f16_to_f32(b);
+                let r = match funct3 {
+                    4 => (av <= bv) as u64,
+                    5 => (av < bv) as u64,
+                    _ => return Err(self.illegal(raw)),
+                };
+                self.set_reg(rd, r);
                 Ok(())
             }
             0x50 => {
-                // FLE / FLT / FEQ: NaN compares false; a signaling
-                // NaN sets NV.
+                // FLE / FLT are *signaling* comparisons (the F
+                // spec): NV is set if either input is NaN, quiet
+                // or signaling — the earlier code only set NV for
+                // signaling NaNs, which was wrong. FEQ and the Zfa
+                // quiet forms FLEQ / FLTQ (funct3 4/5) set NV only
+                // for signaling NaNs. NaN compares false in all
+                // cases (except FEQ/FLEQ/FLTQ semantics below,
+                // which Rust's comparisons give directly).
                 let a = self.f32_of(rs1);
                 let b = self.f32_of(rs2);
-                if f32_is_signaling_nan(a) || f32_is_signaling_nan(b) {
+                let any_nan = a.is_nan() || b.is_nan();
+                let any_snan = f32_is_signaling_nan(a) || f32_is_signaling_nan(b);
+                if (matches!(funct3, 0 | 1) && any_nan) || any_snan {
                     self.set_fflags(FF_NV);
                 }
                 let r = match funct3 {
-                    0 => (a <= b) as u64,
-                    1 => (a < b) as u64,
+                    0 | 4 => (a <= b) as u64,
+                    1 | 5 => (a < b) as u64,
                     2 => (a == b) as u64,
                     _ => return Err(self.illegal(raw)),
                 };
@@ -1511,8 +2864,16 @@ impl<B: MemoryBus> Cpu<B> {
                 Ok(())
             }
             0x60 => {
+                // FCVT.W / FCVT.WU / FCVT.L / FCVT.LU.S (rs2 selects,
+                // funct3 is rm) — float to int.
+                let a = self.f32_of(rs1);
+                let v = self.fcvt_int_f32(a, rs2, funct3)?;
+                self.set_reg(rd, v);
+                Ok(())
+            }
+            0x68 => {
                 // FCVT.S.W / FCVT.S.WU / FCVT.S.L / FCVT.S.LU (rs2
-                // selects, funct3 is rm).
+                // selects, funct3 is rm) — int to float.
                 let x = self.reg(rs1);
                 let rtz = self.rm_is_rtz(funct3);
                 let (exact, r) = match rs2 {
@@ -1528,9 +2889,33 @@ impl<B: MemoryBus> Cpu<B> {
                 self.set_f32(rd, r);
                 Ok(())
             }
+            0x72 => {
+                // FMV.X.H (Zfhmin; decoder guarantees rs2 == 0,
+                // funct3 == 0): the 16 half bits, sign-extended.
+                // This is a bit move, not a value read, so the
+                // raw low 16 bits move even when the register is
+                // not NaN-boxed (f16_of would canonicalize).
+                self.set_reg(rd, crate::decode::sext16(self.fregs[rs1] as u16));
+                Ok(())
+            }
+            0x7a => {
+                // FMV.H.X (Zfhmin, rs2 0, funct3 0): low 16 bits
+                // of the integer register become a NaN-boxed half.
+                // FLI.H (Zfa, rs2 1): load a constant from the
+                // table, indexed by rs1; never sets fflags.
+                if rs2 == 1 {
+                    self.set_f16(rd, FLI_H_BITS[rs1]);
+                } else {
+                    self.set_f16(rd, self.reg(rs1) as u16);
+                }
+                Ok(())
+            }
             0x70 => {
-                // FMV.X.W (rs2 0) / FCLASS.S (rs2 1). No flags.
-                match rs2 {
+                // FMV.X.W (funct3 0) / FCLASS.S (funct3 1); the
+                // decoder guarantees rs2 == 0. No flags. (Stage 2:
+                // the old code dispatched on rs2, so the real
+                // fclass.s encoding trapped as illegal.)
+                match funct3 {
                     0 => {
                         self.set_reg(rd, crate::decode::sext32(self.fregs[rs1] as u32));
                     }
@@ -1542,17 +2927,26 @@ impl<B: MemoryBus> Cpu<B> {
                 Ok(())
             }
             0x78 => {
-                // FMV.W.X (decoder guarantees rs2 == 0, funct3 == 0).
-                self.set_f32(rd, f32::from_bits(self.reg(rs1) as u32));
+                // FMV.W.X (rs2 0) / FLI.S (Zfa, rs2 1, funct3 0):
+                // FLI loads a constant from the table, indexed by
+                // rs1, and never sets fflags.
+                if rs2 == 1 {
+                    self.set_f32(rd, f32::from_bits(FLI_S_BITS[rs1]));
+                } else {
+                    self.set_f32(rd, f32::from_bits(self.reg(rs1) as u32));
+                }
                 Ok(())
             }
+            0x79 => Err(self.illegal(raw)), // odd funct7: handled by the D executor
             _ => Err(self.illegal(raw)),
         }
     }
 
-    /// Execute one FP-OP instruction (opcode 0x53, double-precision:
-    /// odd funct7, plus FCVT.S.D 0x22). Mirrors the S executor, on
-    /// f64 with raw-bit storage (no NaN-boxing for doubles).
+    /// Execute one FP-OP instruction (opcode 0x53, double-precision
+    /// destination: odd funct7). Mirrors the S executor, on f64 with
+    /// raw-bit storage (no NaN-boxing for doubles). Same FCVT
+    /// correction as the S executor: 0x21 is FP-to-FP to D, 0x61 is
+    /// float-to-int (.D), 0x69 is int-to-float (.D).
     ///
     /// Ported from the proven core's double paths, with the same
     /// fixes as the S port: FSGNJ is a bit op (the proven core used
@@ -1670,76 +3064,113 @@ impl<B: MemoryBus> Cpu<B> {
                 Ok(())
             }
             0x15 => {
-                // FMIN.D / FMAX.D: a signaling NaN sets NV and yields
-                // the canonical NaN; a quiet NaN yields the other
-                // operand.
+                // FMIN.D / FMAX.D (funct3 0/1) and FMINM.D /
+                // FMAXM.D (Zfa, funct3 2/3): same NaN rules as
+                // the S executor — a signaling NaN sets NV but
+                // the plain forms still return the other operand
+                // (Stage 2: fmax(1.0, sNaN) must give 1.0).
                 let a = self.f64_of(rs1);
                 let b = self.f64_of(rs2);
-                if f64_is_signaling_nan(a) || f64_is_signaling_nan(b) {
+                let any_nan = a.is_nan() || b.is_nan();
+                let any_snan = f64_is_signaling_nan(a) || f64_is_signaling_nan(b);
+                if matches!(funct3, 2 | 3) && any_nan {
+                    if any_snan {
+                        self.set_fflags(FF_NV);
+                    }
+                    self.set_f64(rd, F64_QNAN);
+                    return Ok(());
+                }
+                if any_snan {
                     self.set_fflags(FF_NV);
+                }
+                if a.is_nan() && b.is_nan() {
                     self.set_f64(rd, F64_QNAN);
                     return Ok(());
                 }
                 let r = match funct3 {
-                    0 => fmin_f64(a, b),
-                    1 => fmax_f64(a, b),
+                    0 | 2 => fmin_f64(a, b),
+                    1 | 3 => fmax_f64(a, b),
                     _ => return Err(self.illegal(raw)),
                 };
                 self.set_f64(rd, r);
                 Ok(())
             }
             0x21 => {
-                // FCVT.W / FCVT.WU / FCVT.L / FCVT.LU.D (rs2 selects,
-                // funct3 is rm).
-                let a = self.f64_of(rs1);
-                let v = self.fcvt_int_f64(a, rs2, funct3)?;
-                self.set_reg(rd, v);
-                Ok(())
-            }
-            0x22 => {
-                // FCVT.S.D (decoder guarantees rs2 == 1): f64 -> f32.
-                let a = self.f64_of(rs1);
-                let rtz = self.rm_is_rtz(funct3);
-                let r = if a.is_nan() {
-                    if f64_is_signaling_nan(a) {
-                        self.set_fflags(FF_NV);
+                // FP-to-FP, destination D (decoder guarantees rs2
+                // in {0, 2, 4, 5}, funct3 is rm): FCVT.D.S /
+                // FCVT.D.H, and FROUND.D / FROUNDNX.D (Zfa, rs2
+                // 4/5) — same rules as FROUND.S.
+                if matches!(rs2, 4 | 5) {
+                    let a = self.f64_of(rs1);
+                    if a.is_nan() {
+                        if f64_is_signaling_nan(a) {
+                            self.set_fflags(FF_NV);
+                        }
+                        self.set_f64(rd, F64_QNAN);
+                        return Ok(());
                     }
-                    F32_QNAN
-                } else {
-                    let r = fcvt_f32_from_f64(a, rtz);
-                    // OF/UF/NX via the f32 result: reuse the f32
-                    // flag helper with the exact f64 value (hi = a).
-                    self.arith_fflags(r, a, 0.0, false);
-                    r
-                };
-                self.set_f32(rd, r);
-                Ok(())
-            }
-            0x23 => {
-                // FCVT.D.S (decoder guarantees rs2 == 0): f32 -> f64,
-                // always exact; a NaN canonicalizes (sNaN sets NV).
-                let a = self.f32_of(rs1);
-                if a.is_nan() {
-                    if f32_is_signaling_nan(a) {
-                        self.set_fflags(FF_NV);
+                    if a == 0.0 || a.is_infinite() {
+                        self.set_f64(rd, a);
+                        return Ok(());
                     }
-                    self.set_f64(rd, F64_QNAN);
-                } else {
-                    self.set_f64(rd, a as f64);
+                    let rm = if funct3 == 7 {
+                        (self.csrs.raw(CSR_FRM) & 0x7) as u32
+                    } else {
+                        funct3
+                    };
+                    let r = round_to_integral_f64(a, rm);
+                    if rs2 == 5 && r != a {
+                        self.set_fflags(FF_NX);
+                    }
+                    self.set_f64(rd, r);
+                    return Ok(());
                 }
-                Ok(())
+                match rs2 {
+                    0 => {
+                        // FCVT.D.S: f32 -> f64, always exact; a NaN
+                        // canonicalizes (sNaN sets NV).
+                        let a = self.f32_of(rs1);
+                        if a.is_nan() {
+                            if f32_is_signaling_nan(a) {
+                                self.set_fflags(FF_NV);
+                            }
+                            self.set_f64(rd, F64_QNAN);
+                        } else {
+                            self.set_f64(rd, a as f64);
+                        }
+                        Ok(())
+                    }
+                    2 => {
+                        // FCVT.D.H (Zfhmin): f16 -> f64, exact; a
+                        // NaN canonicalizes (sNaN sets NV).
+                        let h = self.f16_of(rs1);
+                        if h & 0x7c00 == 0x7c00 && h & 0x03ff != 0 {
+                            if f16_is_signaling_nan(h) {
+                                self.set_fflags(FF_NV);
+                            }
+                            self.set_f64(rd, F64_QNAN);
+                        } else {
+                            self.set_f64(rd, f16_to_f64(h));
+                        }
+                        Ok(())
+                    }
+                    _ => Err(self.illegal(raw)),
+                }
             }
             0x51 => {
-                // FLE.D / FLT.D / FEQ.D: NaN compares false; a
-                // signaling NaN sets NV.
+                // FLE.D / FLT.D are signaling (NV on any NaN);
+                // FEQ.D and FLEQ.D / FLTQ.D (Zfa, funct3 4/5)
+                // are quiet (NV only on signaling NaNs).
                 let a = self.f64_of(rs1);
                 let b = self.f64_of(rs2);
-                if f64_is_signaling_nan(a) || f64_is_signaling_nan(b) {
+                let any_nan = a.is_nan() || b.is_nan();
+                let any_snan = f64_is_signaling_nan(a) || f64_is_signaling_nan(b);
+                if (matches!(funct3, 0 | 1) && any_nan) || any_snan {
                     self.set_fflags(FF_NV);
                 }
                 let r = match funct3 {
-                    0 => (a <= b) as u64,
-                    1 => (a < b) as u64,
+                    0 | 4 => (a <= b) as u64,
+                    1 | 5 => (a < b) as u64,
                     2 => (a == b) as u64,
                     _ => return Err(self.illegal(raw)),
                 };
@@ -1747,8 +3178,56 @@ impl<B: MemoryBus> Cpu<B> {
                 Ok(())
             }
             0x61 => {
+                // FCVT.W / FCVT.WU / FCVT.L / FCVT.LU.D (rs2
+                // selects, funct3 is rm) — float to int. Plus
+                // FCVTMOD.W.D (Zfa, rs2 8, rm must be RTZ):
+                // like FCVT.W.D but always RTZ, and the result
+                // is the low 32 bits of the unbounded truncated
+                // value, sign-extended (no saturation); NaN/inf
+                // give 0 with NV, and NX is set when inexact.
+                if rs2 == 8 {
+                    let a = self.f64_of(rs1);
+                    if a.is_nan() || a.is_infinite() {
+                        self.set_fflags(FF_NV);
+                        self.set_reg(rd, 0);
+                        return Ok(());
+                    }
+                    let t = a.trunc();
+                    // Out-of-range finite values raise NV (like
+                    // FCVT.W.D) even though the result is the
+                    // wrapped low 32 bits, not the saturated
+                    // value. (Stage 2: the old code never set NV
+                    // here, failing riscv-tests fcvtmod test 8 —
+                    // 2^31 must give NV with 0xffffffff80000000.)
+                    // NX is only set when the value is in range
+                    // but inexact: an out-of-range value reports
+                    // NV alone (test 19 — just under 2^32, inexact
+                    // and out of range, expects flags 0x10).
+                    let out_of_range = t >= 2_147_483_648.0 || t < -2_147_483_648.0;
+                    if out_of_range {
+                        self.set_fflags(FF_NV);
+                    } else if t != a {
+                        self.set_fflags(FF_NX);
+                    }
+                    let low = t.rem_euclid(4_294_967_296.0) as u64;
+                    self.set_reg(
+                        rd,
+                        if low >= 0x8000_0000 {
+                            low | 0xffff_ffff_0000_0000
+                        } else {
+                            low
+                        },
+                    );
+                    return Ok(());
+                }
+                let a = self.f64_of(rs1);
+                let v = self.fcvt_int_f64(a, rs2, funct3)?;
+                self.set_reg(rd, v);
+                Ok(())
+            }
+            0x69 => {
                 // FCVT.D.W / FCVT.D.WU / FCVT.D.L / FCVT.D.LU (rs2
-                // selects, funct3 is rm).
+                // selects, funct3 is rm) — int to float.
                 let x = self.reg(rs1);
                 let rtz = self.rm_is_rtz(funct3);
                 let (r, inexact) = match rs2 {
@@ -1771,9 +3250,10 @@ impl<B: MemoryBus> Cpu<B> {
                 Ok(())
             }
             0x71 => {
-                // FMV.X.D (rs2 0) / FCLASS.D (rs2 1). No flags.
+                // FMV.X.D (funct3 0) / FCLASS.D (funct3 1); the
+                // decoder guarantees rs2 == 0. No flags.
                 // FMV.X.D moves the full 64 bits (no sign extension).
-                match rs2 {
+                match funct3 {
                     0 => {
                         self.set_reg(rd, self.fregs[rs1]);
                     }
@@ -1781,6 +3261,20 @@ impl<B: MemoryBus> Cpu<B> {
                         self.set_reg(rd, fclass_f64(self.f64_of(rs1)));
                     }
                     _ => return Err(self.illegal(raw)),
+                }
+                Ok(())
+            }
+            0x79 => {
+                // FMV.D.X (rs2 0): the 64 integer bits become the
+                // double, no conversion. FLI.D (Zfa, rs2 1):
+                // load a constant from the table, indexed by rs1;
+                // never sets fflags. (Stage 2: the old code had
+                // no FMV.D.X arm — fmv.d.x trapped as illegal,
+                // which broke riscv-tests fclass/fcvt/move.)
+                if rs2 == 1 {
+                    self.set_f64(rd, f64::from_bits(FLI_D_BITS[rs1]));
+                } else {
+                    self.set_f64(rd, f64::from_bits(self.reg(rs1)));
                 }
                 Ok(())
             }
@@ -1846,7 +3340,14 @@ impl<B: MemoryBus> Cpu<B> {
                 }
             }
             1 => {
-                if r < 0.0 || r >= 4_294_967_296.0 {
+                // Unsigned: a negative input saturates to 0, not
+                // to u32::MAX (Stage 2: the old code returned
+                // 0xffffffff for -3.0, failing riscv-tests
+                // fcvt_w test 12). NaN still gives u32::MAX —
+                // that case is handled above.
+                if r < 0.0 {
+                    (0, true)
+                } else if r >= 4_294_967_296.0 {
                     (crate::decode::sext32(u32::MAX), true)
                 } else {
                     (crate::decode::sext32(r as u32), false)
@@ -1862,7 +3363,10 @@ impl<B: MemoryBus> Cpu<B> {
                 }
             }
             3 => {
-                if r < 0.0 || r >= 18_446_744_073_709_551_616.0 {
+                // Unsigned: a negative input saturates to 0.
+                if r < 0.0 {
+                    (0, true)
+                } else if r >= 18_446_744_073_709_551_616.0 {
                     (u64::MAX, true)
                 } else {
                     (r as u64, false)
@@ -1907,7 +3411,12 @@ impl<B: MemoryBus> Cpu<B> {
                 }
             }
             1 => {
-                if r < 0.0 || r >= 4_294_967_296.0 {
+                // Unsigned: a negative input saturates to 0, not
+                // to u32::MAX (Stage 2: same bug as the .D form —
+                // riscv-tests fcvt_w test 12 for .S too).
+                if r < 0.0 {
+                    (0, true)
+                } else if r >= 4_294_967_296.0 {
                     (crate::decode::sext32(u32::MAX), true)
                 } else {
                     (crate::decode::sext32(r as u32), false)
@@ -1923,7 +3432,10 @@ impl<B: MemoryBus> Cpu<B> {
                 }
             }
             3 => {
-                if r < 0.0 || r >= 18_446_744_073_709_551_616.0 {
+                // Unsigned: a negative input saturates to 0.
+                if r < 0.0 {
+                    (0, true)
+                } else if r >= 18_446_744_073_709_551_616.0 {
                     (u64::MAX, true)
                 } else {
                     (r as u64, false)
@@ -1939,21 +3451,148 @@ impl<B: MemoryBus> Cpu<B> {
         Ok(value)
     }
 
-    fn execute_csr(&mut self, op: CsrOp, csr: u16, rd: usize, src: CsrSrc) -> Result<(), Trap> {
+    fn execute_csr(
+        &mut self,
+        raw: u32,
+        op: CsrOp,
+        csr: u16,
+        rd: usize,
+        src: CsrSrc,
+    ) -> Result<(), Trap> {
+        // (H, Stage 4) virtualization redirection, before the
+        // privilege check: in VS/VU-mode (V=1), accessing an HS
+        // CSR or a VS CSR by its own address is a
+        // virtual-instruction exception, and accessing an S CSR
+        // with a VS counterpart redirects to the VS CSR.
+        // `senvcfg`/`scounteren`/`scontext` have no VS CSR and
+        // keep their usual function. In VS-mode, accessing
+        // `satp` with `hstatus`.VTVM=1 is also a
+        // virtual-instruction exception.
+        let csr = if self.virt {
+            match csr {
+                CSR_VSSTATUS | CSR_VSIE | CSR_VSTVEC | CSR_VSSCRATCH | CSR_VSEPC | CSR_VSCAUSE
+                | CSR_VSTVAL | CSR_VSIP | CSR_VSTIMECMP | CSR_VSATP | CSR_HSTATUS | CSR_HEDELEG
+                | CSR_HIDELEG | CSR_HIE | CSR_HTIMEDELTA | CSR_HCOUNTEREN | CSR_HGEIE
+                | CSR_HENVCFG | CSR_HTVAL | CSR_HIP | CSR_HVIP | CSR_HTINST | CSR_HGATP
+                | CSR_HGEIP => {
+                    return Err(Trap::new(TrapKind::VirtualInstruction, raw as u64));
+                }
+                CSR_SSTATUS => CSR_VSSTATUS,
+                CSR_SIE => CSR_VSIE,
+                CSR_STVEC => CSR_VSTVEC,
+                CSR_SSCRATCH => CSR_VSSCRATCH,
+                CSR_SEPC => CSR_VSEPC,
+                CSR_SCAUSE => CSR_VSCAUSE,
+                CSR_STVAL => CSR_VSTVAL,
+                CSR_SIP => CSR_VSIP,
+                CSR_STIMECMP => CSR_VSTIMECMP,
+                CSR_SATP => {
+                    if self.csrs.raw(CSR_HSTATUS) & HSTATUS_VTVM != 0 {
+                        return Err(Trap::new(TrapKind::VirtualInstruction, raw as u64));
+                    }
+                    CSR_VSATP
+                }
+                _ => csr,
+            }
+        } else {
+            csr
+        };
+        // (Stage 8, PMP): on RV64 the odd-numbered pmpcfg CSRs
+        // (pmpcfg1/3/.../15, 0x3A1-0x3AF odd) do not exist —
+        // entries 8-15 live in pmpcfg2 — so any access to one,
+        // read or write, is an illegal instruction.
+        if (0x3a1..=0x3af).contains(&csr) && csr & 1 == 1 {
+            return Err(Trap::new(TrapKind::IllegalInstruction, raw as u64));
+        }
         // A CSR may only be accessed from its minimum privilege level or
         // above (bits [9:8] of the address). The proven core did not
         // check this; it is spec behaviour, added here.
+        // (H, Stage 4): privilege 2 is HS/VS — the HS CSRs (0x600)
+        // and VS CSRs (0x200) are accessible from HS-mode or
+        // M-mode (and, after redirection above, the VS CSRs from
+        // VS-mode); plain U-mode can never reach them.
         let required = ((csr >> 8) & 0x3) as u64;
-        if (self.privilege as u64) < required {
-            return Err(Trap::new(TrapKind::IllegalInstruction, csr as u64));
+        let allowed = match required {
+            2 => self.privilege != PrivilegeMode::User,
+            _ => (self.privilege as u64) >= required,
+        };
+        if !allowed {
+            return Err(Trap::new(TrapKind::IllegalInstruction, raw as u64));
+        }
+        // Vector CSRs (RVV 1.0, Stage 3): the live values are
+        // in the CPU's VectorState, not the CSR array.
+        if matches!(
+            csr,
+            CSR_VSTART | CSR_VXSAT | CSR_VXRM | CSR_VCSR | CSR_VL | CSR_VTYPE | CSR_VLENB
+        ) {
+            return self.execute_vector_csr(raw, op, csr, rd, src);
+        }
+        // TVM (mstatus bit 20): with TVM=1, any satp access from
+        // S-mode traps as illegal. (Stage 2: riscv-tests illegal
+        // test 2 needs bad7's `csrr t0, satp` to trap once the
+        // handler set TVM after bad5.)
+        if csr == CSR_SATP
+            && self.privilege == PrivilegeMode::Supervisor
+            && self.csrs.raw(CSR_MSTATUS) & MSTATUS_TVM != 0
+        {
+            return Err(Trap::new(TrapKind::IllegalInstruction, raw as u64));
+        }
+        // FS=Off: the FP CSRs (fcsr/fflags/frm) are inaccessible
+        // too — any access traps as illegal, like an FP
+        // instruction (see `check_fs`).
+        if matches!(csr, CSR_FCSR | CSR_FFLAGS | CSR_FRM)
+            && self.csrs.raw(CSR_MSTATUS) & MSTATUS_FS_MASK == MSTATUS_FS_OFF
+        {
+            return Err(Trap::new(TrapKind::IllegalInstruction, raw as u64));
+        }
+        // Counter-enable gating (Zihpm / Sscounterenw, Stage 6):
+        // a counter CSR (cycle/time/instret/hpmcounter3-31,
+        // 0xC00-0xC1F) may be read in S-mode only when the bit
+        // is set in mcounteren, and in U-mode only when it is
+        // set in both mcounteren and scounteren. M-mode is
+        // never gated. Bit n of the enable registers is the
+        // enable for counter n (CY=0, TM=1, IR=2, HPMn=n).
+        // mcounteren resets to all-ones, so S-mode reads work
+        // without firmware setup; scounteren resets to 0.
+        if (0xc00..=0xc1f).contains(&csr) && self.privilege != PrivilegeMode::Machine {
+            let bit = 1u64 << (csr - 0xc00);
+            let m_ok = self.csrs.raw(CSR_MCOUNTEREN) & bit != 0;
+            let s_ok = self.csrs.raw(CSR_SCOUNTEREN) & bit != 0;
+            let allowed = match self.privilege {
+                PrivilegeMode::Supervisor => m_ok,
+                PrivilegeMode::User => m_ok && s_ok,
+                PrivilegeMode::Machine => true,
+            };
+            if !allowed {
+                return Err(Trap::new(TrapKind::IllegalInstruction, raw as u64));
+            }
         }
         let src_value = match src {
             CsrSrc::Reg(rs1) => self.reg(rs1),
             CsrSrc::Imm(zimm) => zimm,
         };
-        let old = self
-            .csrs
-            .read(csr, self.cycles, self.instret, self.time_value());
+        // (H, Stage 4): in VS/VU-mode the `time` CSR reads
+        // `time + htimedelta`.
+        let guest_time = self
+            .time_value()
+            .wrapping_add(self.csrs.raw(CSR_HTIMEDELTA));
+        let time = if self.virt {
+            guest_time
+        } else {
+            self.time_value()
+        };
+        let mut old = self.csrs.read(csr, self.cycles, self.instret, time);
+        // Sstc: a CSR read of mip/sip shows the STIP derived from
+        // stimecmp, not just the stored bit.
+        if (csr == CSR_MIP || csr == CSR_SIP) && self.csrs.raw(CSR_STIMECMP) <= self.time_value() {
+            old |= MIP_STIP;
+        }
+        // (H, Stage 4): a read of vsip shows the VSTIP derived
+        // from vstimecmp against the guest's time, in the S-level
+        // timer bit position.
+        if csr == CSR_VSIP && self.csrs.raw(CSR_VSTIMECMP) <= guest_time {
+            old |= MIP_STIP;
+        }
         // CSRRS/CSRRC with a zero source never writes (read-only access).
         let writes = !(matches!(op, CsrOp::Set | CsrOp::Clear) && src_value == 0);
         // Writes to a read-only CSR (bits [11:10] == 0b11) fault. This
@@ -1963,7 +3602,7 @@ impl<B: MemoryBus> Cpu<B> {
         // nonzero rs1 used to slip through silently, because only the
         // CSRRW form was checked.)
         if writes && (csr >> 10) & 0x3 == 0x3 {
-            return Err(Trap::new(TrapKind::IllegalInstruction, csr as u64));
+            return Err(Trap::new(TrapKind::IllegalInstruction, raw as u64));
         }
         let new_value = match op {
             CsrOp::Write => src_value,
@@ -2080,6 +3719,149 @@ fn fcvt_f32_from_int(exact: f64, rtz: bool) -> f32 {
     } else {
         r
     }
+}
+
+/// Canonical quiet NaN for half-precision results (Zfhmin).
+const F16_QNAN_BITS: u16 = 0x7e00;
+
+/// True for a signaling half NaN: exponent all 1s, nonzero mantissa,
+/// quiet bit (bit 9) clear.
+fn f16_is_signaling_nan(bits: u16) -> bool {
+    let exp = (bits >> 10) & 0x1f;
+    let mant = bits & 0x3ff;
+    exp == 0x1f && mant != 0 && mant & 0x200 == 0
+}
+
+/// Zfa FLI.S constants (f32 bits), indexed by rs1. From the Zfa
+/// spec table: -1.0, min normal, 2^-16 .. 65536, +inf, canonical NaN.
+const FLI_S_BITS: [u32; 32] = [
+    0xbf80_0000,
+    0x0080_0000,
+    0x3780_0000,
+    0x3800_0000,
+    0x3b80_0000,
+    0x3c00_0000,
+    0x3d80_0000,
+    0x3e00_0000,
+    0x3e80_0000,
+    0x3ea0_0000,
+    0x3ec0_0000,
+    0x3ee0_0000,
+    0x3f00_0000,
+    0x3f20_0000,
+    0x3f40_0000,
+    0x3f60_0000,
+    0x3f80_0000,
+    0x3fa0_0000,
+    0x3fc0_0000,
+    0x3fe0_0000,
+    0x4000_0000,
+    0x4020_0000,
+    0x4040_0000,
+    0x4080_0000,
+    0x4100_0000,
+    0x4180_0000,
+    0x4300_0000,
+    0x4380_0000,
+    0x4700_0000,
+    0x4780_0000,
+    0x7f80_0000,
+    0x7fc0_0000,
+];
+
+/// Zfa FLI.D constants (f64 bits). Same values as FLI.S, except
+/// index 1 is the f64 min normal (2^-1022).
+const FLI_D_BITS: [u64; 32] = [
+    0xbff0_0000_0000_0000,
+    0x0010_0000_0000_0000,
+    0x3ef0_0000_0000_0000,
+    0x3f00_0000_0000_0000,
+    0x3f70_0000_0000_0000,
+    0x3f80_0000_0000_0000,
+    0x3fb0_0000_0000_0000,
+    0x3fc0_0000_0000_0000,
+    0x3fd0_0000_0000_0000,
+    0x3fd4_0000_0000_0000,
+    0x3fd8_0000_0000_0000,
+    0x3fdc_0000_0000_0000,
+    0x3fe0_0000_0000_0000,
+    0x3fe4_0000_0000_0000,
+    0x3fe8_0000_0000_0000,
+    0x3fec_0000_0000_0000,
+    0x3ff0_0000_0000_0000,
+    0x3ff4_0000_0000_0000,
+    0x3ff8_0000_0000_0000,
+    0x3ffc_0000_0000_0000,
+    0x4000_0000_0000_0000,
+    0x4004_0000_0000_0000,
+    0x4008_0000_0000_0000,
+    0x4010_0000_0000_0000,
+    0x4020_0000_0000_0000,
+    0x4030_0000_0000_0000,
+    0x4060_0000_0000_0000,
+    0x4070_0000_0000_0000,
+    0x40e0_0000_0000_0000,
+    0x40f0_0000_0000_0000,
+    0x7ff0_0000_0000_0000,
+    0x7ff8_0000_0000_0000,
+];
+
+/// Zfa FLI.H constants (f16 bits). Index 29 is +inf: 65536 is not
+/// representable in half, so the spec table loads +inf there.
+const FLI_H_BITS: [u16; 32] = [
+    0xbc00, 0x0400, 0x0100, 0x0200, 0x1c00, 0x2000, 0x2c00, 0x3000, 0x3400, 0x3500, 0x3600, 0x3700,
+    0x3800, 0x3900, 0x3a00, 0x3b00, 0x3c00, 0x3d00, 0x3e00, 0x3f00, 0x4000, 0x4100, 0x4200, 0x4400,
+    0x4800, 0x4c00, 0x5800, 0x5c00, 0x7800, 0x7c00, 0x7c00, 0x7e00,
+];
+
+/// Round `a` to an integer-valued f64 per rounding mode `rm`
+/// (0 RNE, 1 RTZ, 2 RDN, 3 RUP, 4 RMM; DYN already resolved by the
+/// caller). Used by FROUND/FROUNDNX (Zfa). Exact for finite `a`:
+/// values already integral pass through unchanged.
+fn round_to_integral_f64(a: f64, rm: u32) -> f64 {
+    match rm {
+        1 => a.trunc(),
+        2 => a.floor(),
+        3 => a.ceil(),
+        4 => a.round(),
+        _ => a.round_ties_even(),
+    }
+}
+
+/// f16 bits -> f32, exact. Any NaN input canonicalizes to the
+/// canonical quiet NaN (the caller sets NV for a signaling NaN).
+fn f16_to_f32(bits: u16) -> f32 {
+    let sign = ((bits >> 15) & 1) as u32;
+    let exp = ((bits >> 10) & 0x1f) as u32;
+    let mant = (bits & 0x3ff) as u32;
+    let out = if exp == 0x1f {
+        if mant == 0 {
+            (sign << 31) | (0xff << 23)
+        } else {
+            F32_QNAN.to_bits()
+        }
+    } else if exp == 0 {
+        if mant == 0 {
+            sign << 31
+        } else {
+            // Subnormal half: normalize into f32.
+            let mut e = -14i32;
+            let mut m = mant;
+            while m & 0x400 == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            (sign << 31) | (((e + 127) as u32) << 23) | ((m & 0x3ff) << 13)
+        }
+    } else {
+        (sign << 31) | (((exp - 15 + 127) << 23) | (mant << 13))
+    };
+    f32::from_bits(out)
+}
+
+/// f16 bits -> f64, exact (via f32, which is exact for half).
+fn f16_to_f64(bits: u16) -> f64 {
+    f16_to_f32(bits) as f64
 }
 
 /// FCLASS.S bit mask, ported from the proven core: bit 0 -inf, 1
@@ -2338,16 +4120,2457 @@ fn fclass_f64(a: f64) -> u64 {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Vector execution (RVV 1.0, Stage 3).
+//
+// The decoder hands the CPU a `VSet` / `VLoad` / `VStore` / `VOp`;
+// the methods below execute them. Element access goes through
+// `VectorState`'s flat byte array (see vector.rs); memory access
+// goes through the bus (so translation, faults and the decode
+// cache all behave exactly as for scalar accesses — misaligned
+// element accesses are handled byte by byte by the bus, Zicclsm).
+//
+// Operand order: for a binary op, `vs2` is the first source and
+// `vs1` the second (vd = vs2 OP vs1), except where the spec says
+// otherwise (vrsub, vmadd family, reductions). Sources are read
+// into temporaries before any destination element is written, so
+// a destination that overlaps a source register group cannot
+// corrupt an element that has not been read yet.
+// ---------------------------------------------------------------------------
+
+impl<B: MemoryBus> Cpu<B> {
+    /// Current SEW in bits, or an illegal-instruction trap when
+    /// vtype is vill (no configuration has been set, or the last
+    /// `vset*` made it illegal).
+    fn v_sew(&self, raw: u32) -> Result<u64, Trap> {
+        let sew = self.vec.sew();
+        if sew == 0 {
+            Err(self.illegal(raw))
+        } else {
+            Ok(sew)
+        }
+    }
+
+    /// True when element `i` of a masked (`vm == false`) operation
+    /// is active (its v0 mask bit is set). Unmasked operations
+    /// execute every element from `vstart` to `vl`.
+    fn v_active(&self, vm: bool, i: u64) -> bool {
+        vm || self.vec.mask_bit(i)
+    }
+
+    /// Read one element of width `sew_bytes` from memory at
+    /// `addr`, through the bus.
+    fn v_mem_read(&mut self, addr: u64, sew_bytes: u64) -> Result<u64, Trap> {
+        match sew_bytes {
+            1 => Ok(self.bus.read_u8(addr)? as u64),
+            2 => Ok(self.bus.read_u16(addr)? as u64),
+            4 => Ok(self.bus.read_u32(addr)? as u64),
+            _ => Ok(self.bus.read_u64(addr)?),
+        }
+    }
+
+    /// Write one element of width `sew_bytes` to memory at `addr`.
+    fn v_mem_write(&mut self, addr: u64, sew_bytes: u64, value: u64) -> Result<(), Trap> {
+        match sew_bytes {
+            1 => self.bus.write_u8(addr, value as u8),
+            2 => self.bus.write_u16(addr, value as u16),
+            4 => self.bus.write_u32(addr, value as u32),
+            _ => self.bus.write_u64(addr, value),
+        }
+    }
+
+    /// Execute `vsetvli` / `vsetivli` / `vsetvl`, returning the
+    /// new `vl`. `kind` 0 = vsetvli (avl in x[rs1]), 1 = vsetivli
+    /// (avl is the 5-bit uimm in `rs1`), 2 = vsetvl (avl in
+    /// x[rs1], vtype in x[rs2]).
+    ///
+    /// An illegal vtype (vill) sets vl = 0 and vtype = vill; an
+    /// avl of 0 requests VLMAX. `vstart` is cleared in both
+    /// cases. The caller writes the returned vl to `rd` and
+    /// marks VS dirty.
+    fn execute_vset(
+        &mut self,
+        kind: u32,
+        rs1: usize,
+        rs2: usize,
+        imm: i64,
+        raw: u32,
+    ) -> Result<u64, Trap> {
+        let avl = match kind {
+            1 => rs1 as u64,
+            _ => self.reg(rs1),
+        };
+        let vtype_new: u64 = if kind == 2 { self.reg(rs2) } else { imm as u64 };
+        // A vsetvl vtype with reserved bits set (anything above
+        // bit 7 other than vill itself) is illegal.
+        let vill = (vtype_new & !(0xffu64 | (1u64 << 63))) != 0 || parse_vtype(vtype_new).is_none();
+        if vill {
+            self.vec.vtype = 1 << 63;
+            self.vec.vl = 0;
+            self.vec.vstart = 0;
+            return Ok(0);
+        }
+        let _ = raw;
+        self.vec.vtype = vtype_new;
+        self.vec.vstart = 0;
+        let vlmax = self.vec.vlmax();
+        let vl = if avl == 0 { vlmax } else { avl.min(vlmax) };
+        self.vec.vl = vl;
+        Ok(vl)
+    }
+
+    /// Execute a vector CSR access. The live values are in
+    /// `self.vec`; the CSR file's array is not used for them.
+    /// `vlenb` is readable even when VS is Off (it is a constant
+    /// of the machine); every other vector CSR traps when VS is
+    /// Off. `vl` / `vtype` / `vlenb` are read-only: a write to
+    /// one of them is an illegal instruction.
+    fn execute_vector_csr(
+        &mut self,
+        raw: u32,
+        op: CsrOp,
+        csr: u16,
+        rd: usize,
+        src: CsrSrc,
+    ) -> Result<(), Trap> {
+        if csr != CSR_VLENB && self.csrs.raw(CSR_MSTATUS) & MSTATUS_VS_MASK == MSTATUS_VS_OFF {
+            return Err(self.illegal(raw));
+        }
+        let src_value = match src {
+            CsrSrc::Reg(rs1) => self.reg(rs1),
+            CsrSrc::Imm(zimm) => zimm,
+        };
+        let old = match csr {
+            CSR_VSTART => self.vec.vstart,
+            CSR_VXSAT => self.vec.vxsat as u64,
+            CSR_VXRM => self.vec.vxrm,
+            CSR_VCSR => (self.vec.vxrm << 1) | (self.vec.vxsat as u64),
+            CSR_VL => self.vec.vl,
+            CSR_VTYPE => self.vec.vtype,
+            CSR_VLENB => VLENB,
+            _ => unreachable!(),
+        };
+        let writes = !(matches!(op, CsrOp::Set | CsrOp::Clear) && src_value == 0);
+        if writes && matches!(csr, CSR_VL | CSR_VTYPE | CSR_VLENB) {
+            return Err(self.illegal(raw));
+        }
+        if writes {
+            let new_value = match op {
+                CsrOp::Write => src_value,
+                CsrOp::Set => old | src_value,
+                CsrOp::Clear => old & !src_value,
+            };
+            match csr {
+                CSR_VSTART => self.vec.vstart = new_value,
+                CSR_VXSAT => self.vec.vxsat = new_value & 1 != 0,
+                CSR_VXRM => self.vec.vxrm = new_value & 0x3,
+                CSR_VCSR => {
+                    self.vec.vxsat = new_value & 1 != 0;
+                    self.vec.vxrm = (new_value >> 1) & 0x3;
+                }
+                _ => unreachable!(),
+            }
+            // A CSR write to vector state marks VS dirty (the
+            // state was touched), like a vector instruction.
+            self.csrs.set_vs_dirty();
+        }
+        self.set_reg(rd, old);
+        Ok(())
+    }
+
+    /// Execute a vector load: unit-stride, strided, indexed
+    /// (ordered/unordered), segmented, whole-register, mask, and
+    /// fault-only-first forms.
+    #[allow(clippy::too_many_arguments)]
+    fn execute_vload(
+        &mut self,
+        eew: u32,
+        nf: u32,
+        mop: u32,
+        vm: bool,
+        vd: usize,
+        rs1: usize,
+        vs2: usize,
+        raw: u32,
+    ) -> Result<(), Trap> {
+        let sew = self.v_sew(raw)?;
+        let _ = sew;
+        let eew_bytes = (eew / 8) as u64;
+        let fields = (nf + 1) as usize;
+        let vl = self.vec.vl;
+        let vstart = self.vec.vstart;
+        if fields > 1 {
+            // A segment group must be aligned to the field count
+            // and fit in the register file.
+            if !vd.is_multiple_of(fields) || vd + fields > 32 {
+                return Err(self.illegal(raw));
+            }
+        }
+        if vd + fields > 32 {
+            return Err(self.illegal(raw));
+        }
+        let base = self.reg(rs1);
+        match mop {
+            0 => {
+                // Unit-stride. vs2 selects the addressing mode:
+                // 0 normal, 8 whole-register, 11 mask, 16
+                // fault-only-first.
+                match vs2 {
+                    0 => self.vload_unit(eew_bytes, fields, vm, vd, base, vstart, vl, raw, false),
+                    8 => self.vload_whole(eew_bytes, fields, vd, base, raw),
+                    11 => {
+                        if eew != 8 || vd != 0 {
+                            return Err(self.illegal(raw));
+                        }
+                        self.vload_mask(vd, base, vstart, vl, raw)
+                    }
+                    16 => self.vload_unit(eew_bytes, fields, vm, vd, base, vstart, vl, raw, true),
+                    _ => Err(self.illegal(raw)),
+                }
+            }
+            2 => {
+                // Strided: stride is the signed byte stride in x[vs2].
+                let stride = self.reg(vs2) as i64;
+                self.vload_strided(eew_bytes, fields, vm, vd, base, stride, vstart, vl, raw)
+            }
+            1 | 3 => {
+                // Indexed (1 unordered, 3 ordered): the index
+                // vector is vs2, with elements of EEW width.
+                self.vload_indexed(eew_bytes, fields, vm, vd, base, vs2, vstart, vl, raw)
+            }
+            _ => Err(self.illegal(raw)),
+        }
+    }
+
+    /// Unit-stride load, element by element. `fault_only_first`:
+    /// a fault on element 0 traps; a fault on a later element
+    /// truncates `vl` to that element and returns normally.
+    #[allow(clippy::too_many_arguments)]
+    fn vload_unit(
+        &mut self,
+        eew_bytes: u64,
+        fields: usize,
+        vm: bool,
+        vd: usize,
+        base: u64,
+        vstart: u64,
+        vl: u64,
+        raw: u32,
+        fault_only_first: bool,
+    ) -> Result<(), Trap> {
+        for i in vstart..vl {
+            if !self.v_active(vm, i) {
+                continue;
+            }
+            for f in 0..fields {
+                let addr =
+                    base.wrapping_add(((i as usize * fields + f) as u64).wrapping_mul(eew_bytes));
+                match self.v_mem_read(addr, eew_bytes) {
+                    Ok(v) => self.vec.set_elem(vd + f, eew_bytes, i, v),
+                    Err(trap) => {
+                        if fault_only_first && i > 0 {
+                            self.vec.vl = i;
+                            self.vec.vstart = 0;
+                            return Ok(());
+                        }
+                        self.vec.vstart = i;
+                        return Err(trap);
+                    }
+                }
+            }
+        }
+        for f in 0..fields {
+            self.vec.fill_tail_ones(vd + f, eew_bytes, vl);
+            self.vec.fill_masked_off_ones(vd + f, eew_bytes, vm);
+        }
+        self.vec.vstart = 0;
+        let _ = raw;
+        Ok(())
+    }
+
+    /// Whole-register load (`vl1r.v` .. `vl8r.v`): `fields`
+    /// registers are filled byte by byte, ignoring `vl`.
+    fn vload_whole(
+        &mut self,
+        eew_bytes: u64,
+        fields: usize,
+        vd: usize,
+        base: u64,
+        _raw: u32,
+    ) -> Result<(), Trap> {
+        let _ = eew_bytes;
+        for f in 0..fields {
+            for b in 0..16u64 {
+                let v = self.bus.read_u8(base.wrapping_add((f as u64) * 16 + b))?;
+                self.vec.regs[(vd + f) * 16 + b as usize] = v;
+            }
+        }
+        self.vec.vstart = 0;
+        Ok(())
+    }
+
+    /// Mask load (`vlm.v`): `vl` mask bits are read from memory
+    /// starting at `base`, bit `i` going to v0 bit `i`.
+    fn vload_mask(
+        &mut self,
+        vd: usize,
+        base: u64,
+        vstart: u64,
+        vl: u64,
+        _raw: u32,
+    ) -> Result<(), Trap> {
+        for i in vstart..vl {
+            let byte = self.bus.read_u8(base.wrapping_add(i / 8))?;
+            let bit = (byte >> (i % 8)) & 1 == 1;
+            // A mask load always writes v0, whatever `vd` is
+            // (the assembler requires vd == v0; anything else is
+            // a reserved encoding, rejected by the check below).
+            let _ = vd;
+            self.vec.set_mask_bit(i, bit);
+        }
+        self.vec.vstart = 0;
+        Ok(())
+    }
+
+    /// Strided load: segment `i` starts at `base + i * stride`,
+    /// field `f` at `+ f * eew_bytes` inside the segment.
+    #[allow(clippy::too_many_arguments)]
+    fn vload_strided(
+        &mut self,
+        eew_bytes: u64,
+        fields: usize,
+        vm: bool,
+        vd: usize,
+        base: u64,
+        stride: i64,
+        vstart: u64,
+        vl: u64,
+        _raw: u32,
+    ) -> Result<(), Trap> {
+        for i in vstart..vl {
+            if !self.v_active(vm, i) {
+                continue;
+            }
+            let seg = (base as i64).wrapping_add((i as i64).wrapping_mul(stride)) as u64;
+            for f in 0..fields {
+                let addr = seg.wrapping_add((f as u64) * eew_bytes);
+                match self.v_mem_read(addr, eew_bytes) {
+                    Ok(v) => self.vec.set_elem(vd + f, eew_bytes, i, v),
+                    Err(trap) => {
+                        self.vec.vstart = i;
+                        return Err(trap);
+                    }
+                }
+            }
+        }
+        for f in 0..fields {
+            self.vec.fill_tail_ones(vd + f, eew_bytes, vl);
+            self.vec.fill_masked_off_ones(vd + f, eew_bytes, vm);
+        }
+        self.vec.vstart = 0;
+        Ok(())
+    }
+
+    /// Indexed load: element `i` of the index vector (EEW-wide
+    /// elements in `vs2`) is the byte offset of segment `i`.
+    #[allow(clippy::too_many_arguments)]
+    fn vload_indexed(
+        &mut self,
+        eew_bytes: u64,
+        fields: usize,
+        vm: bool,
+        vd: usize,
+        base: u64,
+        vs2: usize,
+        vstart: u64,
+        vl: u64,
+        _raw: u32,
+    ) -> Result<(), Trap> {
+        for i in vstart..vl {
+            if !self.v_active(vm, i) {
+                continue;
+            }
+            let idx = self.vec.elem(vs2, eew_bytes, i) as i64;
+            let seg = (base as i64).wrapping_add(idx) as u64;
+            for f in 0..fields {
+                let addr = seg.wrapping_add((f as u64) * eew_bytes);
+                match self.v_mem_read(addr, eew_bytes) {
+                    Ok(v) => self.vec.set_elem(vd + f, eew_bytes, i, v),
+                    Err(trap) => {
+                        self.vec.vstart = i;
+                        return Err(trap);
+                    }
+                }
+            }
+        }
+        for f in 0..fields {
+            self.vec.fill_tail_ones(vd + f, eew_bytes, vl);
+            self.vec.fill_masked_off_ones(vd + f, eew_bytes, vm);
+        }
+        self.vec.vstart = 0;
+        Ok(())
+    }
+
+    /// Execute a vector store, mirroring `execute_vload`.
+    #[allow(clippy::too_many_arguments)]
+    fn execute_vstore(
+        &mut self,
+        eew: u32,
+        nf: u32,
+        mop: u32,
+        vm: bool,
+        vd: usize,
+        rs1: usize,
+        vs2: usize,
+        raw: u32,
+    ) -> Result<(), Trap> {
+        let sew = self.v_sew(raw)?;
+        let _ = sew;
+        let eew_bytes = (eew / 8) as u64;
+        let fields = (nf + 1) as usize;
+        let vl = self.vec.vl;
+        let vstart = self.vec.vstart;
+        if fields > 1 && (!vd.is_multiple_of(fields) || vd + fields > 32) {
+            return Err(self.illegal(raw));
+        }
+        if vd + fields > 32 {
+            return Err(self.illegal(raw));
+        }
+        let base = self.reg(rs1);
+        match mop {
+            0 => match vs2 {
+                0 => self.vstore_unit(eew_bytes, fields, vm, vd, base, vstart, vl),
+                8 => self.vstore_whole(fields, vd, base),
+                11 => {
+                    if eew != 8 || vd != 0 {
+                        return Err(self.illegal(raw));
+                    }
+                    self.vstore_mask(vd, base, vstart, vl)
+                }
+                _ => Err(self.illegal(raw)),
+            },
+            2 => {
+                let stride = self.reg(vs2) as i64;
+                self.vstore_strided(eew_bytes, fields, vm, vd, base, stride, vstart, vl)
+            }
+            1 | 3 => self.vstore_indexed(eew_bytes, fields, vm, vd, base, vs2, vstart, vl),
+            _ => Err(self.illegal(raw)),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn vstore_unit(
+        &mut self,
+        eew_bytes: u64,
+        fields: usize,
+        vm: bool,
+        vd: usize,
+        base: u64,
+        vstart: u64,
+        vl: u64,
+    ) -> Result<(), Trap> {
+        for i in vstart..vl {
+            if !self.v_active(vm, i) {
+                continue;
+            }
+            for f in 0..fields {
+                let addr =
+                    base.wrapping_add(((i as usize * fields + f) as u64).wrapping_mul(eew_bytes));
+                let v = self.vec.elem(vd + f, eew_bytes, i);
+                if let Err(trap) = self.v_mem_write(addr, eew_bytes, v) {
+                    self.vec.vstart = i;
+                    return Err(trap);
+                }
+            }
+        }
+        self.vec.vstart = 0;
+        Ok(())
+    }
+
+    fn vstore_whole(&mut self, fields: usize, vd: usize, base: u64) -> Result<(), Trap> {
+        for f in 0..fields {
+            for b in 0..16u64 {
+                let v = self.vec.regs[(vd + f) * 16 + b as usize];
+                self.bus
+                    .write_u8(base.wrapping_add((f as u64) * 16 + b), v)?;
+            }
+        }
+        self.vec.vstart = 0;
+        Ok(())
+    }
+
+    fn vstore_mask(&mut self, _vd: usize, base: u64, vstart: u64, vl: u64) -> Result<(), Trap> {
+        for i in vstart..vl {
+            let byte_addr = base.wrapping_add(i / 8);
+            let cur = self.bus.read_u8(byte_addr)?;
+            let bit = self.vec.mask_bit(i);
+            let new = if bit {
+                cur | (1 << (i % 8))
+            } else {
+                cur & !(1 << (i % 8))
+            };
+            self.bus.write_u8(byte_addr, new)?;
+        }
+        self.vec.vstart = 0;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn vstore_strided(
+        &mut self,
+        eew_bytes: u64,
+        fields: usize,
+        vm: bool,
+        vd: usize,
+        base: u64,
+        stride: i64,
+        vstart: u64,
+        vl: u64,
+    ) -> Result<(), Trap> {
+        for i in vstart..vl {
+            if !self.v_active(vm, i) {
+                continue;
+            }
+            let seg = (base as i64).wrapping_add((i as i64).wrapping_mul(stride)) as u64;
+            for f in 0..fields {
+                let addr = seg.wrapping_add((f as u64) * eew_bytes);
+                let v = self.vec.elem(vd + f, eew_bytes, i);
+                if let Err(trap) = self.v_mem_write(addr, eew_bytes, v) {
+                    self.vec.vstart = i;
+                    return Err(trap);
+                }
+            }
+        }
+        self.vec.vstart = 0;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn vstore_indexed(
+        &mut self,
+        eew_bytes: u64,
+        fields: usize,
+        vm: bool,
+        vd: usize,
+        base: u64,
+        vs2: usize,
+        vstart: u64,
+        vl: u64,
+    ) -> Result<(), Trap> {
+        for i in vstart..vl {
+            if !self.v_active(vm, i) {
+                continue;
+            }
+            let idx = self.vec.elem(vs2, eew_bytes, i) as i64;
+            let seg = (base as i64).wrapping_add(idx) as u64;
+            for f in 0..fields {
+                let addr = seg.wrapping_add((f as u64) * eew_bytes);
+                let v = self.vec.elem(vd + f, eew_bytes, i);
+                if let Err(trap) = self.v_mem_write(addr, eew_bytes, v) {
+                    self.vec.vstart = i;
+                    return Err(trap);
+                }
+            }
+        }
+        self.vec.vstart = 0;
+        Ok(())
+    }
+}
+
+impl<B: MemoryBus> Cpu<B> {
+    /// Mask bit `i` of an arbitrary vector register `reg`
+    /// (mask operands live in their own registers, not in v0).
+    fn v_mask_of(&self, reg: usize, i: u64) -> bool {
+        let byte = self.vec.regs[reg * 16 + (i / 8) as usize];
+        (byte >> (i % 8)) & 1 == 1
+    }
+
+    /// Write element results for a masked operation: active
+    /// elements from `vstart..vl` are written, inactive ones
+    /// are left alone (or filled with ones when `ma`), the tail
+    /// (`vl..vlmax`) is filled with ones when `ta`, and
+    /// `vstart` is cleared.
+    fn v_write_elems(
+        &mut self,
+        vd: usize,
+        sew_bytes: u64,
+        results: &[u64],
+        vm: bool,
+        vstart: u64,
+        vl: u64,
+    ) {
+        for i in vstart..vl {
+            if self.v_active(vm, i) {
+                self.vec.set_elem(vd, sew_bytes, i, results[i as usize]);
+            }
+        }
+        self.vec.fill_tail_ones(vd, sew_bytes, vl);
+        self.vec.fill_masked_off_ones(vd, sew_bytes, vm);
+        self.vec.vstart = 0;
+    }
+
+    /// Write mask results (compare / mask-logic ops): active
+    /// elements set bit `i` of `vd`, the tail is filled with
+    /// ones when `ta`, masked-off body bits with ones when
+    /// `ma`, and `vstart` is cleared.
+    fn v_write_mask(&mut self, vd: usize, bits: &[bool], vm: bool, vstart: u64, vl: u64) {
+        for i in vstart..vl {
+            if self.v_active(vm, i) {
+                self.vec.set_mask_bit_in(vd, i, bits[i as usize]);
+            }
+        }
+        if self.vec.ta() {
+            for i in vl..self.vec.vlmax() {
+                self.vec.set_mask_bit_in(vd, i, true);
+            }
+        }
+        if self.vec.ma() {
+            for i in 0..vl {
+                if !self.v_active(vm, i) {
+                    self.vec.set_mask_bit_in(vd, i, true);
+                }
+            }
+        }
+        self.vec.vstart = 0;
+    }
+
+    /// The second source operand for an integer vector op, as a
+    /// scalar: VV reads per-element below; VX reads x[vs1]; VI
+    /// reads the sign-extended 5-bit immediate in `vs1`.
+    fn v_scalar_b(&self, funct3: u32, vs1: usize) -> u64 {
+        match funct3 {
+            4 => self.reg(vs1),
+            3 => crate::decode::sext(vs1 as u64, 5),
+            _ => 0,
+        }
+    }
+
+    /// Dispatch a vector arithmetic instruction (OP-V, funct3
+    /// != 7).
+    #[allow(clippy::too_many_arguments)]
+    fn execute_vop(
+        &mut self,
+        funct6: u32,
+        funct3: u32,
+        vm: bool,
+        vd: usize,
+        vs1: usize,
+        vs2: usize,
+        raw: u32,
+    ) -> Result<(), Trap> {
+        let sew = self.v_sew(raw)?;
+        let vl = self.vec.vl;
+        let vstart = self.vec.vstart;
+        match funct3 {
+            0 | 3 | 4 => {
+                self.execute_vop_int(funct6, funct3, vm, vd, vs1, vs2, sew, vl, vstart, raw)
+            }
+            1 | 5 => self.execute_vop_fp(funct6, funct3, vm, vd, vs1, vs2, sew, vl, vstart, raw),
+            2 => self.execute_vop_mv(funct6, vm, vd, vs1, vs2, sew, vl, vstart, raw),
+            6 => {
+                // MX: slide1up / slide1down / vmv.s.x, plus the
+                // widening VX forms (OPMVX). Widening MAC has
+                // no VX form (v_widen_int traps it).
+                match funct6 {
+                    0b001110 => self.v_slide1(vd, vs1, vs2, sew, vl, vstart, vm, true, raw),
+                    0b001111 => self.v_slide1(vd, vs1, vs2, sew, vl, vstart, vm, false, raw),
+                    0b110000 | 0b110001 | 0b110010 | 0b110011 | 0b111000 | 0b111011 | 0b111010 => {
+                        self.v_widen_int(funct6, true, vm, vd, vs1, vs2, sew, vl, vstart, raw)
+                    }
+                    0b100100 | 0b100101 | 0b100110 | 0b100111 | 0b101001 | 0b101011 | 0b101101
+                    | 0b101111 => {
+                        self.v_mclass(funct6, true, vm, vd, vs1, vs2, sew, vl, vstart, raw)
+                    }
+                    0b010000 => {
+                        if vs2 != 0 {
+                            return Err(self.illegal(raw));
+                        }
+                        self.check_fs(raw)?;
+                        // vmv.s.x: vd[0] = x[vs1] (low SEW bits);
+                        // the rest of vd is undisturbed.
+                        let sew_bytes = sew / 8;
+                        let v = self.reg(vs1);
+                        self.vec.set_elem(vd, sew_bytes, 0, v);
+                        self.vec.vstart = 0;
+                        Ok(())
+                    }
+                    _ => Err(self.illegal(raw)),
+                }
+            }
+            _ => Err(self.illegal(raw)),
+        }
+    }
+
+    /// Integer vector ops (funct3 0 = VV, 3 = VI, 4 = VX).
+    #[allow(clippy::too_many_arguments)]
+    fn execute_vop_int(
+        &mut self,
+        funct6: u32,
+        funct3: u32,
+        vm: bool,
+        vd: usize,
+        vs1: usize,
+        vs2: usize,
+        sew: u64,
+        vl: u64,
+        vstart: u64,
+        raw: u32,
+    ) -> Result<(), Trap> {
+        let sew_bytes = sew / 8;
+        let mask = if sew == 64 {
+            u64::MAX
+        } else {
+            (1u64 << sew) - 1
+        };
+        // Widening reductions (vwredsumu / vwredsum) share
+        // funct6 with the widening adds but use funct3 0.
+        if funct3 == 0 && matches!(funct6, 0b110000 | 0b110001) {
+            return self.v_wredsum(funct6, vd, vs1, vs2, sew, vl, vstart, vm, raw);
+        }
+        // Widening integer ops live in the OPMVV (funct3 2)
+        // and OPMVX (funct3 6) classes, not here: any other
+        // funct6 in 110000..111111 with funct3 0/3/4 is a
+        // reserved encoding.
+        if matches!(funct6, 0b110000..=0b111111) {
+            return Err(self.illegal(raw));
+        }
+        // These groups have no .vi form; a funct3 of 3 here is
+        // a reserved encoding. (vnsrl/vnsra are NOT in this
+        // list: they exist only as .wi.)
+        if funct3 == 3
+            && matches!(
+                funct6,
+                0b001110
+                    | 0b001111
+                    | 0b010000
+                    | 0b010001
+                    | 0b010010
+                    | 0b010011
+                    | 0b110000
+                    | 0b110001
+                    | 0b110010
+                    | 0b110011
+                    | 0b111000
+                    | 0b111010
+                    | 0b111011
+                    | 0b111100
+                    | 0b111101
+                    | 0b111111
+            )
+        {
+            return Err(self.illegal(raw));
+        }
+        // Sources, read up front so a destination that overlaps
+        // a source cannot corrupt unread elements.
+        let a: Vec<u64> = (0..vl.max(1))
+            .map(|i| self.vec.elem(vs2, sew_bytes, i) & mask)
+            .collect();
+        let b_vec: Vec<u64> = if funct3 == 0 {
+            (0..vl.max(1))
+                .map(|i| self.vec.elem(vs1, sew_bytes, i) & mask)
+                .collect()
+        } else {
+            vec![self.v_scalar_b(funct3, vs1) & mask; vl.max(1) as usize]
+        };
+        let b_scalar = self.v_scalar_b(funct3, vs1) & mask;
+        // Sign-extended views, for the signed ops.
+        let sx = |v: u64| -> i64 { crate::decode::sext(v, sew as u32) as i64 };
+        let mut results = vec![0u64; vl.max(1) as usize];
+        let mut mask_bits = vec![false; vl.max(1) as usize];
+        let mut is_mask = false;
+        let mut saturated = false;
+        match funct6 {
+            0b000000 => {
+                // vadd / vredsum (funct3 2 is the reduction;
+                // handled in execute_vop_mv, never here).
+                for i in 0..vl as usize {
+                    results[i] = a[i].wrapping_add(b_vec[i]) & mask;
+                }
+            }
+            0b000010 => {
+                for i in 0..vl as usize {
+                    results[i] = a[i].wrapping_sub(b_vec[i]) & mask;
+                }
+            }
+            0b000011 => {
+                // vrsub: only VX/VI exist.
+                if funct3 == 0 {
+                    return Err(self.illegal(raw));
+                }
+                for i in 0..vl as usize {
+                    results[i] = b_vec[i].wrapping_sub(a[i]) & mask;
+                }
+            }
+            0b000100 => {
+                for i in 0..vl as usize {
+                    results[i] = a[i].min(b_vec[i]);
+                }
+            }
+            0b000101 => {
+                for i in 0..vl as usize {
+                    results[i] = if sx(a[i]) < sx(b_vec[i]) {
+                        a[i]
+                    } else {
+                        b_vec[i]
+                    };
+                }
+            }
+            0b000110 => {
+                for i in 0..vl as usize {
+                    results[i] = a[i].max(b_vec[i]);
+                }
+            }
+            0b000111 => {
+                for i in 0..vl as usize {
+                    results[i] = if sx(a[i]) > sx(b_vec[i]) {
+                        a[i]
+                    } else {
+                        b_vec[i]
+                    };
+                }
+            }
+            0b001001 => {
+                for i in 0..vl as usize {
+                    results[i] = a[i] & b_vec[i];
+                }
+            }
+            0b001010 => {
+                for i in 0..vl as usize {
+                    results[i] = a[i] | b_vec[i];
+                }
+            }
+            0b001011 => {
+                for i in 0..vl as usize {
+                    results[i] = a[i] ^ b_vec[i];
+                }
+            }
+            0b001100 => {
+                // vrgather: index b[i]; out of range (>= vlmax)
+                // reads as 0.
+                let vlmax = self.vec.vlmax();
+                let a_all: Vec<u64> = (0..vlmax)
+                    .map(|i| self.vec.elem(vs2, sew_bytes, i) & mask)
+                    .collect();
+                for i in 0..vl as usize {
+                    let idx = b_vec[i];
+                    results[i] = if idx < vlmax { a_all[idx as usize] } else { 0 };
+                }
+            }
+            0b001110 => {
+                // vslideup: elements below the offset are
+                // undisturbed; the offset is vs1[0] (VV),
+                // x[vs1] (VX) or the immediate (VI).
+                let off = if funct3 == 0 {
+                    b_vec[0].min(vl)
+                } else {
+                    b_scalar.min(vl)
+                };
+                for i in vstart..vl {
+                    let iu = i as usize;
+                    if i >= off {
+                        results[iu] = a[iu - off as usize];
+                    } else {
+                        // Undisturbed: copy the current element.
+                        results[iu] = self.vec.elem(vd, sew_bytes, i);
+                    }
+                }
+                // The undisturbed prefix must not be clobbered
+                // by the masked-off fill below; write directly.
+                for i in vstart..vl {
+                    if self.v_active(vm, i) {
+                        self.vec.set_elem(vd, sew_bytes, i, results[i as usize]);
+                    }
+                }
+                self.vec.fill_tail_ones(vd, sew_bytes, vl);
+                self.vec.fill_masked_off_ones(vd, sew_bytes, vm);
+                self.vec.vstart = 0;
+                return Ok(());
+            }
+            0b001111 => {
+                // vslidedown: elements sliding in from beyond
+                // vl read as 0.
+                let off = if funct3 == 0 { a[0] } else { b_scalar };
+                for (i, r) in results.iter_mut().enumerate().take(vl as usize) {
+                    let src = (i as u64).wrapping_add(off);
+                    *r = if src < vl { a[src as usize] } else { 0 };
+                }
+            }
+            0b010000..=0b010011 => {
+                // vadc / vmadc / vsbc / vmsbc: carry-in is v0,
+                // so vm must be 0.
+                if vm {
+                    return Err(self.illegal(raw));
+                }
+                let is_carry_out = matches!(funct6, 0b010001 | 0b010011);
+                let is_sub = matches!(funct6, 0b010010 | 0b010011);
+                for i in 0..vl as usize {
+                    let cin = if self.vec.mask_bit(i as u64) {
+                        1u128
+                    } else {
+                        0
+                    };
+                    let (r, cout) = if is_sub {
+                        let diff = (a[i] as u128)
+                            .wrapping_sub(b_vec[i] as u128)
+                            .wrapping_sub(cin);
+                        let borrow = (a[i] as u128) < (b_vec[i] as u128) + cin;
+                        (diff as u64 & mask, borrow)
+                    } else {
+                        let sum = a[i] as u128 + b_vec[i] as u128 + cin;
+                        (sum as u64 & mask, sum > mask as u128)
+                    };
+                    if is_carry_out {
+                        mask_bits[i] = cout;
+                    } else {
+                        results[i] = r;
+                    }
+                }
+                // v0 is the carry-in operand here, not a
+                // predication mask: every element is written.
+                if is_carry_out {
+                    self.v_write_mask(vd, &mask_bits, true, vstart, vl);
+                } else {
+                    self.v_write_elems(vd, sew_bytes, &results, true, vstart, vl);
+                }
+                return Ok(());
+            }
+            0b010111 => {
+                // vmerge (vm == 0) / vmv (vm == 1, vs2 == 0).
+                if vm {
+                    if vs2 != 0 {
+                        return Err(self.illegal(raw));
+                    }
+                    results[..vl as usize].copy_from_slice(&b_vec[..vl as usize]);
+                } else {
+                    for i in 0..vl as usize {
+                        results[i] = if self.vec.mask_bit(i as u64) {
+                            b_vec[i]
+                        } else {
+                            a[i]
+                        };
+                    }
+                    // v0 is the select operand here, not a
+                    // predication mask: every element is written.
+                    self.v_write_elems(vd, sew_bytes, &results, true, vstart, vl);
+                    return Ok(());
+                }
+            }
+            0b011000..=0b011101 => {
+                // vmseq / vmsne / vmsltu / vmslt / vmsleu / vmsle.
+                is_mask = true;
+                for i in 0..vl as usize {
+                    mask_bits[i] = match funct6 {
+                        0b011000 => a[i] == b_vec[i],
+                        0b011001 => a[i] != b_vec[i],
+                        0b011010 => a[i] < b_vec[i],
+                        0b011011 => sx(a[i]) < sx(b_vec[i]),
+                        0b011100 => a[i] <= b_vec[i],
+                        _ => sx(a[i]) <= sx(b_vec[i]),
+                    };
+                }
+            }
+            0b100000..=0b100011 => {
+                // vsaddu / vsadd / vssubu / vssub (saturating).
+                let unsigned = matches!(funct6, 0b100000 | 0b100010);
+                let is_add = matches!(funct6, 0b100000 | 0b100001);
+                for i in 0..vl as usize {
+                    let (r, sat) = if unsigned {
+                        if is_add {
+                            let s = a[i] as u128 + b_vec[i] as u128;
+                            (s.min(mask as u128) as u64, s > mask as u128)
+                        } else {
+                            (a[i].saturating_sub(b_vec[i]), a[i] < b_vec[i])
+                        }
+                    } else if is_add {
+                        let s = sx(a[i]) as i128 + sx(b_vec[i]) as i128;
+                        let hi = (1i128 << (sew - 1)) - 1;
+                        let lo = -(1i128 << (sew - 1));
+                        (s.clamp(lo, hi) as u64 & mask, s > hi || s < lo)
+                    } else {
+                        let s = sx(a[i]) as i128 - sx(b_vec[i]) as i128;
+                        let hi = (1i128 << (sew - 1)) - 1;
+                        let lo = -(1i128 << (sew - 1));
+                        (s.clamp(lo, hi) as u64 & mask, s > hi || s < lo)
+                    };
+                    results[i] = r;
+                    saturated |= sat;
+                }
+            }
+            0b100101 => {
+                // vsll: shift amount is the low log2(SEW) bits.
+                let shmask = sew - 1;
+                for i in 0..vl as usize {
+                    results[i] = a[i].wrapping_shl((b_vec[i] & shmask) as u32) & mask;
+                }
+            }
+            0b100111 => {
+                // vsmul: (a * b) >> SEW with vxrm rounding.
+                for i in 0..vl as usize {
+                    let p = sx(a[i]) as i128 * sx(b_vec[i]) as i128;
+                    results[i] = round_shift_i128(p, sew as u32, self.vec.vxrm) as u64 & mask;
+                }
+            }
+            0b101000 => {
+                // vsrl: logical shift, amount is log2(SEW) bits.
+                let shmask = sew - 1;
+                for i in 0..vl as usize {
+                    results[i] = a[i].wrapping_shr((b_vec[i] & shmask) as u32) & mask;
+                }
+            }
+            0b101001 => {
+                // vsra: arithmetic shift, amount is log2(SEW) bits.
+                let shmask = sew - 1;
+                for i in 0..vl as usize {
+                    results[i] = ((sx(a[i]) >> (b_vec[i] & shmask)) as u64) & mask;
+                }
+            }
+            0b101010 | 0b101011 => {
+                // vssrl / vssra: scaling shifts with vxrm rounding.
+                let arithmetic = funct6 == 0b101011;
+                for i in 0..vl as usize {
+                    let s = b_vec[i];
+                    if s >= sew {
+                        results[i] = if arithmetic && sx(a[i]) < 0 { mask } else { 0 };
+                    } else if arithmetic {
+                        results[i] = round_shift_i128(sx(a[i]) as i128, s as u32, self.vec.vxrm)
+                            as u64
+                            & mask;
+                    } else {
+                        results[i] =
+                            round_shift_u128(a[i] as u128, s as u32, self.vec.vxrm) as u64 & mask;
+                    }
+                }
+            }
+            0b101100 | 0b101101 => {
+                // vnsrl / vnsra: narrowing shifts from the 2*SEW
+                // elements of vs2. They exist only as .wi
+                // (funct3 3); .vv/.vx are rejected by the
+                // assembler, so any other funct3 here is illegal.
+                if funct3 != 3 {
+                    return Err(self.illegal(raw));
+                }
+                if sew == 64 {
+                    return Err(self.illegal(raw));
+                }
+                let wide_bytes = sew_bytes * 2;
+                let arithmetic = funct6 == 0b101101;
+                for i in 0..vl as usize {
+                    let w = self.vec.elem(vs2, wide_bytes, i as u64);
+                    let s = b_vec[i];
+                    results[i] = if s >= sew * 2 {
+                        if arithmetic && (w & (1u64 << (sew * 2 - 1))) != 0 {
+                            mask
+                        } else {
+                            0
+                        }
+                    } else if arithmetic {
+                        let sw = crate::decode::sext(w, (sew * 2) as u32) as i64;
+                        ((sw >> s) as u64) & mask
+                    } else {
+                        (w >> s) & mask
+                    };
+                }
+            }
+            _ => return Err(self.illegal(raw)),
+        }
+        if saturated {
+            self.vec.vxsat = true;
+        }
+        if is_mask {
+            self.v_write_mask(vd, &mask_bits, vm, vstart, vl);
+        } else {
+            self.v_write_elems(vd, sew_bytes, &results, vm, vstart, vl);
+        }
+        Ok(())
+    }
+
+    /// Write widening results (2*SEW elements) with the same
+    /// masking / tail rules as `v_write_elems`.
+    fn v_write_elems_wide(
+        &mut self,
+        vd: usize,
+        wide_bytes: u64,
+        results: &[u64],
+        vm: bool,
+        vstart: u64,
+        vl: u64,
+    ) {
+        for i in vstart..vl {
+            if self.v_active(vm, i) {
+                self.vec.set_elem(vd, wide_bytes, i, results[i as usize]);
+            }
+        }
+        self.vec.fill_tail_ones(vd, wide_bytes, vl);
+        self.vec.fill_masked_off_ones(vd, wide_bytes, vm);
+        self.vec.vstart = 0;
+    }
+
+    /// Slide-by-one (funct3 6): `up` is vslide1up, else
+    /// vslide1down. The scalar comes from x[vs1].
+    #[allow(clippy::too_many_arguments)]
+    fn v_slide1(
+        &mut self,
+        vd: usize,
+        vs1: usize,
+        vs2: usize,
+        sew: u64,
+        vl: u64,
+        vstart: u64,
+        vm: bool,
+        up: bool,
+        _raw: u32,
+    ) -> Result<(), Trap> {
+        let sew_bytes = sew / 8;
+        let mask = if sew == 64 {
+            u64::MAX
+        } else {
+            (1u64 << sew) - 1
+        };
+        let scalar = self.reg(vs1) & mask;
+        let a: Vec<u64> = (0..vl.max(1))
+            .map(|i| self.vec.elem(vs2, sew_bytes, i) & mask)
+            .collect();
+        let mut results = vec![0u64; vl.max(1) as usize];
+        for i in 0..vl as usize {
+            results[i] = if up {
+                if i == 0 {
+                    scalar
+                } else {
+                    a[i - 1]
+                }
+            } else if i + 1 < vl as usize {
+                a[i + 1]
+            } else {
+                scalar
+            };
+        }
+        self.v_write_elems(vd, sew_bytes, &results, vm, vstart, vl);
+        Ok(())
+    }
+}
+
+/// Round `p >> shift` per vxrm (0 RNE, 1 RTZ, 2 RDN, 3 RUP),
+/// for a signed value (arithmetic shift, floor quotient).
+fn round_shift_i128(p: i128, shift: u32, vxrm: u64) -> i128 {
+    if shift == 0 {
+        return p;
+    }
+    let q = p >> shift;
+    let r = p - (q << shift);
+    if r == 0 {
+        return q;
+    }
+    let halfway = 1i128 << (shift - 1);
+    match vxrm {
+        0 => {
+            if r > halfway || (r == halfway && (q & 1) != 0) {
+                q + 1
+            } else {
+                q
+            }
+        }
+        1 => {
+            // RTZ: toward zero — floor is one too low for
+            // negative values with a remainder.
+            if p < 0 {
+                q + 1
+            } else {
+                q
+            }
+        }
+        2 => q,     // RDN: toward -inf is the floor quotient.
+        _ => q + 1, // RUP: toward +inf.
+    }
+}
+
+/// Round `p >> shift` per vxrm, for an unsigned value.
+fn round_shift_u128(p: u128, shift: u32, vxrm: u64) -> u128 {
+    if shift == 0 {
+        return p;
+    }
+    let q = p >> shift;
+    let r = p - (q << shift);
+    if r == 0 {
+        return q;
+    }
+    let halfway = 1u128 << (shift - 1);
+    match vxrm {
+        0 => {
+            if r > halfway || (r == halfway && (q & 1) != 0) {
+                q + 1
+            } else {
+                q
+            }
+        }
+        1 | 2 => q, // RTZ and RDN are truncation for >= 0.
+        _ => q + 1, // RUP.
+    }
+}
+
+impl<B: MemoryBus> Cpu<B> {
+    /// Widening integer reduction (vwredsumu / vwredsum):
+    /// the accumulator is the wide element 0 of `vs1`, folded
+    /// with the SEW-wide elements of `vs2`; the result is the
+    /// wide element 0 of `vd`.
+    #[allow(clippy::too_many_arguments)]
+    fn v_wredsum(
+        &mut self,
+        funct6: u32,
+        vd: usize,
+        vs1: usize,
+        vs2: usize,
+        sew: u64,
+        vl: u64,
+        vstart: u64,
+        vm: bool,
+        raw: u32,
+    ) -> Result<(), Trap> {
+        if sew == 64 {
+            return Err(self.illegal(raw));
+        }
+        let sew_bytes = sew / 8;
+        let wide_bytes = sew_bytes * 2;
+        let wide_mask = if sew * 2 == 64 {
+            u64::MAX
+        } else {
+            (1u64 << (sew * 2)) - 1
+        };
+        let unsigned = funct6 == 0b110000;
+        let mut acc = self.vec.elem(vs1, wide_bytes, 0) as u128;
+        let sx = |v: u64| -> i64 { crate::decode::sext(v, sew as u32) as i64 };
+        for i in vstart..vl {
+            if !self.v_active(vm, i) {
+                continue;
+            }
+            let e = self.vec.elem(vs2, sew_bytes, i);
+            acc = if unsigned {
+                acc.wrapping_add(e as u128)
+            } else {
+                (acc as i128).wrapping_add(sx(e) as i128) as u128
+            };
+        }
+        self.vec.set_elem(vd, wide_bytes, 0, acc as u64 & wide_mask);
+        self.vec.vstart = 0;
+        Ok(())
+    }
+
+    /// Widening integer ops (OPMVV funct3 2 / OPMVX funct3 6):
+    /// vwaddu/vwadd/vwsubu/vwsub, vwmulu/vwmul/vwmulsu,
+    /// vwmaccu/vwmacc/vwmaccsu. The MAC forms have no VX form
+    /// (verified against the assembler: `vwmacc.vx` is
+    /// rejected), so `vx` with funct6 111100/111101/111111
+    /// traps. Results are 2*SEW wide; SEW 64 is illegal.
+    #[allow(clippy::too_many_arguments)]
+    fn v_widen_int(
+        &mut self,
+        funct6: u32,
+        vx: bool,
+        vm: bool,
+        vd: usize,
+        vs1: usize,
+        vs2: usize,
+        sew: u64,
+        vl: u64,
+        vstart: u64,
+        raw: u32,
+    ) -> Result<(), Trap> {
+        if sew == 64 {
+            return Err(self.illegal(raw));
+        }
+        if vx && matches!(funct6, 0b111100 | 0b111101 | 0b111111) {
+            return Err(self.illegal(raw));
+        }
+        let sew_bytes = sew / 8;
+        let wide_bytes = sew_bytes * 2;
+        let mask = if sew == 64 {
+            u64::MAX
+        } else {
+            (1u64 << sew) - 1
+        };
+        let wide_mask = if sew * 2 == 64 {
+            u64::MAX
+        } else {
+            (1u64 << (sew * 2)) - 1
+        };
+        let sx = |v: u64| -> i64 { crate::decode::sext(v, sew as u32) as i64 };
+        let a: Vec<u64> = (0..vl.max(1))
+            .map(|i| self.vec.elem(vs2, sew_bytes, i) & mask)
+            .collect();
+        let b: Vec<u64> = if vx {
+            vec![self.reg(vs1) & mask; vl.max(1) as usize]
+        } else {
+            (0..vl.max(1))
+                .map(|i| self.vec.elem(vs1, sew_bytes, i) & mask)
+                .collect()
+        };
+        let mut results = vec![0u64; vl.max(1) as usize];
+        match funct6 {
+            0b110000..=0b110011 => {
+                let unsigned = matches!(funct6, 0b110000 | 0b110010);
+                let is_add = matches!(funct6, 0b110000 | 0b110001);
+                for i in 0..vl as usize {
+                    results[i] = if unsigned {
+                        if is_add {
+                            a[i].wrapping_add(b[i]) & wide_mask
+                        } else {
+                            a[i].wrapping_sub(b[i]) & wide_mask
+                        }
+                    } else if is_add {
+                        (sx(a[i]) as i128 + sx(b[i]) as i128) as u64 & wide_mask
+                    } else {
+                        (sx(a[i]) as i128 - sx(b[i]) as i128) as u64 & wide_mask
+                    };
+                }
+            }
+            0b111000 | 0b111011 | 0b111010 => {
+                // vwmulu / vwmul / vwmulsu (funct6 verified
+                // against the assembler: vwmulu is 111000).
+                for i in 0..vl as usize {
+                    let p: u128 = match funct6 {
+                        0b111000 => a[i] as u128 * b[i] as u128,
+                        0b111011 => (sx(a[i]) as i128 * sx(b[i]) as i128) as u128,
+                        _ => (sx(a[i]) as i128 * b[i] as i128) as u128,
+                    };
+                    results[i] = p as u64 & wide_mask;
+                }
+            }
+            0b111100 | 0b111101 | 0b111111 => {
+                let d: Vec<u64> = (0..vl.max(1))
+                    .map(|i| self.vec.elem(vd, wide_bytes, i) & wide_mask)
+                    .collect();
+                for i in 0..vl as usize {
+                    let p: u128 = match funct6 {
+                        0b111100 => a[i] as u128 * b[i] as u128,
+                        0b111101 => (sx(a[i]) as i128 * sx(b[i]) as i128) as u128,
+                        _ => (sx(a[i]) as i128 * b[i] as i128) as u128,
+                    };
+                    results[i] = d[i].wrapping_add(p as u64) & wide_mask;
+                }
+            }
+            _ => return Err(self.illegal(raw)),
+        }
+        self.v_write_elems_wide(vd, wide_bytes, &results, vm, vstart, vl);
+        Ok(())
+    }
+
+    /// The "M" class (OPMVV funct3 2 / OPMVX funct3 6):
+    /// vmul / vmulh / vmulhu / vmulhsu and vmadd / vnmsub /
+    /// vmacc / vnmsac. `vx` means the second operand is the
+    /// scalar x[vs1] (funct3 6); otherwise it is the vector
+    /// vs1 (funct3 2). Operand roles (a = vs2, b = vs1,
+    /// d = vd): vmul = a*b (low), vmulhu = (a*b)>>SEW
+    /// unsigned, vmulhsu = signed(a)*unsigned(b)>>SEW, vmulh
+    /// = signed(a)*signed(b)>>SEW, vmadd = b*d + a, vnmsub =
+    /// a - b*d, vmacc = d + a*b, vnmsac = d - a*b. The
+    /// assembler is the authority for these funct6 codes
+    /// (verified: vmul 100101, vmulhu 100100, vmulhsu
+    /// 100110, vmulh 100111, vmadd 101001, vnmsub 101011,
+    /// vmacc 101101, vnmsac 101111).
+    #[allow(clippy::too_many_arguments)]
+    fn v_mclass(
+        &mut self,
+        funct6: u32,
+        vx: bool,
+        vm: bool,
+        vd: usize,
+        vs1: usize,
+        vs2: usize,
+        sew: u64,
+        vl: u64,
+        vstart: u64,
+        raw: u32,
+    ) -> Result<(), Trap> {
+        let sew_bytes = sew / 8;
+        let mask = if sew == 64 {
+            u64::MAX
+        } else {
+            (1u64 << sew) - 1
+        };
+        let sx = |v: u64| -> i64 { crate::decode::sext(v, sew as u32) as i64 };
+        let a: Vec<u64> = (0..vl.max(1))
+            .map(|i| self.vec.elem(vs2, sew_bytes, i) & mask)
+            .collect();
+        let b: Vec<u64> = if vx {
+            vec![self.reg(vs1) & mask; vl.max(1) as usize]
+        } else {
+            (0..vl.max(1))
+                .map(|i| self.vec.elem(vs1, sew_bytes, i) & mask)
+                .collect()
+        };
+        let mut results = vec![0u64; vl.max(1) as usize];
+        match funct6 {
+            0b100101 => {
+                // vmul: low SEW bits of a*b.
+                for i in 0..vl as usize {
+                    results[i] = a[i].wrapping_mul(b[i]) & mask;
+                }
+            }
+            0b100100 => {
+                // vmulhu: high bits, unsigned * unsigned.
+                for i in 0..vl as usize {
+                    results[i] = ((a[i] as u128 * b[i] as u128) >> sew) as u64 & mask;
+                }
+            }
+            0b100110 => {
+                // vmulhsu: high bits, signed(a) * unsigned(b).
+                for i in 0..vl as usize {
+                    results[i] = ((sx(a[i]) as i128 * b[i] as i128) >> sew) as u64 & mask;
+                }
+            }
+            0b100111 => {
+                // vmulh: high bits, signed * signed.
+                for i in 0..vl as usize {
+                    results[i] = ((sx(a[i]) as i128 * sx(b[i]) as i128) >> sew) as u64 & mask;
+                }
+            }
+            0b101001 | 0b101011 | 0b101101 | 0b101111 => {
+                let d: Vec<u64> = (0..vl.max(1))
+                    .map(|i| self.vec.elem(vd, sew_bytes, i) & mask)
+                    .collect();
+                for i in 0..vl as usize {
+                    let prod = (a[i] as u128).wrapping_mul(b[i] as u128) as u64;
+                    let bd = (b[i] as u128).wrapping_mul(d[i] as u128) as u64;
+                    results[i] = match funct6 {
+                        0b101001 => bd.wrapping_add(a[i]) & mask,   // vmadd
+                        0b101011 => a[i].wrapping_sub(bd) & mask,   // vnmsub
+                        0b101101 => d[i].wrapping_add(prod) & mask, // vmacc
+                        _ => d[i].wrapping_sub(prod) & mask,        // vnmsac
+                    };
+                }
+            }
+            _ => return Err(self.illegal(raw)),
+        }
+        self.v_write_elems(vd, sew_bytes, &results, vm, vstart, vl);
+        Ok(())
+    }
+
+    /// Integer reductions and mask operations (funct3 2).
+    #[allow(clippy::too_many_arguments)]
+    fn execute_vop_mv(
+        &mut self,
+        funct6: u32,
+        vm: bool,
+        vd: usize,
+        vs1: usize,
+        vs2: usize,
+        sew: u64,
+        vl: u64,
+        vstart: u64,
+        raw: u32,
+    ) -> Result<(), Trap> {
+        let sew_bytes = sew / 8;
+        let mask = if sew == 64 {
+            u64::MAX
+        } else {
+            (1u64 << sew) - 1
+        };
+        let sx = |v: u64| -> i64 { crate::decode::sext(v, sew as u32) as i64 };
+        match funct6 {
+            0b000000..=0b000111 => {
+                // vredsum / vredand / vredor / vredxor /
+                // vredminu / vredmin / vredmaxu / vredmax.
+                // The accumulator starts at vs1[0]; only vd[0]
+                // is written.
+                let mut acc = self.vec.elem(vs1, sew_bytes, 0) & mask;
+                for i in vstart..vl {
+                    if !self.v_active(vm, i) {
+                        continue;
+                    }
+                    let e = self.vec.elem(vs2, sew_bytes, i) & mask;
+                    acc = match funct6 {
+                        0b000000 => acc.wrapping_add(e) & mask,
+                        0b000001 => acc & e,
+                        0b000010 => acc | e,
+                        0b000011 => acc ^ e,
+                        0b000100 => acc.min(e),
+                        0b000101 => {
+                            if sx(acc) < sx(e) {
+                                acc
+                            } else {
+                                e
+                            }
+                        }
+                        0b000110 => acc.max(e),
+                        _ => {
+                            if sx(acc) > sx(e) {
+                                acc
+                            } else {
+                                e
+                            }
+                        }
+                    };
+                }
+                self.vec.set_elem(vd, sew_bytes, 0, acc);
+                self.vec.vstart = 0;
+                Ok(())
+            }
+            0b010000 => {
+                // Scalar moves / population: vs1 selects.
+                match vs1 {
+                    0 => {
+                        // vmv.x.s: x[rd] = sign-extended vs2[0].
+                        let v = sx(self.vec.elem(vs2, sew_bytes, 0) & mask) as u64;
+                        self.set_reg(vd, v);
+                        self.vec.vstart = 0;
+                        Ok(())
+                    }
+                    16 => {
+                        // vcpop.m: popcount of the mask in vs2.
+                        let mut n = 0u64;
+                        for i in 0..vl {
+                            if self.v_mask_of(vs2, i) {
+                                n += 1;
+                            }
+                        }
+                        self.set_reg(vd, n);
+                        self.vec.vstart = 0;
+                        Ok(())
+                    }
+                    17 => {
+                        // vfirst.m: first set mask bit, or -1.
+                        let mut first: i64 = -1;
+                        for i in 0..vl {
+                            if self.v_mask_of(vs2, i) {
+                                first = i as i64;
+                                break;
+                            }
+                        }
+                        self.set_reg(vd, first as u64);
+                        self.vec.vstart = 0;
+                        Ok(())
+                    }
+                    _ => Err(self.illegal(raw)),
+                }
+            }
+            0b010010 => {
+                // vzext / vsext (vf2/vf4/vf8): vs1 selects the
+                // source width and the extension.
+                let (src_bytes, sign) = match vs1 {
+                    2 => (sew_bytes / 8, false),
+                    3 => (sew_bytes / 8, true),
+                    4 => (sew_bytes / 4, false),
+                    5 => (sew_bytes / 4, true),
+                    6 => (sew_bytes / 2, false),
+                    7 => (sew_bytes / 2, true),
+                    _ => return Err(self.illegal(raw)),
+                };
+                if src_bytes == 0 {
+                    return Err(self.illegal(raw));
+                }
+                let src_bits = src_bytes * 8;
+                let mut results = vec![0u64; vl.max(1) as usize];
+                for (i, r) in results.iter_mut().enumerate().take(vl as usize) {
+                    let e = self.vec.elem(vs2, src_bytes, i as u64);
+                    *r = if sign {
+                        crate::decode::sext(e, src_bits as u32)
+                    } else {
+                        e
+                    } & mask;
+                }
+                self.v_write_elems(vd, sew_bytes, &results, vm, vstart, vl);
+                Ok(())
+            }
+            0b010100 => {
+                // vmsbf / vmsif / vmsof / viota / vid: vs1
+                // selects (1 / 3 / 2 / 16 / 17).
+                match vs1 {
+                    1..=3 => {
+                        // Set-before-first / set-including-first
+                        // / set-only-first.
+                        let mut first: Option<u64> = None;
+                        for i in 0..vl {
+                            if self.v_mask_of(vs2, i) {
+                                first = Some(i);
+                                break;
+                            }
+                        }
+                        let mut bits = vec![false; vl.max(1) as usize];
+                        for (i, b) in bits.iter_mut().enumerate().take(vl as usize) {
+                            *b = match (vs1, first) {
+                                (1, Some(f)) => (i as u64) < f,
+                                (3, Some(f)) => (i as u64) <= f,
+                                (2, Some(f)) => (i as u64) == f,
+                                _ => false,
+                            };
+                        }
+                        self.v_write_mask(vd, &bits, vm, vstart, vl);
+                        Ok(())
+                    }
+                    16 => {
+                        // viota.m: vd[i] = number of set mask
+                        // bits in vs2 before i.
+                        let mut results = vec![0u64; vl.max(1) as usize];
+                        let mut n = 0u64;
+                        for (i, r) in results.iter_mut().enumerate().take(vl as usize) {
+                            *r = n;
+                            if self.v_mask_of(vs2, i as u64) {
+                                n += 1;
+                            }
+                        }
+                        self.v_write_elems(vd, sew_bytes, &results, vm, vstart, vl);
+                        Ok(())
+                    }
+                    17 => {
+                        // vid.v: vd[i] = i.
+                        let results: Vec<u64> = (0..vl.max(1)).map(|i| i & mask).collect();
+                        self.v_write_elems(vd, sew_bytes, &results, vm, vstart, vl);
+                        Ok(())
+                    }
+                    _ => Err(self.illegal(raw)),
+                }
+            }
+            0b010111 => {
+                // vcompress.vm: pack the elements of vs2 whose
+                // vs1 mask bit is set, starting at vd[0].
+                if !vm {
+                    return Err(self.illegal(raw));
+                }
+                let mut out = 0u64;
+                let mut results: Vec<u64> = (0..vl.max(1))
+                    .map(|i| self.vec.elem(vd, sew_bytes, i))
+                    .collect();
+                for i in 0..vl {
+                    if self.v_mask_of(vs1, i) {
+                        results[out as usize] = self.vec.elem(vs2, sew_bytes, i);
+                        out += 1;
+                    }
+                }
+                for i in 0..out {
+                    self.vec.set_elem(vd, sew_bytes, i, results[i as usize]);
+                }
+                self.vec.fill_tail_ones(vd, sew_bytes, out);
+                self.vec.vstart = 0;
+                Ok(())
+            }
+            0b011000..=0b011111 => {
+                // Mask logic: vmandn / vmand / vmor / vmxor /
+                // vmornot / vmnand / vmnor / vmxnor. These are
+                // unmasked (vm must be 1); the operands are the
+                // mask bits of vs2/vs1.
+                if !vm {
+                    return Err(self.illegal(raw));
+                }
+                let mut bits = vec![false; vl.max(1) as usize];
+                for (i, bit) in bits.iter_mut().enumerate().take(vl as usize) {
+                    let a = self.v_mask_of(vs2, i as u64);
+                    let b = self.v_mask_of(vs1, i as u64);
+                    *bit = match funct6 {
+                        0b011000 => a && !b,
+                        0b011001 => a && b,
+                        0b011010 => a || b,
+                        0b011011 => a ^ b,
+                        0b011100 => a || !b,
+                        0b011101 => !(a && b),
+                        0b011110 => !(a || b),
+                        _ => !(a ^ b),
+                    };
+                }
+                self.v_write_mask(vd, &bits, vm, vstart, vl);
+                Ok(())
+            }
+            0b110000 | 0b110001 | 0b110010 | 0b110011 | 0b111000 | 0b111011 | 0b111010
+            | 0b111100 | 0b111101 | 0b111111 => {
+                // Widening integer ops (OPMVV): vwaddu/vwadd/
+                // vwsubu/vwsub, vwmulu/vwmul/vwmulsu,
+                // vwmaccu/vwmacc/vwmaccsu.
+                self.v_widen_int(funct6, false, vm, vd, vs1, vs2, sew, vl, vstart, raw)
+            }
+            0b100100 | 0b100101 | 0b100110 | 0b100111 | 0b101001 | 0b101011 | 0b101101
+            | 0b101111 => {
+                // Multiply / multiply-accumulate (OPMVV):
+                // vmulhu / vmul / vmulhsu / vmulh, vmadd /
+                // vnmsub / vmacc / vnmsac.
+                self.v_mclass(funct6, false, vm, vd, vs1, vs2, sew, vl, vstart, raw)
+            }
+            _ => Err(self.illegal(raw)),
+        }
+    }
+}
+
+impl<B: MemoryBus> Cpu<B> {
+    /// Read an FP element as f64 (converting f16/f32 up). Half
+    /// values go through the repo's bit-level `f16_to_f32`
+    /// helper — this toolchain still gates the `f16` type.
+    fn v_float_of(&self, bits: u64, sew: u64) -> f64 {
+        match sew {
+            16 => f16_to_f32(bits as u16) as f64,
+            32 => f32::from_bits(bits as u32) as f64,
+            _ => f64::from_bits(bits),
+        }
+    }
+
+    /// Write an f64 value back as an FP element of width `sew`,
+    /// canonicalizing NaNs (like the scalar FP code). Half
+    /// values go through `f16_convert_f32` (round-to-nearest).
+    fn v_float_bits(&self, v: f64, sew: u64) -> u64 {
+        if v.is_nan() {
+            return match sew {
+                16 => 0x7e00,
+                32 => 0x7fc0_0000,
+                _ => 0x7ff8_0000_0000_0000,
+            };
+        }
+        match sew {
+            16 => Self::f16_convert_f32(v as f32, false).0 as u64,
+            32 => (v as f32).to_bits() as u64,
+            _ => v.to_bits(),
+        }
+    }
+
+    /// True for a signaling NaN in the given format.
+    fn v_is_signaling_nan(bits: u64, sew: u64) -> bool {
+        match sew {
+            16 => f16_is_signaling_nan(bits as u16),
+            32 => {
+                let b = bits as u32;
+                b & 0x7f80_0000 == 0x7f80_0000 && b & 0x007f_ffff != 0 && b & 0x0040_0000 == 0
+            }
+            _ => {
+                bits & 0x7ff0_0000_0000_0000 == 0x7ff0_0000_0000_0000
+                    && bits & 0x000f_ffff_ffff_ffff != 0
+                    && bits & 0x0008_0000_0000_0000 == 0
+            }
+        }
+    }
+
+    /// Convert a float to an integer of `bits` width, per the
+    /// spec's saturation rules. Returns (value, invalid) where
+    /// invalid means the conversion was out of range / NaN /
+    /// infinite (the caller sets NV).
+    fn v_float_to_int(&self, v: f64, bits: u32, signed: bool, rm: u32) -> (u64, bool) {
+        let frm = self.csrs.raw(CSR_FRM) as u32 & 0x7;
+        let r = Self::v_round_int_static(v, rm, frm);
+        if v.is_nan() {
+            // NaN converts to the most negative signed value,
+            // or the maximum unsigned value.
+            return if signed {
+                (1u64 << (bits - 1), true)
+            } else {
+                ((1u64 << bits) - 1, true)
+            };
+        }
+        if signed {
+            let hi = (1f64).powi(bits as i32 - 1) - 1.0;
+            let lo = -(1f64).powi(bits as i32 - 1);
+            if r > hi {
+                ((1u64 << (bits - 1)) - 1, true)
+            } else if r < lo {
+                (1u64 << (bits - 1), true)
+            } else {
+                (r as i64 as u64, false)
+            }
+        } else if r < 0.0 {
+            (0, true)
+        } else if r >= (1f64).powi(bits as i32) {
+            ((1u64 << bits) - 1, true)
+        } else {
+            (r as u64, false)
+        }
+    }
+
+    fn v_round_int_static(v: f64, rm: u32, frm: u32) -> f64 {
+        let rm = if rm == 7 { frm } else { rm };
+        match rm {
+            1 => v.trunc(),
+            2 => v.floor(),
+            3 => v.ceil(),
+            4 => v.round(),
+            _ => v.round_ties_even(),
+        }
+    }
+
+    /// Reciprocal / reciprocal-square-root estimate: the exact
+    /// reciprocal in f64, with the significand truncated to 7
+    /// bits (RVV 1.0 §11.12). Special cases are handled by the
+    /// caller.
+    fn v_recip_estimate(v: f64, rsqrt: bool) -> f64 {
+        let r = if rsqrt { 1.0 / v.sqrt() } else { 1.0 / v };
+        if !r.is_finite() || r == 0.0 {
+            return r;
+        }
+        let bits = r.to_bits();
+        let exp = (bits >> 52) & 0x7ff;
+        if exp == 0 {
+            return r;
+        }
+        let mant = bits & 0x000f_ffff_ffff_ffff;
+        let trunc = mant & !((1u64 << 45) - 1);
+        f64::from_bits((bits & 0x8000_0000_0000_0000) | (exp << 52) | trunc)
+    }
+
+    /// FP vector ops (funct3 1 = FV, 5 = FX).
+    #[allow(clippy::too_many_arguments)]
+    fn execute_vop_fp(
+        &mut self,
+        funct6: u32,
+        funct3: u32,
+        vm: bool,
+        vd: usize,
+        vs1: usize,
+        vs2: usize,
+        sew: u64,
+        vl: u64,
+        vstart: u64,
+        raw: u32,
+    ) -> Result<(), Trap> {
+        // FP vector ops need SEW 16/32/64.
+        if !matches!(sew, 16 | 32 | 64) {
+            return Err(self.illegal(raw));
+        }
+        let sew_bytes = sew / 8;
+        let mask = if sew == 64 {
+            u64::MAX
+        } else {
+            (1u64 << sew) - 1
+        };
+        // vfmv.v.f (funct3 5, funct6 010111, vm == 1) moves a
+        // scalar float into every element; vfmerge.vfm (same
+        // funct6/funct3, vm == 0) selects per element from v0.
+        if funct3 == 5 && funct6 == 0b010111 {
+            self.check_fs(raw)?;
+            let scalar_bits = match sew {
+                16 => self.f16_of(vs1) as u64,
+                32 => self.f32_of(vs1).to_bits() as u64,
+                _ => self.f64_of(vs1).to_bits(),
+            };
+            if vm {
+                let results = vec![scalar_bits & mask; vl.max(1) as usize];
+                self.v_write_elems(vd, sew_bytes, &results, vm, vstart, vl);
+            } else {
+                // v0 is the select operand, not a predication
+                // mask: every element is written.
+                let mut results = vec![0u64; vl.max(1) as usize];
+                for (i, r) in results.iter_mut().enumerate().take(vl as usize) {
+                    *r = if self.vec.mask_bit(i as u64) {
+                        scalar_bits & mask
+                    } else {
+                        self.vec.elem(vs2, sew_bytes, i as u64) & mask
+                    };
+                }
+                self.v_write_elems(vd, sew_bytes, &results, true, vstart, vl);
+            }
+            return Ok(());
+        }
+        // vfmv.f.s (funct3 1, funct6 010000, vs1 == 0):
+        // f[rd] = vs2[0].
+        if funct3 == 1 && funct6 == 0b010000 {
+            if vs1 != 0 {
+                return Err(self.illegal(raw));
+            }
+            self.check_fs(raw)?;
+            match sew {
+                16 => self.set_f16(vd, self.vec.elem(vs2, sew_bytes, 0) as u16),
+                32 => self.set_f32(vd, f32::from_bits(self.vec.elem(vs2, sew_bytes, 0) as u32)),
+                _ => self.set_f64(vd, f64::from_bits(self.vec.elem(vs2, sew_bytes, 0))),
+            }
+            self.vec.vstart = 0;
+            return Ok(());
+        }
+        // vfmv.s.f (funct3 5, funct6 010000): vd[0] = f[vs1];
+        // the rest of vd is undisturbed.
+        if funct3 == 5 && funct6 == 0b010000 {
+            self.check_fs(raw)?;
+            let bits = match sew {
+                16 => self.f16_of(vs1) as u64,
+                32 => self.f32_of(vs1).to_bits() as u64,
+                _ => self.f64_of(vs1).to_bits(),
+            };
+            self.vec.set_elem(vd, sew_bytes, 0, bits & mask);
+            self.vec.vstart = 0;
+            return Ok(());
+        }
+        // vfcvt (funct6 010010) and the FP unary ops (010011)
+        // are handled separately.
+        if funct6 == 0b010010 {
+            return self.v_fcvt(funct3, vm, vd, vs1, vs2, sew, vl, vstart, raw);
+        }
+        if funct6 == 0b010011 {
+            return self.v_fp_unary(funct3, vm, vd, vs1, vs2, sew, vl, vstart, raw);
+        }
+        // FP reductions (funct3 1): vfredusum / vfredosum /
+        // vfredmin / vfredmax, and the widening ones.
+        if funct3 == 1
+            && matches!(
+                funct6,
+                0b000001 | 0b000011 | 0b000101 | 0b000111 | 0b110001 | 0b110011
+            )
+        {
+            return self.v_fred(funct6, vm, vd, vs1, vs2, sew, vl, vstart, raw);
+        }
+        // Widening FP add/sub, multiply, and
+        // multiply-accumulate (vfwadd/vfwsub/vfwadd.wv/vfwsub.wv,
+        // vfwmul, vfwmacc/vfwnmacc/vfwmsac/vfwnmsac).
+        if matches!(
+            funct6,
+            0b110000
+                | 0b110010
+                | 0b110100
+                | 0b110110
+                | 0b111000
+                | 0b111100
+                | 0b111101
+                | 0b111110
+                | 0b111111
+        ) {
+            return self.v_fwop(funct6, funct3, vm, vd, vs1, vs2, sew, vl, vstart, raw);
+        }
+        // Binary FP ops. Sources: vs2 elements, and vs1
+        // elements (FV) or the scalar float in f[vs1] (FX).
+        let a: Vec<u64> = (0..vl.max(1))
+            .map(|i| self.vec.elem(vs2, sew_bytes, i) & mask)
+            .collect();
+        let b_scalar_bits: u64 = if funct3 == 5 {
+            match sew {
+                16 => self.f16_of(vs1) as u64,
+                32 => self.f32_of(vs1).to_bits() as u64,
+                _ => self.f64_of(vs1).to_bits(),
+            }
+        } else {
+            0
+        };
+        let b: Vec<u64> = if funct3 == 5 {
+            vec![b_scalar_bits & mask; vl.max(1) as usize]
+        } else {
+            (0..vl.max(1))
+                .map(|i| self.vec.elem(vs1, sew_bytes, i) & mask)
+                .collect()
+        };
+        let d: Vec<u64> = (0..vl.max(1))
+            .map(|i| self.vec.elem(vd, sew_bytes, i) & mask)
+            .collect();
+        let is_compare = matches!(funct6, 0b011000 | 0b011001 | 0b011011 | 0b011100);
+        let mut results = vec![0u64; vl.max(1) as usize];
+        let mut mask_bits = vec![false; vl.max(1) as usize];
+        let mut invalid = false;
+        let mut div_zero = false;
+        for i in 0..vl as usize {
+            let av = self.v_float_of(a[i], sew);
+            let bv = self.v_float_of(b[i], sew);
+            let dv = self.v_float_of(d[i], sew);
+            let (r, is_nan_op) = match funct6 {
+                0b000000 => (av + bv, false),
+                0b000010 => (av - bv, false),
+                0b100100 => (av * bv, false),
+                0b100000 => {
+                    if bv == 0.0 && av != 0.0 {
+                        div_zero = true;
+                    }
+                    (av / bv, false)
+                }
+                0b000100 => (v_fmin(av, bv), false),
+                0b000110 => (v_fmax(av, bv), false),
+                0b001000 => {
+                    // vfsgnj: sign of vs1 (b), magnitude of vs2 (a).
+                    let bits = (b[i] & (1u64 << (sew - 1))) | (a[i] & !(1u64 << (sew - 1)));
+                    (self.v_float_of(bits, sew), false)
+                }
+                0b001001 => {
+                    // vfsgnjn: negated sign of vs1, magnitude of vs2.
+                    let bits = (!b[i] & (1u64 << (sew - 1))) | (a[i] & !(1u64 << (sew - 1)));
+                    (self.v_float_of(bits, sew), false)
+                }
+                0b001010 => {
+                    // vfsgnjx: sign of vs1 XOR sign of vs2,
+                    // magnitude of vs2.
+                    let bits =
+                        ((a[i] ^ b[i]) & (1u64 << (sew - 1))) | (a[i] & !(1u64 << (sew - 1)));
+                    (self.v_float_of(bits, sew), false)
+                }
+                // Fused multiply-add. a = vs2, b = vs1, d = vd.
+                // vfmadd: b*d + a; vfnmadd: -(b*d) + a;
+                // vfmsub: b*d - a; vfnmsub: -(b*d) - a;
+                // vfmacc: b*a + d; vfnmacc: -(b*a) + d;
+                // vfmsac: b*a - d; vfnmsac: -(b*a) - d.
+                0b101000 => (bv.mul_add(dv, av), false),
+                0b101001 => ((-bv).mul_add(dv, av), false),
+                0b101010 => (bv.mul_add(dv, -av), false),
+                0b101011 => ((-bv).mul_add(dv, -av), false),
+                0b101100 => (bv.mul_add(av, dv), false),
+                0b101101 => ((-bv).mul_add(av, dv), false),
+                0b101110 => (bv.mul_add(av, -dv), false),
+                0b101111 => ((-bv).mul_add(av, -dv), false),
+                0b011000 | 0b011001 | 0b011011 | 0b011100 => {
+                    // Compares: handled below via mask_bits.
+                    let (res, sig) = match funct6 {
+                        0b011000 => (av == bv, false),
+                        0b011001 => (av <= bv, true),
+                        0b011011 => (av < bv, true),
+                        _ => (av != bv, false),
+                    };
+                    if sig
+                        && (Self::v_is_signaling_nan(a[i], sew)
+                            || Self::v_is_signaling_nan(b[i], sew))
+                    {
+                        invalid = true;
+                    }
+                    mask_bits[i] = res;
+                    (0.0, false)
+                }
+                _ => return Err(self.illegal(raw)),
+            };
+            let _ = is_nan_op;
+            if (av.is_infinite() && bv.is_infinite() && matches!(funct6, 0b000000 | 0b000010))
+                || (av == 0.0 && bv.is_infinite())
+                || (bv == 0.0 && av.is_infinite() && funct6 == 0b100000)
+            {
+                // 0 * inf / inf - inf / 0/0 style invalid ops
+                // produce a canonical NaN and set NV.
+                if (funct6 == 0b100100
+                    && ((av == 0.0 && bv.is_infinite()) || (bv == 0.0 && av.is_infinite())))
+                    || (funct6 == 0b000010 && av.is_infinite() && bv.is_infinite() && av == bv)
+                    || (funct6 == 0b000000 && av.is_infinite() && bv.is_infinite() && av != bv)
+                    || (funct6 == 0b100000 && av == 0.0 && bv == 0.0)
+                    || (funct6 == 0b100000 && av.is_infinite() && bv.is_infinite())
+                {
+                    invalid = true;
+                }
+            }
+            if !is_compare {
+                results[i] = self.v_float_bits(r, sew);
+            }
+        }
+        if invalid {
+            self.set_fflags(FF_NV);
+        }
+        if div_zero {
+            self.set_fflags(FF_DZ);
+        }
+        if is_compare {
+            self.v_write_mask(vd, &mask_bits, vm, vstart, vl);
+        } else {
+            self.v_write_elems(vd, sew_bytes, &results, vm, vstart, vl);
+        }
+        Ok(())
+    }
+
+    /// FP conversions (funct6 010010): vfcvt / vfwcvt / vfncvt.
+    /// `vs1` selects the conversion (assembler-verified).
+    #[allow(clippy::too_many_arguments)]
+    fn v_fcvt(
+        &mut self,
+        funct3: u32,
+        vm: bool,
+        vd: usize,
+        vs1: usize,
+        vs2: usize,
+        sew: u64,
+        vl: u64,
+        vstart: u64,
+        raw: u32,
+    ) -> Result<(), Trap> {
+        if funct3 != 1 {
+            return Err(self.illegal(raw));
+        }
+        // (source width in bits, dest width in bits, kind)
+        // kind: 0 = f->x, 1 = x->f, 2 = f->f.
+        let (src_bits, dst_bits, kind, signed, rm) = match vs1 {
+            0 => (sew, sew, 0, false, 7),
+            1 => (sew, sew, 0, true, 7),
+            2 => (sew, sew, 1, false, 7),
+            3 => (sew, sew, 1, true, 7),
+            6 => (sew, sew, 0, false, 1),
+            7 => (sew, sew, 0, true, 1),
+            8 => (sew, sew * 2, 0, false, 7),
+            9 => (sew, sew * 2, 0, true, 7),
+            10 => (sew, sew * 2, 1, false, 7),
+            11 => (sew, sew * 2, 1, true, 7),
+            12 => (sew, sew * 2, 2, false, 7),
+            16 => (sew * 2, sew, 0, false, 7),
+            17 => (sew * 2, sew, 0, true, 7),
+            18 => (sew * 2, sew, 1, false, 7),
+            19 => (sew * 2, sew, 1, true, 7),
+            20 => (sew * 2, sew, 2, false, 7),
+            21 => (sew * 2, sew, 2, false, 4), // rod: round to odd
+            _ => return Err(self.illegal(raw)),
+        };
+        if src_bits > 64 || dst_bits > 64 || src_bits < 16 || dst_bits < 16 {
+            return Err(self.illegal(raw));
+        }
+        if kind != 2 && !matches!(src_bits, 16 | 32 | 64) {
+            return Err(self.illegal(raw));
+        }
+        let src_bytes = src_bits / 8;
+        let dst_bytes = dst_bits / 8;
+        let dst_mask = if dst_bits == 64 {
+            u64::MAX
+        } else {
+            (1u64 << dst_bits) - 1
+        };
+        let mut results = vec![0u64; vl.max(1) as usize];
+        let mut invalid = false;
+        for (i, r) in results.iter_mut().enumerate().take(vl as usize) {
+            let src = self.vec.elem(vs2, src_bytes, i as u64);
+            *r = match kind {
+                0 => {
+                    let f = self.v_float_of(src, src_bits);
+                    let (v, inv) = self.v_float_to_int(f, dst_bits as u32, signed, rm);
+                    invalid |= inv;
+                    v & dst_mask
+                }
+                1 => {
+                    let iv = if signed {
+                        crate::decode::sext(src, src_bits as u32) as i64 as f64
+                    } else {
+                        src as f64
+                    };
+                    self.v_float_bits(iv, dst_bits) & dst_mask
+                }
+                _ => {
+                    let f = self.v_float_of(src, src_bits);
+                    if vs1 == 21 {
+                        // Round to odd: convert to the narrow
+                        // format with the LSB forced to 1 when
+                        // the value is inexact.
+                        let narrow = self.v_float_bits(f, dst_bits);
+                        let exact = self.v_float_of(narrow, dst_bits) == f;
+                        if exact {
+                            narrow & dst_mask
+                        } else {
+                            (narrow | 1) & dst_mask
+                        }
+                    } else {
+                        self.v_float_bits(f, dst_bits) & dst_mask
+                    }
+                }
+            };
+        }
+        if invalid {
+            self.set_fflags(FF_NV);
+        }
+        if dst_bits == sew {
+            self.v_write_elems(vd, dst_bytes, &results, vm, vstart, vl);
+        } else {
+            self.v_write_elems_wide(vd, dst_bytes, &results, vm, vstart, vl);
+        }
+        Ok(())
+    }
+
+    /// FP unary ops (funct6 010011): vfclass / vfsqrt /
+    /// vfrsqrt7 / vfrec7, selected by `vs1`.
+    #[allow(clippy::too_many_arguments)]
+    fn v_fp_unary(
+        &mut self,
+        funct3: u32,
+        vm: bool,
+        vd: usize,
+        vs1: usize,
+        vs2: usize,
+        sew: u64,
+        vl: u64,
+        vstart: u64,
+        raw: u32,
+    ) -> Result<(), Trap> {
+        if funct3 != 1 {
+            return Err(self.illegal(raw));
+        }
+        let sew_bytes = sew / 8;
+        let mask = if sew == 64 {
+            u64::MAX
+        } else {
+            (1u64 << sew) - 1
+        };
+        let mut results = vec![0u64; vl.max(1) as usize];
+        let mut invalid = false;
+        let mut div_zero = false;
+        for (i, r) in results.iter_mut().enumerate().take(vl as usize) {
+            let bits = self.vec.elem(vs2, sew_bytes, i as u64) & mask;
+            let f = self.v_float_of(bits, sew);
+            *r = match vs1 {
+                16 => {
+                    // vfclass: 10-bit class mask.
+                    let c: u64 = if f.is_nan() {
+                        if Self::v_is_signaling_nan(bits, sew) {
+                            1 << 8
+                        } else {
+                            1 << 9
+                        }
+                    } else if f.is_infinite() {
+                        if f < 0.0 {
+                            1
+                        } else {
+                            1 << 7
+                        }
+                    } else if f == 0.0 {
+                        if f.is_sign_negative() {
+                            1 << 3
+                        } else {
+                            1 << 4
+                        }
+                    } else {
+                        let min_normal = match sew {
+                            16 => 6.104e-5f64,
+                            32 => 1.17549435e-38f64,
+                            _ => f64::MIN_POSITIVE,
+                        };
+                        let sub = f.abs() < min_normal;
+                        match (f < 0.0, sub) {
+                            (true, true) => 1 << 2,
+                            (true, false) => 1 << 1,
+                            (false, true) => 1 << 5,
+                            (false, false) => 1 << 6,
+                        }
+                    };
+                    c
+                }
+                0 => {
+                    if f < 0.0 {
+                        invalid = true;
+                        self.v_float_bits(f64::NAN, sew)
+                    } else {
+                        self.v_float_bits(f.sqrt(), sew)
+                    }
+                }
+                4 => {
+                    // vfrsqrt7: 1/sqrt(x); negative -> NaN+NV,
+                    // 0 -> +inf+DZ, inf -> 0.
+                    if f < 0.0 {
+                        invalid = true;
+                        self.v_float_bits(f64::NAN, sew)
+                    } else if f == 0.0 {
+                        div_zero = true;
+                        self.v_float_bits(f64::INFINITY, sew)
+                    } else if f.is_infinite() {
+                        self.v_float_bits(0.0, sew)
+                    } else if f.is_nan() {
+                        self.v_float_bits(f64::NAN, sew)
+                    } else {
+                        self.v_float_bits(Self::v_recip_estimate(f, true), sew)
+                    }
+                }
+                5 => {
+                    // vfrec7: 1/x; 0 -> inf+DZ, inf -> 0.
+                    if f == 0.0 {
+                        div_zero = true;
+                        self.v_float_bits(
+                            if f.is_sign_negative() {
+                                f64::NEG_INFINITY
+                            } else {
+                                f64::INFINITY
+                            },
+                            sew,
+                        )
+                    } else if f.is_infinite() {
+                        self.v_float_bits(if f.is_sign_negative() { -0.0 } else { 0.0 }, sew)
+                    } else if f.is_nan() {
+                        self.v_float_bits(f64::NAN, sew)
+                    } else {
+                        self.v_float_bits(Self::v_recip_estimate(f, false), sew)
+                    }
+                }
+                _ => return Err(self.illegal(raw)),
+            };
+        }
+        if invalid {
+            self.set_fflags(FF_NV);
+        }
+        if div_zero {
+            self.set_fflags(FF_DZ);
+        }
+        self.v_write_elems(vd, sew_bytes, &results, vm, vstart, vl);
+        Ok(())
+    }
+
+    /// Widening FP add/sub and multiply-accumulate.
+    #[allow(clippy::too_many_arguments)]
+    fn v_fwop(
+        &mut self,
+        funct6: u32,
+        funct3: u32,
+        vm: bool,
+        vd: usize,
+        vs1: usize,
+        vs2: usize,
+        sew: u64,
+        vl: u64,
+        vstart: u64,
+        raw: u32,
+    ) -> Result<(), Trap> {
+        if sew == 64 {
+            return Err(self.illegal(raw));
+        }
+        let sew_bytes = sew / 8;
+        let wide_bytes = sew_bytes * 2;
+        let wide_bits = sew * 2;
+        let wide_mask = if wide_bits == 64 {
+            u64::MAX
+        } else {
+            (1u64 << wide_bits) - 1
+        };
+        let a: Vec<u64> = (0..vl.max(1))
+            .map(|i| self.vec.elem(vs2, sew_bytes, i))
+            .collect();
+        let b: Vec<u64> = if funct3 == 5 {
+            let sb = match sew {
+                16 => self.f16_of(vs1) as u64,
+                32 => self.f32_of(vs1).to_bits() as u64,
+                _ => self.f64_of(vs1).to_bits(),
+            };
+            vec![sb; vl.max(1) as usize]
+        } else {
+            (0..vl.max(1))
+                .map(|i| self.vec.elem(vs1, sew_bytes, i))
+                .collect()
+        };
+        let mut results = vec![0u64; vl.max(1) as usize];
+        for i in 0..vl as usize {
+            let av = self.v_float_of(a[i], sew);
+            let bv = self.v_float_of(b[i], sew);
+            let r = match funct6 {
+                0b110000 => av + bv,
+                0b110010 => av - bv,
+                0b110100 => {
+                    // vfwadd.wv: vs2 is already wide.
+                    let aw = self.v_float_of(self.vec.elem(vs2, wide_bytes, i as u64), wide_bits);
+                    aw + bv
+                }
+                0b110110 => {
+                    // vfwsub.wv: vs2 is already wide.
+                    let aw = self.v_float_of(self.vec.elem(vs2, wide_bytes, i as u64), wide_bits);
+                    aw - bv
+                }
+                0b111000 => {
+                    // vfwmul: narrow * narrow -> wide.
+                    av * bv
+                }
+                0b111100 => {
+                    let dw = self.v_float_of(self.vec.elem(vd, wide_bytes, i as u64), wide_bits);
+                    av.mul_add(bv, dw)
+                }
+                0b111101 => {
+                    let dw = self.v_float_of(self.vec.elem(vd, wide_bytes, i as u64), wide_bits);
+                    (-av).mul_add(bv, dw)
+                }
+                0b111110 => {
+                    // vfwmsac: vd = vs1*vs2 - vd (wide).
+                    let dw = self.v_float_of(self.vec.elem(vd, wide_bytes, i as u64), wide_bits);
+                    av.mul_add(bv, -dw)
+                }
+                0b111111 => {
+                    // vfwnmsac: vd = -(vs1*vs2) - vd (wide).
+                    let dw = self.v_float_of(self.vec.elem(vd, wide_bytes, i as u64), wide_bits);
+                    (-av).mul_add(bv, -dw)
+                }
+                _ => return Err(self.illegal(raw)),
+            };
+            results[i] = self.v_float_bits(r, wide_bits) & wide_mask;
+        }
+        self.v_write_elems_wide(vd, wide_bytes, &results, vm, vstart, vl);
+        Ok(())
+    }
+
+    /// FP reductions (funct3 1): vfredusum / vfredosum /
+    /// vfredmin / vfredmax (funct6 000001/000011/000101/
+    /// 000111) and vfwredusum / vfwredosum (110001/110011).
+    #[allow(clippy::too_many_arguments)]
+    fn v_fred(
+        &mut self,
+        funct6: u32,
+        vm: bool,
+        vd: usize,
+        vs1: usize,
+        vs2: usize,
+        sew: u64,
+        vl: u64,
+        vstart: u64,
+        raw: u32,
+    ) -> Result<(), Trap> {
+        let sew_bytes = sew / 8;
+        let wide = matches!(funct6, 0b110001 | 0b110011);
+        if wide && sew == 64 {
+            return Err(self.illegal(raw));
+        }
+        let (dst_bytes, dst_bits) = if wide {
+            (sew_bytes * 2, sew * 2)
+        } else {
+            (sew_bytes, sew)
+        };
+        let dst_mask = if dst_bits == 64 {
+            u64::MAX
+        } else {
+            (1u64 << dst_bits) - 1
+        };
+        let mut acc = self.v_float_of(self.vec.elem(vs1, dst_bytes, 0), dst_bits);
+        for i in vstart..vl {
+            if !self.v_active(vm, i) {
+                continue;
+            }
+            let e = self.v_float_of(self.vec.elem(vs2, sew_bytes, i), sew);
+            acc = match funct6 {
+                0b000001 | 0b110001 => acc + e,
+                0b000011 | 0b110011 => acc + e,
+                0b000101 => v_fmin(acc, e),
+                _ => v_fmax(acc, e),
+            };
+        }
+        self.vec.set_elem(
+            vd,
+            dst_bytes,
+            0,
+            self.v_float_bits(acc, dst_bits) & dst_mask,
+        );
+        self.vec.vstart = 0;
+        Ok(())
+    }
+}
+
+/// fmin with the spec's NaN and signed-zero rules (the scalar
+/// FP code has the same helpers for f32/f64; this one works on
+/// f64 values, which is what the vector FP path uses).
+fn v_fmin(a: f64, b: f64) -> f64 {
+    if a.is_nan() {
+        return b;
+    }
+    if b.is_nan() {
+        return a;
+    }
+    if a == b {
+        if a == 0.0 && (a.is_sign_negative() || b.is_sign_negative()) {
+            -0.0
+        } else {
+            a
+        }
+    } else if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+/// fmax with the spec's NaN and signed-zero rules.
+fn v_fmax(a: f64, b: f64) -> f64 {
+    if a.is_nan() {
+        return b;
+    }
+    if b.is_nan() {
+        return a;
+    }
+    if a == b {
+        if a == 0.0 && (!a.is_sign_negative() || !b.is_sign_negative()) {
+            0.0
+        } else {
+            a
+        }
+    } else if a > b {
+        a
+    } else {
+        b
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::csr::{
-        CSR_FCSR, CSR_FRM, CSR_MCAUSE, CSR_MEDELEG, CSR_MEPC, CSR_MIDELEG, CSR_MIE, CSR_MISA,
-        CSR_MSTATUS, CSR_MTVAL, CSR_MTVEC, CSR_SATP, CSR_SCAUSE, CSR_SEPC, CSR_SSTATUS, CSR_STVAL,
-        CSR_STVEC, MSTATUS_FS_MASK, MSTATUS_MIE, MSTATUS_MPIE, MSTATUS_MPP_MASK, MSTATUS_MPP_SHIFT,
-        MSTATUS_SIE, MSTATUS_SPIE, MSTATUS_SPP_SHIFT,
+        CSR_FCSR, CSR_FRM, CSR_HEDELEG, CSR_HGATP, CSR_HIDELEG, CSR_HSTATUS, CSR_HTVAL, CSR_MCAUSE,
+        CSR_MEDELEG, CSR_MEPC, CSR_MIDELEG, CSR_MIE, CSR_MISA, CSR_MSTATUS, CSR_MTVAL, CSR_MTVEC,
+        CSR_SATP, CSR_SCAUSE, CSR_SEPC, CSR_SSTATUS, CSR_STVAL, CSR_STVEC, CSR_VSATP, CSR_VSCAUSE,
+        CSR_VSEPC, CSR_VSSTATUS, CSR_VSTIMECMP, CSR_VSTVAL, CSR_VSTVEC, HSTATUS_GVA, HSTATUS_HU,
+        HSTATUS_SPV, HSTATUS_SPVP, MIP_STIP, MIP_VSTIP, MSTATUS_FS_DIRTY, MSTATUS_FS_MASK,
+        MSTATUS_MIE, MSTATUS_MPIE, MSTATUS_MPP_MASK, MSTATUS_MPP_SHIFT, MSTATUS_MPRV, MSTATUS_MPV,
+        MSTATUS_SIE, MSTATUS_SPIE, MSTATUS_SPP_SHIFT, MSTATUS_SUM, MSTATUS_TSR, MSTATUS_TVM,
+        MSTATUS_VS_DIRTY, MSTATUS_VS_MASK,
     };
-    use crate::mmu::{FlatMemory, Perms, Sv39Memory};
+    use crate::mmu::{FlatMemory, Perms, Sv39Memory, Watchpoint, WatchpointHit, WatchpointKind};
 
     fn enc_i(imm: i32, rs1: u32, funct3: u32, rd: u32, opcode: u32) -> u32 {
         (((imm as u32) & 0xfff) << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | opcode
@@ -2398,16 +6621,26 @@ mod tests {
         assert!(mem.write_bytes(0x1000, &bytes));
         let mut cpu = Cpu::new(mem);
         cpu.pc = 0x1000;
+        // The harness enables FP (FS=Dirty): the FP execution
+        // tests exercise FP, not FS gating — the reset value of
+        // mstatus has FS=Off, and FP instructions trap when FS
+        // is Off (see fs_off_traps_fp_instructions). A test that
+        // wants FS off must clear it explicitly.
+        cpu.csrs
+            .write(CSR_MSTATUS, cpu.csrs.raw(CSR_MSTATUS) | MSTATUS_FS_DIRTY);
         cpu
     }
 
     /// A CPU with raw `bytes` loaded at 0x1000, pc = 0x1000.
-    /// For mixed 16/32-bit (compressed) programs.
+    /// For mixed 16/32-bit (compressed) programs. FP is enabled
+    /// (FS=Dirty), like `cpu_with` — see the note there.
     fn cpu_with_bytes(bytes: &[u8]) -> Cpu<FlatMemory> {
         let mut mem = FlatMemory::new(0x1000, 0x10000);
         assert!(mem.write_bytes(0x1000, bytes));
         let mut cpu = Cpu::new(mem);
         cpu.pc = 0x1000;
+        cpu.csrs
+            .write(CSR_MSTATUS, cpu.csrs.raw(CSR_MSTATUS) | MSTATUS_FS_DIRTY);
         cpu
     }
 
@@ -2652,27 +6885,25 @@ mod tests {
     // ------------------------------------------------------------------
 
     #[test]
-    fn block_retires_up_to_32_in_one_step() {
-        // 40 addi then a `jal x0, 0` (self-loop, 0x0000006f): the
-        // jal's target is itself, not the fall-through, so it ends
-        // a block after retiring — the loop never runs off the end
-        // of the loaded code into zero-filled memory.
+    fn chain_retires_up_to_128_in_one_step() {
+        // Stage 6: 40 addi then a `jal x0, 0` (self-loop,
+        // 0x0000006f). Chaining follows the jal to its own
+        // block, so one step retires up to CHAIN_MAX (128)
+        // instead of one 32-instruction block: 40 addi, then
+        // the jal 88 times.
         let mut code = vec![0x0010_8093u32; 40];
         code.push(0x0000_006f);
         let mut cpu = cpu_with(&code);
         cpu.block_enabled = true;
         assert_eq!(cpu.step(), StepOutcome::Ran);
-        assert_eq!(cpu.retired_this_step, 32);
-        assert_eq!(cpu.pc, 0x1000 + 32 * 4);
-        assert_eq!(cpu.instret, 32);
-        assert_eq!(cpu.cycles, 32);
-        assert_eq!(cpu.reg(1), 32);
-        assert_eq!(cpu.step(), StepOutcome::Ran);
-        assert_eq!(cpu.retired_this_step, 9);
+        assert_eq!(cpu.retired_this_step, 128);
         assert_eq!(cpu.pc, 0x1000 + 40 * 4);
-        assert_eq!(cpu.instret, 41);
-        assert_eq!(cpu.cycles, 41);
+        assert_eq!(cpu.instret, 128);
+        assert_eq!(cpu.cycles, 128);
         assert_eq!(cpu.reg(1), 40);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.retired_this_step, 128);
+        assert_eq!(cpu.instret, 256);
     }
 
     #[test]
@@ -2702,17 +6933,22 @@ mod tests {
         assert_eq!(cpu.retired_this_step, 3);
         assert_eq!(cpu.pc, 0x1000 + 12);
         assert_eq!(cpu.reg(1), 2);
+        // Stage 6: the next step chains the addi at 0x100c
+        // with the `jal x0, 0` self-loop, up to CHAIN_MAX.
         assert_eq!(cpu.step(), StepOutcome::Ran);
-        assert_eq!(cpu.retired_this_step, 2);
+        assert_eq!(cpu.retired_this_step, 128);
         assert_eq!(cpu.reg(1), 3);
+        assert_eq!(cpu.pc, 0x1010);
+        assert_eq!(cpu.instret, 131);
     }
 
     #[test]
-    fn block_stops_at_branch_not_fall_through() {
-        // addi at 0x1000, beq +8 at 0x1004 (taken, target 0x100c),
-        // addi at 0x1008 (skipped), addi at 0x100c. The branch
-        // retires but its target is not the fall-through, so the
-        // block ends after 2.
+    fn chain_follows_branch_to_next_block() {
+        // Stage 6: addi at 0x1000, beq +8 at 0x1004 (taken,
+        // target 0x100c), addi at 0x1008 (skipped), addi at
+        // 0x100c, jal self-loop at 0x1010. Chaining follows
+        // the branch to the successor block and then the jal
+        // to its own block, up to CHAIN_MAX in one step.
         let mut cpu = cpu_with(&[
             0x0010_8093,
             0x0000_0463,
@@ -2722,13 +6958,177 @@ mod tests {
         ]);
         cpu.block_enabled = true;
         assert_eq!(cpu.step(), StepOutcome::Ran);
-        assert_eq!(cpu.retired_this_step, 2);
-        assert_eq!(cpu.pc, 0x100c);
-        assert_eq!(cpu.reg(1), 1);
-        assert_eq!(cpu.step(), StepOutcome::Ran);
-        assert_eq!(cpu.retired_this_step, 2);
-        assert_eq!(cpu.reg(1), 2);
+        assert_eq!(cpu.retired_this_step, 128);
         assert_eq!(cpu.pc, 0x1010);
+        assert_eq!(cpu.reg(1), 2);
+        assert_eq!(cpu.instret, 128);
+    }
+
+    #[test]
+    fn chain_branch_then_terminator() {
+        // Stage 6: a branch to a successor block that ends
+        // with a CSR write (a terminator) — chaining stops
+        // there and returns to `step()`, in one step: addi,
+        // beq, addi (target), csrrw = 4 retired.
+        let mut cpu = cpu_with(&[
+            0x0010_8093,
+            0x0000_0463,
+            0x0010_8093,
+            0x0010_8093,
+            0x3400_1073,
+        ]);
+        cpu.block_enabled = true;
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.retired_this_step, 4);
+        assert_eq!(cpu.pc, 0x1014);
+        assert_eq!(cpu.reg(1), 2);
+    }
+
+    #[test]
+    fn watchpoint_stops_block_chain_after_triggering_store() {
+        // Stage 7: addi x10, x0, 42; lui x11, 2 (x11 = 0x2000);
+        // sd x10, 0(x11); addi x12, x0, 1. With a write
+        // watchpoint on [0x2000, 0x2008), the chained step
+        // retires only the first three instructions: the store
+        // completes (42 lands at 0x2000) and the chain stops
+        // with pc on the next instruction — the addi x12 does
+        // not run in this step.
+        let mut cpu = cpu_with(&[
+            enc_i(42, 0, 0, 10, 0x13),
+            enc_u(2, 11, 0x37),
+            0x00a5_b023,
+            enc_i(1, 0, 0, 12, 0x13),
+        ]);
+        cpu.block_enabled = true;
+        cpu.bus.set_watchpoints(&[Watchpoint {
+            addr: 0x2000,
+            len: 8,
+            kind: WatchpointKind::Write,
+        }]);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.retired_this_step, 3);
+        assert_eq!(cpu.pc, 0x100c);
+        assert_eq!(cpu.reg(12), 0);
+        assert_eq!(
+            cpu.bus.watch_hit(),
+            Some(WatchpointHit {
+                addr: 0x2000,
+                kind: WatchpointKind::Write
+            })
+        );
+        assert_eq!(cpu.bus.read_u64(0x2000), Ok(42));
+        // The next step clears the stale hit and runs the
+        // remaining addi (no new access to the watched range).
+        // Single-stepped: the program has no terminator after
+        // it, so a chained step would run on into zero-filled
+        // memory and trap on the illegal instruction there.
+        cpu.block_enabled = false;
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.retired_this_step, 1);
+        assert_eq!(cpu.reg(12), 1);
+        assert_eq!(cpu.bus.watch_hit(), None);
+    }
+
+    #[test]
+    fn chain_fall_through_across_block_boundary() {
+        // Stage 6: 40 fall-through addi ending in a CSR
+        // write — chaining crosses the 32-instruction block
+        // boundary in one step (41 retired), proving a block
+        // is not a step boundary any more.
+        let mut code = vec![0x0010_8093u32; 40];
+        code.push(0x3400_1073);
+        let mut cpu = cpu_with(&code);
+        cpu.block_enabled = true;
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.retired_this_step, 41);
+        assert_eq!(cpu.pc, 0x1000 + 41 * 4);
+        assert_eq!(cpu.reg(1), 40);
+        assert_eq!(cpu.instret, 41);
+    }
+
+    #[test]
+    fn chain_stops_at_block_boundary_on_pending_interrupt() {
+        // Stage 6: MTIP pending and enabled in `mie`, but
+        // not takeable (M-mode, MIE clear in mstatus) — the
+        // step still runs, but chaining stops at the first
+        // block boundary (32 retired) instead of running to
+        // CHAIN_MAX, so the interrupt is at most one block
+        // late. The outcome is Ran, not Interrupt.
+        let mut code = vec![0x0010_8093u32; 40];
+        code.push(0x0000_006f);
+        let mut cpu = cpu_with(&code);
+        cpu.block_enabled = true;
+        cpu.csrs.raw_write(CSR_MIE, MIP_MTIP);
+        cpu.set_interrupt_pending(MIP_MTIP, true);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.retired_this_step, 32);
+        assert_eq!(cpu.pc, 0x1000 + 32 * 4);
+        // Next step: the 8-addi + jal block (9 retired),
+        // then chaining stops again at the block boundary
+        // instead of following the jal self-loop.
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.retired_this_step, 9);
+        // Then one jal at a time, one block per step.
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.retired_this_step, 1);
+    }
+
+    #[test]
+    fn chain_single_step_after_chain() {
+        // Stage 6: single-stepping still means one
+        // instruction, even after a chained step. The
+        // chained step stops at the CSR write (3 retired);
+        // the single step then retires exactly one addi.
+        let mut cpu = cpu_with(&[
+            0x0010_8093,
+            0x0010_8093,
+            0x3400_1073,
+            0x0010_8093,
+            0x0010_8093,
+        ]);
+        cpu.block_enabled = true;
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.retired_this_step, 3);
+        assert_eq!(cpu.reg(1), 2);
+        cpu.block_enabled = false;
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.retired_this_step, 1);
+        assert_eq!(cpu.reg(1), 3);
+        assert_eq!(cpu.pc, 0x1010);
+    }
+
+    #[test]
+    fn chain_code_write_invalidates_block() {
+        // Stage 6: the block at 0x1020 (`addi x1, x1, 1`;
+        // `csrrw`) is executed once (x1 = 1), then code at
+        // 0x1028 builds the word `addi x1, x1, 2` in x5 and
+        // stores it over 0x1020, then jumps back there. The
+        // second execution must run the NEW instruction
+        // (x1 = 1 + 2 = 3), not a stale cached block (which
+        // would give x1 = 2).
+        let mut code = vec![0u32; 17];
+        code[0] = enc_j(32, 0); // jal x0, +32 -> 0x1020
+        code[8] = 0x0010_8093; // 0x1020: addi x1, x1, 1 (0x1004..0x101c is unused padding)
+        code[9] = 0x3400_1073; // 0x1024: csrrw x0, mscratch, x0
+        code[10] = enc_u(0x00208, 5, 0x37); // 0x1028: lui x5, 0x00208
+        code[11] = enc_i(0x093, 5, 0, 5, 0x13); // addi x5, x5, 0x93
+        code[12] = enc_u(1, 6, 0x37); // 0x1030: lui x6, 1 (0x1000)
+        code[13] = enc_i(0x20, 6, 0, 6, 0x13); // addi x6, x6, 0x20
+        code[14] = enc_s(0, 5, 6, 2); // 0x1038: sw x5, 0(x6)
+        code[15] = enc_j(-28, 0); // 0x103c: jal x0, -28 -> 0x1020
+        code[16] = 0x3400_1073; // 0x1040: csrrw (terminator, unused)
+        let mut cpu = cpu_with(&code);
+        cpu.block_enabled = true;
+        // Step 1: jal to 0x1020, addi x1,1, csrrw — 3 retired.
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.retired_this_step, 3);
+        assert_eq!(cpu.reg(1), 1);
+        // Step 2 starts at 0x1028 (after the csrrw): build the
+        // new instruction word, store it over 0x1020, jump
+        // back, and execute the NEW addi (+2) + csrrw.
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.retired_this_step, 8);
+        assert_eq!(cpu.reg(1), 3);
     }
 
     #[test]
@@ -2983,26 +7383,27 @@ mod tests {
 
     #[test]
     fn illegal_instruction_traps() {
-        // fmv.d.x f1, x2 (funct7 0x79) does not exist — permanently
-        // illegal. (FLD used to be the example here; D landed in
-        // Round 4b.)
-        let fmvdx = enc_fp(0x79, 0, 2, 0, 1);
-        let mut cpu = cpu_with(&[fmvdx]);
+        // funct7 0x79 with rs2=2 is reserved — permanently
+        // illegal. (fmv.d.x f1, x2, rs2=0, used to be the example
+        // here; it turned out to be a real D instruction, so the
+        // reserved rs2=2 form is the stand-in now — Stage 2.)
+        let bad_fp = enc_fp(0x79, 2, 2, 0, 1);
+        let mut cpu = cpu_with(&[bad_fp]);
         assert_eq!(
             cpu.step(),
-            StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, fmvdx as u64))
+            StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, bad_fp as u64))
         );
         // Round 6a: the trap is taken — mepc is the faulting
         // instruction, pc is the handler (mtvec, 0 by default).
         assert_eq!(cpu.csrs.raw(CSR_MEPC), 0x1000);
         assert_eq!(cpu.csrs.raw(CSR_MCAUSE), 2);
-        assert_eq!(cpu.csrs.raw(CSR_MTVAL), fmvdx as u64);
+        assert_eq!(cpu.csrs.raw(CSR_MTVAL), bad_fp as u64);
         assert_eq!(cpu.pc, 0);
         // run() stops on the trap
-        let mut cpu = cpu_with(&[fmvdx]);
+        let mut cpu = cpu_with(&[bad_fp]);
         assert_eq!(
             cpu.run(10),
-            RunOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, fmvdx as u64))
+            RunOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, bad_fp as u64))
         );
     }
 
@@ -3104,7 +7505,10 @@ mod tests {
         let mut cpu = cpu_with(&[enc_i(0xc00, 2, 1, 1, 0x73)]);
         assert_eq!(
             cpu.step(),
-            StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, 0xc00))
+            StepOutcome::Trapped(Trap::new(
+                TrapKind::IllegalInstruction,
+                enc_i(0xc00, 2, 1, 1, 0x73) as u64
+            ))
         );
         let mut cpu = cpu_with(&[enc_i(0xc00, 0, 2, 1, 0x73)]);
         cpu.cycles = 40; // step() increments first, so the read sees 41
@@ -3121,20 +7525,29 @@ mod tests {
         cpu.set_reg(2, 1);
         assert_eq!(
             cpu.step(),
-            StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, 0xc00))
+            StepOutcome::Trapped(Trap::new(
+                TrapKind::IllegalInstruction,
+                enc_i(0xc00, 2, 2, 1, 0x73) as u64
+            ))
         );
         // csrrc x1, cycle, x2 faults too.
         let mut cpu = cpu_with(&[enc_i(0xc00, 2, 3, 1, 0x73)]);
         cpu.set_reg(2, 1);
         assert_eq!(
             cpu.step(),
-            StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, 0xc00))
+            StepOutcome::Trapped(Trap::new(
+                TrapKind::IllegalInstruction,
+                enc_i(0xc00, 2, 3, 1, 0x73) as u64
+            ))
         );
         // csrrsi x1, cycle, 1 (immediate form, nonzero) faults.
         let mut cpu = cpu_with(&[enc_i(0xc00, 1, 6, 1, 0x73)]);
         assert_eq!(
             cpu.step(),
-            StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, 0xc00))
+            StepOutcome::Trapped(Trap::new(
+                TrapKind::IllegalInstruction,
+                enc_i(0xc00, 1, 6, 1, 0x73) as u64
+            ))
         );
         // csrrs x1, cycle, x0 (zero source) is a pure read: fine.
         let mut cpu = cpu_with(&[enc_i(0xc00, 0, 2, 1, 0x73)]);
@@ -3146,7 +7559,10 @@ mod tests {
         let mut cpu = cpu_with(&[enc_i(0xf14, 2, 1, 1, 0x73)]);
         assert_eq!(
             cpu.step(),
-            StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, 0xf14))
+            StepOutcome::Trapped(Trap::new(
+                TrapKind::IllegalInstruction,
+                enc_i(0xf14, 2, 1, 1, 0x73) as u64
+            ))
         );
         // ...but csrrs mhartid, x0 still reads fine.
         let mut cpu = cpu_with(&[enc_i(0xf14, 0, 2, 1, 0x73)]);
@@ -3155,18 +7571,121 @@ mod tests {
     }
 
     #[test]
+    fn counter_enable_gating() {
+        // Zihpm / Sscounterenw (Stage 6): csrrs x1, cycle, x0.
+        // U-mode with scounteren clear faults, even though
+        // mcounteren resets to all-ones.
+        let mut cpu = cpu_with(&[enc_i(0xc00, 0, 2, 1, 0x73)]);
+        cpu.privilege = PrivilegeMode::User;
+        assert_eq!(
+            cpu.step(),
+            StepOutcome::Trapped(Trap::new(
+                TrapKind::IllegalInstruction,
+                enc_i(0xc00, 0, 2, 1, 0x73) as u64
+            ))
+        );
+        // Enabling the CY bit in scounteren (S-mode, plain
+        // storage — Sscounterenw) lets the U-mode read through.
+        let mut cpu = cpu_with(&[enc_i(0xc00, 0, 2, 1, 0x73)]);
+        cpu.privilege = PrivilegeMode::User;
+        cpu.csrs.write(CSR_SCOUNTEREN, 1);
+        cpu.cycles = 40;
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.reg(1), 41);
+        // S-mode reads work with mcounteren set (the reset
+        // value), and fault when M clears the CY bit.
+        let mut cpu = cpu_with(&[enc_i(0xc00, 0, 2, 1, 0x73)]);
+        cpu.privilege = PrivilegeMode::Supervisor;
+        cpu.cycles = 40;
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.reg(1), 41);
+        let mut cpu = cpu_with(&[enc_i(0xc00, 0, 2, 1, 0x73)]);
+        cpu.privilege = PrivilegeMode::Supervisor;
+        cpu.csrs.write(CSR_MCOUNTEREN, 0);
+        assert_eq!(
+            cpu.step(),
+            StepOutcome::Trapped(Trap::new(
+                TrapKind::IllegalInstruction,
+                enc_i(0xc00, 0, 2, 1, 0x73) as u64
+            ))
+        );
+        // M-mode is never gated, even with mcounteren clear.
+        let mut cpu = cpu_with(&[enc_i(0xc00, 0, 2, 1, 0x73)]);
+        cpu.csrs.write(CSR_MCOUNTEREN, 0);
+        cpu.cycles = 40;
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.reg(1), 41);
+    }
+
+    #[test]
     fn csr_privilege_check() {
         // U-mode may not touch mstatus (0x300 needs M).
+        // mtval is the faulting instruction word, not the CSR.
         let mut cpu = cpu_with(&[enc_i(0x300, 0, 2, 1, 0x73)]);
         cpu.privilege = PrivilegeMode::User;
         assert_eq!(
             cpu.step(),
-            StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, 0x300))
+            StepOutcome::Trapped(Trap::new(
+                TrapKind::IllegalInstruction,
+                enc_i(0x300, 0, 2, 1, 0x73) as u64
+            ))
         );
         // ...but may read fflags (0x001, U-level).
         let mut cpu = cpu_with(&[enc_i(0x001, 0, 2, 1, 0x73)]);
         cpu.privilege = PrivilegeMode::User;
         assert_eq!(cpu.step(), StepOutcome::Ran);
+    }
+
+    #[test]
+    fn pmp_odd_cfg_csr_traps_illegal() {
+        // (Stage 8) On RV64, pmpcfg1 (0x3A1) does not exist:
+        // entries 8-15 live in pmpcfg2. Any access traps.
+        let word = enc_i(0x3a1, 0, 2, 1, 0x73);
+        let mut cpu = cpu_with(&[word]);
+        assert_eq!(
+            cpu.step(),
+            StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, word as u64))
+        );
+        // pmpcfg2 (0x3A2) is real: the same access runs.
+        let word = enc_i(0x3a2, 0, 2, 1, 0x73);
+        let mut cpu = cpu_with(&[word]);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        // S-mode may not touch pmpcfg0 at all (M-level CSR).
+        let word = enc_i(0x3a0, 0, 2, 1, 0x73);
+        let mut cpu = cpu_with(&[word]);
+        cpu.privilege = PrivilegeMode::Supervisor;
+        assert_eq!(
+            cpu.step(),
+            StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, word as u64))
+        );
+    }
+
+    #[test]
+    fn pmp_s_mode_load_faults_without_grant() {
+        // (Stage 8) End to end: M-mode configures a PMP entry
+        // that covers the code page (0x1000) but not the data
+        // page (0x2000); the S-mode load then faults with a
+        // load access fault, mtval = the faulting VA.
+        let mut cpu = cpu_sv39(&[enc_u(0x40000, 10, 0x37), enc_i(0, 10, 3, 1, 0x03)]);
+        // NAPOT 4 KiB RWX at 0x1000: pmpaddr = (0x1000>>2)|0x1ff.
+        cpu.csrs.write(crate::csr::CSR_PMPCFG0, 0x1f);
+        cpu.csrs.write(crate::csr::CSR_PMPADDR0, 0x5ff);
+        assert_eq!(
+            cpu.run(2),
+            RunOutcome::Trapped(Trap::new(TrapKind::LoadAccessFault, 0x4000_0000))
+        );
+        assert_eq!(cpu.csrs.raw(CSR_MEPC), 0x1004);
+    }
+
+    #[test]
+    fn pmp_firmware_grant_lets_s_mode_run() {
+        // (Stage 8) The firmware grant (one unlocked NAPOT
+        // RWX entry over all memory) makes the same program
+        // run to completion in S-mode.
+        let mut cpu = cpu_sv39(&[enc_u(0x40000, 10, 0x37), enc_i(0, 10, 3, 1, 0x03)]);
+        cpu.csrs.apply_firmware_pmp();
+        assert_eq!(cpu.run(2), RunOutcome::Completed);
+        assert_eq!(cpu.reg(1), 0x1234_5678_9abc_def0);
     }
 
     #[test]
@@ -3530,6 +8049,115 @@ mod tests {
         assert_eq!(cpu.reservation, None);
     }
 
+    #[test]
+    fn amo_ops_bh_sign_extend() {
+        // Zabha: B/H AMOs operate on 8/16 bits and sign-extend
+        // the old value into rd; the operand's upper bits are
+        // ignored.
+        let code = [
+            enc_u(0x2, 10, 0x37),         // lui x10, 0x2 -> 0x2000
+            enc_i(1, 0, 0, 2, 0x13),      // addi x2, x0, 1
+            enc_amo(0, 0, 2, 10, 0, 1),   // amoadd.b x1, x2, (x10)
+            enc_i(0x7f, 0, 0, 4, 0x13),   // addi x4, x0, 0x7f
+            enc_amo(1, 0, 4, 10, 0, 3),   // amoswap.b x3, x4, (x10)
+            enc_i(0x10, 10, 0, 11, 0x13), // addi x11, x10, 0x10 -> 0x2010
+            enc_amo(0, 0, 2, 11, 1, 5),   // amoadd.h x5, x2, (x11)
+        ];
+        let mut cpu = cpu_with(&code);
+        cpu.bus.write_bytes(0x2000, &[0x80]); // byte -128
+        cpu.bus.write_bytes(0x2010, &0x8000u16.to_le_bytes());
+        assert_eq!(cpu.run(7), RunOutcome::Completed);
+        // amoadd.b: rd = sext8(0x80) (mem was 0x81 after the add,
+        // before the swap below — the rd values are the record).
+        assert_eq!(cpu.reg(1), 0xffff_ffff_ffff_ff80);
+        // amoswap.b: rd = sext8(0x81), mem byte ends at 0x7f.
+        assert_eq!(cpu.reg(3), 0xffff_ffff_ffff_ff81);
+        assert_eq!(cpu.bus.read_u8(0x2000), Ok(0x7f));
+        // amoadd.h: rd = sext16(0x8000), mem half = 0x8001.
+        assert_eq!(cpu.reg(5), 0xffff_ffff_ffff_8000);
+        assert_eq!(cpu.bus.read_u16(0x2010), Ok(0x8001));
+    }
+
+    #[test]
+    fn amocas_wd_success_and_failure() {
+        // Zacas: rd is the compare value (in) and the old value
+        // (out); rs2 is the swap value. A match stores, a miss
+        // leaves memory alone but still returns the old value.
+        let code = [
+            enc_u(0x2, 10, 0x37),         // lui x10, 0x2 -> 0x2000
+            enc_i(42, 0, 0, 5, 0x13),     // addi x5, x0, 42 (compare)
+            enc_i(99, 0, 0, 4, 0x13),     // addi x4, x0, 99 (swap)
+            enc_amo(5, 0, 4, 10, 3, 5),   // amocas.d x5, x4, (x10)
+            enc_amo(5, 0, 4, 10, 3, 5),   // amocas.d again: x5 is 42, mem is 99
+            enc_u(0x80000, 6, 0x37),      // lui x6, 0x80000 -> 0x8000_0000
+            enc_i(7, 0, 0, 7, 0x13),      // addi x7, x0, 7
+            enc_i(0x10, 10, 0, 11, 0x13), // addi x11, x10, 0x10 -> 0x2010
+            enc_amo(5, 0, 7, 11, 2, 6),   // amocas.w x6, x7, (x11)
+        ];
+        let mut cpu = cpu_with(&code);
+        cpu.bus.write_bytes(0x2000, &42u64.to_le_bytes());
+        cpu.bus.write_bytes(0x2010, &0x8000_0000u32.to_le_bytes());
+        assert_eq!(cpu.run(9), RunOutcome::Completed);
+        // First amocas.d matched: mem = 99, rd = old 42.
+        // Second amocas.d missed (compare 42, mem 99): mem
+        // stays 99, rd = old 99.
+        assert_eq!(cpu.reg(5), 99);
+        assert_eq!(cpu.bus.read_u64(0x2000), Ok(99));
+        // amocas.w matched: mem = 7, rd = sext(0x8000_0000).
+        assert_eq!(cpu.reg(6), 0xffff_ffff_8000_0000);
+        assert_eq!(cpu.bus.read_u32(0x2010), Ok(7));
+    }
+
+    #[test]
+    fn amocas_q_pair_and_odd_reg_illegal() {
+        // Zacas Q: register pairs (rd/rd+1 compare+result,
+        // rs2/rs2+1 swap), 16-byte aligned. Odd registers are
+        // reserved encodings and trap as illegal.
+        let code = [
+            enc_u(0x2, 10, 0x37),       // lui x10, 0x2 -> 0x2000
+            enc_amo(5, 0, 4, 10, 4, 2), // amocas.q x2, x4, (x10)
+        ];
+        let mut cpu = cpu_with(&code);
+        cpu.bus
+            .write_bytes(0x2000, &0x1111_2222_3333_4444u64.to_le_bytes());
+        cpu.bus
+            .write_bytes(0x2008, &0x5555_6666_7777_8888u64.to_le_bytes());
+        cpu.set_reg(2, 0x1111_2222_3333_4444); // compare lo
+        cpu.set_reg(3, 0x5555_6666_7777_8888); // compare hi
+        cpu.set_reg(4, 0xaaaa_bbbb_cccc_dddd); // swap lo
+        cpu.set_reg(5, 0xeeee_ffff_0000_1111); // swap hi
+        assert_eq!(cpu.run(2), RunOutcome::Completed);
+        assert_eq!(cpu.bus.read_u64(0x2000), Ok(0xaaaa_bbbb_cccc_dddd));
+        assert_eq!(cpu.bus.read_u64(0x2008), Ok(0xeeee_ffff_0000_1111));
+        assert_eq!(cpu.reg(2), 0x1111_2222_3333_4444); // old lo
+        assert_eq!(cpu.reg(3), 0x5555_6666_7777_8888); // old hi
+                                                       // Odd rd (3) is reserved: illegal instruction.
+        let raw = enc_amo(5, 0, 4, 10, 4, 3);
+        let mut cpu = cpu_with(&[raw]);
+        assert_eq!(
+            cpu.step(),
+            StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, raw as u64))
+        );
+        // Odd rs2 (5) is reserved too.
+        let raw = enc_amo(5, 0, 5, 10, 4, 2);
+        let mut cpu = cpu_with(&[raw]);
+        assert_eq!(
+            cpu.step(),
+            StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, raw as u64))
+        );
+        // Q at an 8-byte (not 16-byte) aligned address faults.
+        let code = [
+            enc_u(0x2, 10, 0x37),
+            enc_i(8, 10, 0, 10, 0x13), // addi x10, x10, 8 -> 0x2008
+            enc_amo(5, 0, 4, 10, 4, 2),
+        ];
+        let mut cpu = cpu_with(&code);
+        assert_eq!(
+            cpu.run(3),
+            RunOutcome::Trapped(Trap::new(TrapKind::StoreAddressMisaligned, 0x2008))
+        );
+    }
+
     // ------------------------------------------------------------------
     // Round 3: C extension
     // ------------------------------------------------------------------
@@ -3822,9 +8450,9 @@ mod tests {
     fn misa_reports_mac() {
         let cpu = cpu_with(&[]);
         let misa = cpu.csrs.raw(CSR_MISA);
-        // MXL=2 (64-bit) and A/C/D/F/I/M/S/U bits set.
+        // MXL=2 (64-bit) and A/B/C/D/F/I/M/S/U bits set.
         assert_eq!(misa >> 62, 2);
-        for bit in [0, 2, 3, 5, 8, 12, 18, 20] {
+        for bit in [0, 1, 2, 3, 5, 8, 12, 18, 20] {
             assert_ne!(misa & (1 << bit), 0, "misa bit {bit} should be set");
         }
     }
@@ -3974,8 +8602,8 @@ mod tests {
     fn f_conversions() {
         // FCVT.W.S, RNE ties-to-even: 2.5 -> 2, 3.5 -> 4, -2.5 -> -2.
         let code = [
-            enc_fp(0x20, 0, 1, 0, 3), // fcvt.w.s x3, f1 (rm=RNE)
-            enc_fp(0x20, 0, 1, 1, 4), // fcvt.w.s x4, f1 (rm=RTZ)
+            enc_fp(0x60, 0, 1, 0, 3), // fcvt.w.s x3, f1 (rm=RNE)
+            enc_fp(0x60, 0, 1, 1, 4), // fcvt.w.s x4, f1 (rm=RTZ)
         ];
         let mut cpu = cpu_with(&code);
         cpu.set_f32(1, 2.5);
@@ -4000,37 +8628,38 @@ mod tests {
         assert_eq!(cpu.reg(3), 3);
         assert_eq!(cpu.reg(4), 2);
         // Overflow / NaN saturate with NV: 1e30 -> i32::MAX, NaN -> i32::MAX.
-        let mut cpu = cpu_with(&[enc_fp(0x20, 0, 1, 0, 3)]);
+        let mut cpu = cpu_with(&[enc_fp(0x60, 0, 1, 0, 3)]);
         cpu.set_f32(1, 1e30);
         assert_eq!(cpu.step(), StepOutcome::Ran);
         assert_eq!(cpu.reg(3), i32::MAX as i64 as u64);
         assert_eq!(fflags(&cpu), 0x10);
-        let mut cpu = cpu_with(&[enc_fp(0x20, 0, 1, 0, 3)]);
+        let mut cpu = cpu_with(&[enc_fp(0x60, 0, 1, 0, 3)]);
         cpu.set_f32(1, f32::NAN);
         assert_eq!(cpu.step(), StepOutcome::Ran);
         assert_eq!(cpu.reg(3), i32::MAX as i64 as u64);
         assert_eq!(fflags(&cpu), 0x10);
-        // FCVT.WU.S -1.0 -> u32::MAX (sign-extended) + NV.
-        let mut cpu = cpu_with(&[enc_fp(0x20, 1, 1, 0, 3)]);
+        // FCVT.WU.S -1.0 -> 0 + NV (unsigned saturation of a
+        // negative input is 0, not u32::MAX — Stage 2).
+        let mut cpu = cpu_with(&[enc_fp(0x60, 1, 1, 0, 3)]);
         cpu.set_f32(1, -1.0);
         assert_eq!(cpu.step(), StepOutcome::Ran);
-        assert_eq!(cpu.reg(3), u64::MAX);
+        assert_eq!(cpu.reg(3), 0);
         assert_eq!(fflags(&cpu), 0x10);
         // FCVT.L.S 2^62 exact; FCVT.LU.S 1e30 -> u64::MAX + NV.
-        let mut cpu = cpu_with(&[enc_fp(0x20, 2, 1, 0, 3)]);
+        let mut cpu = cpu_with(&[enc_fp(0x60, 2, 1, 0, 3)]);
         cpu.set_f32(1, 4611686018427387904.0); // 2^62
         assert_eq!(cpu.step(), StepOutcome::Ran);
         assert_eq!(cpu.reg(3), 1 << 62);
         assert_eq!(fflags(&cpu), 0);
-        let mut cpu = cpu_with(&[enc_fp(0x20, 3, 1, 0, 3)]);
+        let mut cpu = cpu_with(&[enc_fp(0x60, 3, 1, 0, 3)]);
         cpu.set_f32(1, 1e30);
         assert_eq!(cpu.step(), StepOutcome::Ran);
         assert_eq!(cpu.reg(3), u64::MAX);
         assert_eq!(fflags(&cpu), 0x10);
         // Int -> float: 16777217 -> 16777216.0 + NX; -1 exact, no flag.
         let code = [
-            enc_fp(0x60, 0, 1, 0, 3), // fcvt.s.w f3, x1
-            enc_fp(0x60, 3, 2, 0, 4), // fcvt.s.lu f4, x2
+            enc_fp(0x68, 0, 1, 0, 3), // fcvt.s.w f3, x1
+            enc_fp(0x68, 3, 2, 0, 4), // fcvt.s.lu f4, x2
         ];
         let mut cpu = cpu_with(&code);
         cpu.set_reg(1, 16_777_217);
@@ -4039,7 +8668,7 @@ mod tests {
         assert_eq!(cpu.f32_of(3), 16_777_216.0);
         assert_eq!(cpu.f32_of(4), 18446744073709551616.0); // 2^64
         assert_eq!(fflags(&cpu), 0x01);
-        let mut cpu = cpu_with(&[enc_fp(0x60, 0, 1, 0, 3)]);
+        let mut cpu = cpu_with(&[enc_fp(0x68, 0, 1, 0, 3)]);
         cpu.set_reg(1, (-1i64) as u64);
         assert_eq!(cpu.step(), StepOutcome::Ran);
         assert_eq!(cpu.f32_of(3), -1.0);
@@ -4067,18 +8696,45 @@ mod tests {
         assert_eq!(cpu.reg(3), 0);
         assert_eq!(cpu.reg(4), 1);
         assert_eq!(cpu.reg(5), 1);
-        // NaN compares false, no flag; signaling NaN compares false + NV.
+        // NaN compares false. FLE/FLT are signaling (any NaN sets
+        // NV); FEQ is quiet (NV only for a signaling NaN), so a
+        // quiet NaN still sets NV here because FLT/FLE ran too.
         let mut cpu = cpu_with(&code);
         cpu.set_f32(1, f32::NAN);
         cpu.set_f32(2, 1.0);
         assert_eq!(cpu.run(3), RunOutcome::Completed);
         assert_eq!((cpu.reg(3), cpu.reg(4), cpu.reg(5)), (0, 0, 0));
-        assert_eq!(fflags(&cpu), 0);
+        assert_eq!(fflags(&cpu), 0x10);
         let mut cpu = cpu_with(&code);
         cpu.set_f32(1, f32::from_bits(0x7f80_0001)); // sNaN
         cpu.set_f32(2, 1.0);
         assert_eq!(cpu.run(3), RunOutcome::Completed);
         assert_eq!((cpu.reg(3), cpu.reg(4), cpu.reg(5)), (0, 0, 0));
+        assert_eq!(fflags(&cpu), 0x10);
+        // FEQ alone with a quiet NaN sets no flag.
+        let mut cpu = cpu_with(&[enc_fp(0x50, 2, 1, 2, 3)]);
+        cpu.set_f32(1, f32::NAN);
+        cpu.set_f32(2, 1.0);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.reg(3), 0);
+        assert_eq!(fflags(&cpu), 0);
+        // FLEQ/FLTQ (Zfa) are quiet: a quiet NaN sets no flag,
+        // a signaling NaN sets NV.
+        let qcode = [
+            enc_fp(0x50, 2, 1, 4, 3), // fleq x3, f1, f2
+            enc_fp(0x50, 2, 1, 5, 4), // fltq x4, f1, f2
+        ];
+        let mut cpu = cpu_with(&qcode);
+        cpu.set_f32(1, f32::NAN);
+        cpu.set_f32(2, 1.0);
+        assert_eq!(cpu.run(2), RunOutcome::Completed);
+        assert_eq!((cpu.reg(3), cpu.reg(4)), (0, 0));
+        assert_eq!(fflags(&cpu), 0);
+        let mut cpu = cpu_with(&qcode);
+        cpu.set_f32(1, f32::from_bits(0x7f80_0001)); // sNaN
+        cpu.set_f32(2, 1.0);
+        assert_eq!(cpu.run(2), RunOutcome::Completed);
+        assert_eq!((cpu.reg(3), cpu.reg(4)), (0, 0));
         assert_eq!(fflags(&cpu), 0x10);
         // FCLASS.S across all ten classes.
         let cases: [(u32, u64); 10] = [
@@ -4094,9 +8750,9 @@ mod tests {
             (0x7fc0_0000, 1 << 9), // quiet NaN
         ];
         for (bits, want) in cases {
-            // FCLASS.S is funct3 1, rs2 1 (Round 5: the funct3-0
-            // form used here before is a reserved encoding).
-            let mut cpu = cpu_with(&[enc_fp(0x70, 1, 1, 1, 3)]);
+            // FCLASS.S is funct3 1, rs2 0 (Stage 2: rs2 1 here
+            // before was a reserved encoding, not FCLASS).
+            let mut cpu = cpu_with(&[enc_fp(0x70, 0, 1, 1, 3)]);
             cpu.set_f32(1, f32::from_bits(bits));
             assert_eq!(cpu.step(), StepOutcome::Ran);
             assert_eq!(cpu.reg(3), want, "fclass of {bits:#x}");
@@ -4148,8 +8804,10 @@ mod tests {
         cpu.set_f32(1, f32::from_bits(0x7f80_0001)); // sNaN
         cpu.set_f32(2, 1.0);
         assert_eq!(cpu.run(2), RunOutcome::Completed);
-        assert_eq!(cpu.f32_of(3).to_bits(), 0x7fc0_0000);
-        assert_eq!(cpu.f32_of(4).to_bits(), 0x7fc0_0000);
+        // A signaling NaN sets NV but FMIN/FMAX still return the
+        // other operand (Stage 2: the old code gave canonical NaN).
+        assert_eq!(cpu.f32_of(3).to_bits(), 0x3f80_0000);
+        assert_eq!(cpu.f32_of(4).to_bits(), 0x3f80_0000);
         assert_eq!(fflags(&cpu), 0x10);
         // Signed zeros: FMIN(-0, +0) = -0, FMAX(-0, +0) = +0.
         let mut cpu = cpu_with(&code);
@@ -4184,8 +8842,8 @@ mod tests {
         // rm=7 (DYN) takes frm: frm=1 (RTZ) truncates 2.9 -> 2, while
         // rm=0 (RNE) rounds 2.9 -> 3.
         let code = [
-            enc_fp(0x20, 0, 1, 7, 3), // fcvt.w.s x3, f1 (rm=DYN)
-            enc_fp(0x20, 0, 1, 0, 4), // fcvt.w.s x4, f1 (rm=RNE)
+            enc_fp(0x60, 0, 1, 7, 3), // fcvt.w.s x3, f1 (rm=DYN)
+            enc_fp(0x60, 0, 1, 0, 4), // fcvt.w.s x4, f1 (rm=RNE)
         ];
         let mut cpu = cpu_with(&code);
         cpu.set_f32(1, 2.9);
@@ -4260,14 +8918,38 @@ mod tests {
     }
 
     #[test]
-    fn fmvdx_still_traps() {
-        // FMV.D.X (funct7 0x79) does not exist — still illegal.
+    fn fsw_stores_raw_low_bits_of_non_nanboxed_register() {
+        // riscv-tests ldst test 3 (Stage 2 regression): fld
+        // loads a double (not NaN-boxed), and fsw stores its
+        // raw low 32 bits — not the canonical NaN that a value
+        // read (f32_of) would give.
+        let code = [
+            enc_u(0x2, 10, 0x37), // lui x10, 0x2 -> 0x2000
+            enc_fsw(0, 2, 10),    // fsw f2, 0(x10)
+        ];
+        let mut cpu = cpu_with(&code);
+        cpu.set_f64(2, f64::from_bits(0x4000_0000_bf80_0000));
+        assert_eq!(cpu.run(2), RunOutcome::Completed);
+        assert_eq!(cpu.bus.read_u32(0x2000), Ok(0xbf80_0000));
+    }
+
+    #[test]
+    fn fmvdx_moves_bits() {
+        // FMV.D.X (funct7 0x79, rs2 0) exists: it moves the 64
+        // integer bits into the FP register, no conversion.
+        // (Stage 2: the old code rejected it as illegal, which
+        // broke riscv-tests fclass/fcvt/move.)
         let mut cpu = cpu_with(&[enc_fp(0x79, 0, 2, 0, 1)]);
+        cpu.set_reg(2, 0xfff0_0000_0000_0000);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.f64_of(1).to_bits(), 0xfff0_0000_0000_0000);
+        // The reserved rs2=2 form of funct7 0x79 still traps.
+        let mut cpu = cpu_with(&[enc_fp(0x79, 2, 2, 0, 1)]);
         assert_eq!(
             cpu.step(),
             StepOutcome::Trapped(Trap::new(
                 TrapKind::IllegalInstruction,
-                enc_fp(0x79, 0, 2, 0, 1) as u64
+                enc_fp(0x79, 2, 2, 0, 1) as u64
             ))
         );
     }
@@ -4288,17 +8970,17 @@ mod tests {
         // writes mepc/mcause/mtval, saves MPP=M and MPIE=1, clears
         // MIE, and jumps to the handler. The faulting instruction
         // does not retire.
-        let fmvdx = enc_fp(0x79, 0, 2, 0, 1);
-        let mut cpu = cpu_with(&[fmvdx]);
+        let bad_fp = enc_fp(0x79, 2, 2, 0, 1);
+        let mut cpu = cpu_with(&[bad_fp]);
         cpu.csrs.raw_write(CSR_MTVEC, 0x8000);
         cpu.csrs.raw_write(CSR_MSTATUS, MSTATUS_MIE);
         assert_eq!(
             cpu.step(),
-            StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, fmvdx as u64))
+            StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, bad_fp as u64))
         );
         assert_eq!(cpu.csrs.raw(CSR_MEPC), 0x1000);
         assert_eq!(cpu.csrs.raw(CSR_MCAUSE), 2);
-        assert_eq!(cpu.csrs.raw(CSR_MTVAL), fmvdx as u64);
+        assert_eq!(cpu.csrs.raw(CSR_MTVAL), bad_fp as u64);
         assert_eq!(cpu.pc, 0x8000);
         assert_eq!(cpu.privilege, PrivilegeMode::Machine);
         let ms = cpu.csrs.raw(CSR_MSTATUS);
@@ -4312,14 +8994,14 @@ mod tests {
     fn trap_entry_from_s_saves_mpp() {
         // From S-mode with SIE=1: MPP=S, MPIE=old MIE (0 here), and
         // the S bits (SIE/SPIE/SPP) are untouched by an M trap.
-        let fmvdx = enc_fp(0x79, 0, 2, 0, 1);
-        let mut cpu = cpu_with(&[fmvdx]);
+        let bad_fp = enc_fp(0x79, 2, 2, 0, 1);
+        let mut cpu = cpu_with(&[bad_fp]);
         cpu.privilege = PrivilegeMode::Supervisor;
         cpu.csrs.raw_write(CSR_MTVEC, 0x8000);
         cpu.csrs.raw_write(CSR_MSTATUS, MSTATUS_SIE);
         assert_eq!(
             cpu.step(),
-            StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, fmvdx as u64))
+            StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, bad_fp as u64))
         );
         assert_eq!(cpu.privilege, PrivilegeMode::Machine);
         assert_eq!(cpu.pc, 0x8000);
@@ -4332,12 +9014,12 @@ mod tests {
     #[test]
     fn trap_vectored_tvec_only_for_interrupts() {
         // Vectored mtvec (mode 1): exceptions still go to the base...
-        let fmvdx = enc_fp(0x79, 0, 2, 0, 1);
-        let mut cpu = cpu_with(&[fmvdx]);
+        let bad_fp = enc_fp(0x79, 2, 2, 0, 1);
+        let mut cpu = cpu_with(&[bad_fp]);
         cpu.csrs.raw_write(CSR_MTVEC, 0x8000 | 1);
         assert_eq!(
             cpu.step(),
-            StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, fmvdx as u64))
+            StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, bad_fp as u64))
         );
         assert_eq!(cpu.pc, 0x8000);
         // ...but interrupts go to base + 4*cause.
@@ -4419,35 +9101,231 @@ mod tests {
     }
 
     #[test]
+    fn fs_off_traps_fp_instructions() {
+        // Stage 2: FP instructions were never gated on
+        // mstatus.FS, so riscv-tests csr test 13 (fsw with FS
+        // off must not store) stored 0.0 into fsw_data.
+        let mut cpu = cpu_with(&[enc_fp(0x00, 2, 1, 0, 3)]); // fadd.s f3, f1, f2
+        cpu.csrs.raw_write(CSR_MSTATUS, 0); // FS=Off
+        assert_eq!(
+            cpu.step(),
+            StepOutcome::Trapped(Trap::new(
+                TrapKind::IllegalInstruction,
+                enc_fp(0x00, 2, 1, 0, 3) as u64
+            ))
+        );
+        // An FP CSR read with FS off traps too (mtval is the
+        // faulting instruction word).
+        let mut cpu = cpu_with(&[enc_i(0x001, 0, 2, 5, 0x73)]); // csrr t0, fflags
+        cpu.csrs.raw_write(CSR_MSTATUS, 0);
+        assert_eq!(
+            cpu.step(),
+            StepOutcome::Trapped(Trap::new(
+                TrapKind::IllegalInstruction,
+                enc_i(0x001, 0, 2, 5, 0x73) as u64
+            ))
+        );
+    }
+
+    #[test]
+    fn f32_read_of_non_nanboxed_register_is_canonical_nan() {
+        // Stage 2: f32_of returned the raw low 32 bits of a
+        // non-NaN-boxed register; the spec reads the canonical
+        // NaN there (riscv-tests move test 40: fsgnj.s on a
+        // register filled by fmv.d.x with 0x7ffffffe12345678).
+        let mut cpu = cpu_with(&[enc_fp(0x10, 2, 1, 0, 0)]); // fsgnj.s f0, f1, f2
+        cpu.set_f64(1, f64::from_bits(0x7fff_fffe_1234_5678));
+        cpu.set_f64(2, 0.0);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.fregs[0], 0xffff_ffff_7fc0_0000); // boxed canonical NaN
+                                                         // f32_of itself canonicalizes (compare bits: NaN != NaN).
+        let mut cpu = cpu_with(&[0x0000_0013]);
+        cpu.set_f64(1, f64::from_bits(0x7fff_fffe_1234_5678));
+        assert_eq!(cpu.f32_of(1).to_bits(), 0x7fc0_0000);
+        // FMV.X.H still moves the raw low 16 bits (a bit move,
+        // not a value read).
+        let mut cpu = cpu_with(&[enc_fp(0x72, 0, 1, 0, 2)]); // fmv.x.h x2, f1
+        cpu.set_f64(1, f64::from_bits(0x0000_0000_0000_8000));
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.reg(2), 0xffff_ffff_ffff_8000); // sign-extended 0x8000
+    }
+
+    #[test]
+    fn fcvt_unsigned_negative_saturates_to_zero() {
+        // Stage 2: FCVT.WU/LU of a negative value returned the
+        // max (0xffffffff / 0xffffffffffffffff); the spec
+        // saturates unsigned conversions of negatives to 0
+        // (riscv-tests fcvt_w test 12: fcvt.wu.d of -3.0).
+        let mut cpu = cpu_with(&[enc_fp(0x61, 1, 1, 1, 2)]); // fcvt.wu.d x2, f1, rtz
+        cpu.set_f64(1, -3.0);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.reg(2), 0);
+        assert_eq!(fflags(&cpu), FF_NV);
+        // And the .S form.
+        let mut cpu = cpu_with(&[enc_fp(0x60, 1, 1, 1, 2)]); // fcvt.wu.s x2, f1, rtz
+        cpu.set_f32(1, -3.0);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.reg(2), 0);
+        assert_eq!(fflags(&cpu), FF_NV);
+        // FCVT.LU.D of a negative value likewise gives 0.
+        let mut cpu = cpu_with(&[enc_fp(0x61, 3, 1, 1, 2)]); // fcvt.lu.d x2, f1, rtz
+        cpu.set_f64(1, -1.0);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.reg(2), 0);
+        assert_eq!(fflags(&cpu), FF_NV);
+    }
+
+    #[test]
+    fn fmin_fmax_signaling_nan_returns_other_operand() {
+        // Stage 2: FMIN/FMAX with a signaling NaN returned the
+        // canonical NaN; the spec sets NV and returns the other
+        // operand (riscv-tests fmin test 20: fmax(1.0, sNaN)
+        // must give 1.0 with NV set).
+        let snan = f64::from_bits(0x7ff0_0000_0000_0001);
+        let mut cpu = cpu_with(&[enc_fp(0x15, 2, 1, 1, 3)]); // fmax.d f3, f1, f2
+        cpu.set_f64(1, 1.0);
+        cpu.set_f64(2, snan);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.f64_of(3), 1.0);
+        assert_eq!(fflags(&cpu), FF_NV);
+        // The .S form: fmin(-2.0, sNaN) gives -2.0 with NV.
+        let snan_s = f32::from_bits(0x7f80_0001);
+        let mut cpu = cpu_with(&[enc_fp(0x14, 2, 1, 0, 3)]); // fmin.s f3, f1, f2
+        cpu.set_f32(1, -2.0);
+        cpu.set_f32(2, snan_s);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.f32_of(3), -2.0);
+        assert_eq!(fflags(&cpu), FF_NV);
+    }
+
+    #[test]
+    fn fcvtmod_out_of_range_sets_nv() {
+        // Stage 2: FCVTMOD.W.D never set NV for out-of-range
+        // finite values (riscv-tests fcvtmod test 8: 2^31 must
+        // give NV with 0xffffffff80000000).
+        let mut cpu = cpu_with(&[enc_fp(0x61, 8, 1, 1, 2)]); // fcvtmod.w.d x2, f1, rtz
+        cpu.set_f64(1, 2_147_483_648.0);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.reg(2), 0xffff_ffff_8000_0000);
+        assert_eq!(fflags(&cpu), FF_NV);
+        // In-range: -2^31 fits exactly, no NV, no NX.
+        let mut cpu = cpu_with(&[enc_fp(0x61, 8, 1, 1, 2)]);
+        cpu.set_f64(1, -2_147_483_648.0);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.reg(2), 0xffff_ffff_8000_0000);
+        assert_eq!(fflags(&cpu), 0);
+    }
+
+    #[test]
+    fn data_privilege_mprv_uses_mpp() {
+        // Stage 2: MPRV was unimplemented, so an M-mode guest
+        // with MPRV=1/MPP=S accessed data bare.
+        let mut cpu = cpu_with(&[0x0000_0013]); // nop
+        assert_eq!(cpu.data_privilege(), 3);
+        // MPRV=1, MPP=S: data privilege is S.
+        cpu.csrs
+            .raw_write(CSR_MSTATUS, MSTATUS_MPRV | (1 << MSTATUS_MPP_SHIFT));
+        assert_eq!(cpu.data_privilege(), 1);
+        // MPRV=1, MPP=U: data privilege is U.
+        cpu.csrs.raw_write(CSR_MSTATUS, MSTATUS_MPRV);
+        assert_eq!(cpu.data_privilege(), 0);
+        // MPRV=1, MPP=2 (reserved): reads as U, matching mret.
+        cpu.csrs
+            .raw_write(CSR_MSTATUS, MSTATUS_MPRV | (2 << MSTATUS_MPP_SHIFT));
+        assert_eq!(cpu.data_privilege(), 0);
+        // MPRV=1 but in S-mode: MPRV only applies in M-mode.
+        cpu.privilege = PrivilegeMode::Supervisor;
+        cpu.csrs
+            .raw_write(CSR_MSTATUS, MSTATUS_MPRV | (1 << MSTATUS_MPP_SHIFT));
+        assert_eq!(cpu.data_privilege(), 1);
+    }
+
+    #[test]
+    fn tvm_traps_sfence_vma_and_satp_from_s() {
+        // Stage 2: TVM was unenforced, so riscv-tests illegal
+        // test 2 fell through past bad6's sfence.vma and bad7's
+        // satp read instead of trapping.
+        let mut cpu = cpu_with(&[SFENCE_VMA]);
+        cpu.privilege = PrivilegeMode::Supervisor;
+        cpu.csrs.raw_write(CSR_MSTATUS, MSTATUS_TVM);
+        assert_eq!(
+            cpu.step(),
+            StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, SFENCE_VMA as u64))
+        );
+        // TVM=0: sfence.vma runs.
+        let mut cpu = cpu_with(&[SFENCE_VMA]);
+        cpu.privilege = PrivilegeMode::Supervisor;
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        // TVM=1: a satp read from S-mode traps (csrr t0, satp).
+        // mtval is the faulting instruction word.
+        let mut cpu = cpu_with(&[enc_i(0x180, 0, 2, 5, 0x73)]);
+        cpu.privilege = PrivilegeMode::Supervisor;
+        cpu.csrs.raw_write(CSR_MSTATUS, MSTATUS_TVM);
+        assert_eq!(
+            cpu.step(),
+            StepOutcome::Trapped(Trap::new(
+                TrapKind::IllegalInstruction,
+                enc_i(0x180, 0, 2, 5, 0x73) as u64
+            ))
+        );
+        // TVM=1 in M-mode: satp is still accessible.
+        let mut cpu = cpu_with(&[enc_i(0x180, 0, 2, 5, 0x73)]);
+        cpu.csrs.raw_write(CSR_MSTATUS, MSTATUS_TVM);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.reg(5), 0);
+    }
+
+    #[test]
+    fn tsr_traps_sret_from_s() {
+        // Stage 2: TSR was unenforced, so riscv-tests illegal
+        // test 2 fell through past bad8's sret instead of trapping.
+        let mut cpu = cpu_with(&[SRET]);
+        cpu.privilege = PrivilegeMode::Supervisor;
+        cpu.csrs.raw_write(CSR_MSTATUS, MSTATUS_TSR);
+        assert_eq!(
+            cpu.step(),
+            StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, SRET as u64))
+        );
+        // TSR=0: sret runs.
+        let mut cpu = cpu_with(&[SRET]);
+        cpu.privilege = PrivilegeMode::Supervisor;
+        cpu.csrs.raw_write(CSR_MSTATUS, 0);
+        cpu.csrs.raw_write(CSR_SEPC, 0x4000);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.pc, 0x4000);
+    }
+
+    #[test]
     fn delegation_to_s_mode() {
         // medeleg bit 2 (illegal instruction) set: an S-mode illegal
-        // instruction traps to S (stvec), not M.
-        let fmvdx = enc_fp(0x79, 0, 2, 0, 1);
-        let mut cpu = cpu_with(&[fmvdx]);
+        // instruction traps to S (stvec), not M. The illegal
+        // instruction is the reserved rs2=2 form of funct7 0x79.
+        let bad_fp = enc_fp(0x79, 2, 2, 0, 1);
+        let mut cpu = cpu_with(&[bad_fp]);
         cpu.privilege = PrivilegeMode::Supervisor;
         cpu.csrs.raw_write(CSR_MEDELEG, 1 << 2);
         cpu.csrs.raw_write(CSR_STVEC, 0x9000);
         cpu.csrs.raw_write(CSR_MTVEC, 0x8000);
         assert_eq!(
             cpu.step(),
-            StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, fmvdx as u64))
+            StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, bad_fp as u64))
         );
         assert_eq!(cpu.csrs.raw(CSR_SEPC), 0x1000);
         assert_eq!(cpu.csrs.raw(CSR_SCAUSE), 2);
-        assert_eq!(cpu.csrs.raw(CSR_STVAL), fmvdx as u64);
+        assert_eq!(cpu.csrs.raw(CSR_STVAL), bad_fp as u64);
         assert_eq!(cpu.csrs.raw(CSR_MEPC), 0); // M untouched
         assert_eq!(cpu.privilege, PrivilegeMode::Supervisor);
         assert_eq!(cpu.pc, 0x9000);
         assert_ne!(cpu.csrs.raw(CSR_MSTATUS) & (1 << MSTATUS_SPP_SHIFT), 0); // SPP=S
                                                                              // Same trap with the medeleg bit clear goes to M.
-        let mut cpu = cpu_with(&[fmvdx]);
+        let mut cpu = cpu_with(&[bad_fp]);
         cpu.privilege = PrivilegeMode::Supervisor;
         cpu.csrs.raw_write(CSR_MEDELEG, 0);
         cpu.csrs.raw_write(CSR_STVEC, 0x9000);
         cpu.csrs.raw_write(CSR_MTVEC, 0x8000);
         assert_eq!(
             cpu.step(),
-            StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, fmvdx as u64))
+            StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, bad_fp as u64))
         );
         assert_eq!(cpu.csrs.raw(CSR_MEPC), 0x1000);
         assert_eq!(cpu.privilege, PrivilegeMode::Machine);
@@ -4579,8 +9457,8 @@ mod tests {
         // the spec order MEI(11) > MSI(3) > MTI(7) > SEI(9) > SSI(1)
         // > STI(5). An illegal instruction sits at pc so the run
         // ends in a trap once no interrupt is left.
-        let fmvdx = enc_fp(0x79, 0, 2, 0, 1);
-        let mut cpu = cpu_with(&[fmvdx]);
+        let bad_fp = enc_fp(0x79, 2, 2, 0, 1);
+        let mut cpu = cpu_with(&[bad_fp]);
         cpu.csrs.raw_write(CSR_MTVEC, 0x8000);
         cpu.csrs.raw_write(
             CSR_MIE,
@@ -4609,7 +9487,7 @@ mod tests {
         cpu.pc = 0x1000;
         assert_eq!(
             cpu.step(),
-            StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, fmvdx as u64))
+            StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, bad_fp as u64))
         );
     }
 
@@ -4775,7 +9653,8 @@ mod tests {
     /// identity-map the code page (VA 0x1000 -> PA 0x1000, V|R|W|X)
     /// and map VA 0x4000_0000 -> PA 0x2000 (V|R|W) through a second
     /// 3-level chain. S-mode, satp = Sv39 root PPN 3, mtvec 0x8000.
-    /// Pages are S-only (no U bit), so no SUM is needed.
+    /// Pages are S-only (no U bit), so no SUM is needed. Leaf
+    /// PTEs carry A|D, as a Svade OS sets them at map time.
     fn cpu_sv39(code: &[u32]) -> Cpu<Sv39Memory<FlatMemory>> {
         let mut phys = FlatMemory::new(0, 0x10000);
         let mut bytes = Vec::new();
@@ -4789,16 +9668,21 @@ mod tests {
         w(&mut phys, 0x3000, (4u64 << 10) | 1); // root[0] -> L1
         w(&mut phys, 0x3008, (6u64 << 10) | 1); // root[1] -> L1b
         w(&mut phys, 0x4000, (5u64 << 10) | 1); // L1[0] -> L0
-        w(&mut phys, 0x5008, (1u64 << 10) | 0xf); // L0[1] -> PA 0x1000, V|R|W|X
-        w(&mut phys, 0x5010, (2u64 << 10) | 0x7); // L0[2] -> PA 0x2000, V|R|W
+        w(&mut phys, 0x5008, (1u64 << 10) | 0xcf); // L0[1] -> PA 0x1000, V|R|W|X|A|D
+        w(&mut phys, 0x5010, (2u64 << 10) | 0xc7); // L0[2] -> PA 0x2000, V|R|W|A|D
         w(&mut phys, 0x6000, (7u64 << 10) | 1); // L1b[0] -> L0b
-        w(&mut phys, 0x7000, (2u64 << 10) | 0x7); // L0b[0] -> PA 0x2000
+        w(&mut phys, 0x7000, (2u64 << 10) | 0xc7); // L0b[0] -> PA 0x2000, V|R|W|A|D
         w(&mut phys, 0x2000, 0x1234_5678_9abc_def0); // data at PA 0x2000
         let mut cpu = Cpu::new(Sv39Memory::new(phys));
         cpu.pc = 0x1000;
         cpu.privilege = PrivilegeMode::Supervisor;
         cpu.csrs.raw_write(CSR_SATP, (8u64 << 60) | 3);
         cpu.csrs.raw_write(CSR_MTVEC, 0x8000);
+        // (Stage 8, PMP): like the real firmware handoff, the
+        // hart enters S-mode with the firmware PMP grant in
+        // place — without it, the CPU's per-step PMP push (an
+        // all-OFF table) would deny every S-mode access.
+        cpu.csrs.apply_firmware_pmp();
         cpu
     }
 
@@ -5039,8 +9923,8 @@ mod tests {
     fn d_conversions_int() {
         // FCVT.W.D, RNE ties-to-even: 2.5 -> 2, 3.5 -> 4, -2.5 -> -2.
         let code = [
-            enc_fp(0x21, 0, 1, 0, 3), // fcvt.w.d x3, f1 (rm=RNE)
-            enc_fp(0x21, 0, 1, 1, 4), // fcvt.w.d x4, f1 (rm=RTZ)
+            enc_fp(0x61, 0, 1, 0, 3), // fcvt.w.d x3, f1 (rm=RNE)
+            enc_fp(0x61, 0, 1, 1, 4), // fcvt.w.d x4, f1 (rm=RTZ)
         ];
         let mut cpu = cpu_with(&code);
         cpu.set_f64(1, 2.5);
@@ -5060,29 +9944,30 @@ mod tests {
         assert_eq!(cpu.reg(3), 3);
         assert_eq!(cpu.reg(4), 2);
         // Overflow / NaN saturate with NV: 1e30 -> i32::MAX, NaN -> i32::MAX.
-        let mut cpu = cpu_with(&[enc_fp(0x21, 0, 1, 0, 3)]);
+        let mut cpu = cpu_with(&[enc_fp(0x61, 0, 1, 0, 3)]);
         cpu.set_f64(1, 1e30);
         assert_eq!(cpu.step(), StepOutcome::Ran);
         assert_eq!(cpu.reg(3), i32::MAX as i64 as u64);
         assert_eq!(fflags(&cpu), 0x10);
-        let mut cpu = cpu_with(&[enc_fp(0x21, 0, 1, 0, 3)]);
+        let mut cpu = cpu_with(&[enc_fp(0x61, 0, 1, 0, 3)]);
         cpu.set_f64(1, f64::NAN);
         assert_eq!(cpu.step(), StepOutcome::Ran);
         assert_eq!(cpu.reg(3), i32::MAX as i64 as u64);
         assert_eq!(fflags(&cpu), 0x10);
-        // FCVT.WU.D -1.0 -> u32::MAX (sign-extended) + NV.
-        let mut cpu = cpu_with(&[enc_fp(0x21, 1, 1, 0, 3)]);
+        // FCVT.WU.D -1.0 -> 0 + NV (unsigned saturation of a
+        // negative input is 0, not u32::MAX — Stage 2).
+        let mut cpu = cpu_with(&[enc_fp(0x61, 1, 1, 0, 3)]);
         cpu.set_f64(1, -1.0);
         assert_eq!(cpu.step(), StepOutcome::Ran);
-        assert_eq!(cpu.reg(3), u64::MAX);
+        assert_eq!(cpu.reg(3), 0);
         assert_eq!(fflags(&cpu), 0x10);
         // FCVT.L.D 2^62 exact; FCVT.LU.D 1e30 -> u64::MAX + NV.
-        let mut cpu = cpu_with(&[enc_fp(0x21, 2, 1, 0, 3)]);
+        let mut cpu = cpu_with(&[enc_fp(0x61, 2, 1, 0, 3)]);
         cpu.set_f64(1, 4611686018427387904.0); // 2^62
         assert_eq!(cpu.step(), StepOutcome::Ran);
         assert_eq!(cpu.reg(3), 1 << 62);
         assert_eq!(fflags(&cpu), 0);
-        let mut cpu = cpu_with(&[enc_fp(0x21, 3, 1, 0, 3)]);
+        let mut cpu = cpu_with(&[enc_fp(0x61, 3, 1, 0, 3)]);
         cpu.set_f64(1, 1e30);
         assert_eq!(cpu.step(), StepOutcome::Ran);
         assert_eq!(cpu.reg(3), u64::MAX);
@@ -5090,8 +9975,8 @@ mod tests {
         // Int -> double: 2^53+3 -> 2^53+4 + NX (RNE, tie to even);
         // RTZ -> 2^53+2 + NX.
         let code = [
-            enc_fp(0x61, 2, 1, 0, 3), // fcvt.d.l f3, x1 (RNE)
-            enc_fp(0x61, 2, 1, 1, 4), // fcvt.d.l f4, x1 (RTZ)
+            enc_fp(0x69, 2, 1, 0, 3), // fcvt.d.l f3, x1 (RNE)
+            enc_fp(0x69, 2, 1, 1, 4), // fcvt.d.l f4, x1 (RTZ)
         ];
         let mut cpu = cpu_with(&code);
         cpu.set_reg(1, (1u64 << 53) + 3);
@@ -5101,8 +9986,8 @@ mod tests {
         assert_eq!(fflags(&cpu), 0x01);
         // u64::MAX -> 2^64 + NX (RNE); RTZ -> 2^64-2^11 + NX.
         let code = [
-            enc_fp(0x61, 3, 1, 0, 3), // fcvt.d.lu f3, x1 (RNE)
-            enc_fp(0x61, 3, 1, 1, 4), // fcvt.d.lu f4, x1 (RTZ)
+            enc_fp(0x69, 3, 1, 0, 3), // fcvt.d.lu f3, x1 (RNE)
+            enc_fp(0x69, 3, 1, 1, 4), // fcvt.d.lu f4, x1 (RTZ)
         ];
         let mut cpu = cpu_with(&code);
         cpu.set_reg(1, u64::MAX);
@@ -5111,7 +9996,7 @@ mod tests {
         assert_eq!(cpu.f64_of(4), 18446744073709549568.0); // 2^64-2^11
         assert_eq!(fflags(&cpu), 0x01);
         // i32/u32 sources are always exact: -1 -> -1.0, no flag.
-        let mut cpu = cpu_with(&[enc_fp(0x61, 0, 1, 0, 3)]);
+        let mut cpu = cpu_with(&[enc_fp(0x69, 0, 1, 0, 3)]);
         cpu.set_reg(1, (-1i64) as u64);
         assert_eq!(cpu.step(), StepOutcome::Ran);
         assert_eq!(cpu.f64_of(3), -1.0);
@@ -5122,22 +10007,22 @@ mod tests {
     fn d_conversions_float() {
         // FCVT.S.D: 1.5 exact; 1.0/3.0 rounds to f32 + NX; 1e300
         // overflows f32 -> +inf + OF + NX; sNaN -> canonical NaN + NV.
-        let mut cpu = cpu_with(&[enc_fp(0x22, 1, 1, 0, 3)]);
+        let mut cpu = cpu_with(&[enc_fp(0x20, 1, 1, 0, 3)]);
         cpu.set_f64(1, 1.5);
         assert_eq!(cpu.step(), StepOutcome::Ran);
         assert_eq!(cpu.f32_of(3), 1.5);
         assert_eq!(fflags(&cpu), 0);
-        let mut cpu = cpu_with(&[enc_fp(0x22, 1, 1, 0, 3)]);
+        let mut cpu = cpu_with(&[enc_fp(0x20, 1, 1, 0, 3)]);
         cpu.set_f64(1, 1.0 / 3.0);
         assert_eq!(cpu.step(), StepOutcome::Ran);
         assert_eq!(cpu.f32_of(3), (1.0f64 / 3.0) as f32);
         assert_eq!(fflags(&cpu), 0x01);
-        let mut cpu = cpu_with(&[enc_fp(0x22, 1, 1, 0, 3)]);
+        let mut cpu = cpu_with(&[enc_fp(0x20, 1, 1, 0, 3)]);
         cpu.set_f64(1, 1e300);
         assert_eq!(cpu.step(), StepOutcome::Ran);
         assert_eq!(cpu.f32_of(3), f32::INFINITY);
         assert_eq!(fflags(&cpu), 0x04 | 0x01);
-        let mut cpu = cpu_with(&[enc_fp(0x22, 1, 1, 0, 3)]);
+        let mut cpu = cpu_with(&[enc_fp(0x20, 1, 1, 0, 3)]);
         cpu.set_f64(1, f64::from_bits(0x7ff0_0000_0000_0001)); // sNaN
         assert_eq!(cpu.step(), StepOutcome::Ran);
         assert_eq!(cpu.f32_of(3).to_bits(), 0x7fc0_0000);
@@ -5145,37 +10030,37 @@ mod tests {
         // FCVT.S.D with rm=RTZ truncates: 1.0 + 2^-24 + 2^-40 is just
         // above the f32 midpoint, so RNE gives 1+2^-23 but RTZ gives
         // 1.0.
-        let mut cpu = cpu_with(&[enc_fp(0x22, 1, 1, 1, 3)]);
+        let mut cpu = cpu_with(&[enc_fp(0x20, 1, 1, 1, 3)]);
         cpu.set_f64(1, 1.0 + 2.0f64.powi(-24) + 2.0f64.powi(-40));
         assert_eq!(cpu.step(), StepOutcome::Ran);
         assert_eq!(cpu.f32_of(3).to_bits(), 0x3f80_0000); // 1.0, truncated
         assert_eq!(fflags(&cpu), 0x01);
         // FCVT.D.S: exact widening, incl. -0 and subnormals; a quiet
         // NaN canonicalizes to the f64 canonical NaN, sNaN adds NV.
-        let mut cpu = cpu_with(&[enc_fp(0x23, 0, 1, 0, 3)]);
+        let mut cpu = cpu_with(&[enc_fp(0x21, 0, 1, 0, 3)]);
         cpu.set_f32(1, -0.0);
         assert_eq!(cpu.step(), StepOutcome::Ran);
         assert_eq!(cpu.f64_of(3).to_bits(), 0x8000_0000_0000_0000);
         assert_eq!(fflags(&cpu), 0);
-        let mut cpu = cpu_with(&[enc_fp(0x23, 0, 1, 0, 3)]);
+        let mut cpu = cpu_with(&[enc_fp(0x21, 0, 1, 0, 3)]);
         cpu.set_f32(1, f32::from_bits(0x0000_0001)); // smallest subnormal
         assert_eq!(cpu.step(), StepOutcome::Ran);
         assert_eq!(cpu.f64_of(3), f32::from_bits(0x0000_0001) as f64);
         assert_eq!(fflags(&cpu), 0);
-        let mut cpu = cpu_with(&[enc_fp(0x23, 0, 1, 0, 3)]);
+        let mut cpu = cpu_with(&[enc_fp(0x21, 0, 1, 0, 3)]);
         cpu.set_f32(1, f32::from_bits(0x7fc0_0001)); // qNaN, payload 1
         assert_eq!(cpu.step(), StepOutcome::Ran);
         assert_eq!(cpu.f64_of(3).to_bits(), 0x7ff8_0000_0000_0000);
         assert_eq!(fflags(&cpu), 0);
-        let mut cpu = cpu_with(&[enc_fp(0x23, 0, 1, 0, 3)]);
+        let mut cpu = cpu_with(&[enc_fp(0x21, 0, 1, 0, 3)]);
         cpu.set_f32(1, f32::from_bits(0x7f80_0001)); // sNaN
         assert_eq!(cpu.step(), StepOutcome::Ran);
         assert_eq!(cpu.f64_of(3).to_bits(), 0x7ff8_0000_0000_0000);
         assert_eq!(fflags(&cpu), 0x10);
         // D -> S -> D round-trip preserves the value when it fits.
         let code = [
-            enc_fp(0x22, 1, 1, 0, 3), // fcvt.s.d f3, f1
-            enc_fp(0x23, 0, 3, 0, 4), // fcvt.d.s f4, f3
+            enc_fp(0x20, 1, 1, 0, 3), // fcvt.s.d f3, f1
+            enc_fp(0x21, 0, 3, 0, 4), // fcvt.d.s f4, f3
         ];
         let mut cpu = cpu_with(&code);
         cpu.set_f64(1, 3.25);
@@ -5200,18 +10085,38 @@ mod tests {
         cpu.set_f64(2, 2.25);
         assert_eq!(cpu.run(3), RunOutcome::Completed);
         assert_eq!((cpu.reg(3), cpu.reg(4), cpu.reg(5)), (0, 1, 1));
-        // NaN compares false, no flag; signaling NaN compares false + NV.
+        // NaN compares false. FLE.D/FLT.D are signaling (any NaN
+        // sets NV); FEQ.D is quiet, so a quiet NaN still sets NV
+        // here because FLT.D/FLE.D ran too.
         let mut cpu = cpu_with(&code);
         cpu.set_f64(1, f64::NAN);
         cpu.set_f64(2, 1.0);
         assert_eq!(cpu.run(3), RunOutcome::Completed);
         assert_eq!((cpu.reg(3), cpu.reg(4), cpu.reg(5)), (0, 0, 0));
-        assert_eq!(fflags(&cpu), 0);
+        assert_eq!(fflags(&cpu), 0x10);
         let mut cpu = cpu_with(&code);
         cpu.set_f64(1, f64::from_bits(0x7ff0_0000_0000_0001)); // sNaN
         cpu.set_f64(2, 1.0);
         assert_eq!(cpu.run(3), RunOutcome::Completed);
         assert_eq!((cpu.reg(3), cpu.reg(4), cpu.reg(5)), (0, 0, 0));
+        assert_eq!(fflags(&cpu), 0x10);
+        // FLEQ.D/FLTQ.D (Zfa) are quiet: a quiet NaN sets no
+        // flag, a signaling NaN sets NV.
+        let qcode = [
+            enc_fp(0x51, 2, 1, 4, 3), // fleq.d x3, f1, f2
+            enc_fp(0x51, 2, 1, 5, 4), // fltq.d x4, f1, f2
+        ];
+        let mut cpu = cpu_with(&qcode);
+        cpu.set_f64(1, f64::NAN);
+        cpu.set_f64(2, 1.0);
+        assert_eq!(cpu.run(2), RunOutcome::Completed);
+        assert_eq!((cpu.reg(3), cpu.reg(4)), (0, 0));
+        assert_eq!(fflags(&cpu), 0);
+        let mut cpu = cpu_with(&qcode);
+        cpu.set_f64(1, f64::from_bits(0x7ff0_0000_0000_0001)); // sNaN
+        cpu.set_f64(2, 1.0);
+        assert_eq!(cpu.run(2), RunOutcome::Completed);
+        assert_eq!((cpu.reg(3), cpu.reg(4)), (0, 0));
         assert_eq!(fflags(&cpu), 0x10);
         // FCLASS.D across all ten classes.
         let cases: [(u64, u64); 10] = [
@@ -5227,9 +10132,9 @@ mod tests {
             (0x7ff8_0000_0000_0000, 1 << 9), // quiet NaN
         ];
         for (bits, want) in cases {
-            // FCLASS.D is funct3 1, rs2 1 (Round 5: funct3 0 here
-            // before was a reserved encoding).
-            let mut cpu = cpu_with(&[enc_fp(0x71, 1, 1, 1, 3)]);
+            // FCLASS.D is funct3 1, rs2 0 (Stage 2: rs2 1 here
+            // before was a reserved encoding, not FCLASS).
+            let mut cpu = cpu_with(&[enc_fp(0x71, 0, 1, 1, 3)]);
             cpu.set_f64(1, f64::from_bits(bits));
             assert_eq!(cpu.step(), StepOutcome::Ran);
             assert_eq!(cpu.reg(3), want, "fclass.d of {bits:#x}");
@@ -5282,8 +10187,10 @@ mod tests {
         cpu.set_f64(1, f64::from_bits(0x7ff0_0000_0000_0001)); // sNaN
         cpu.set_f64(2, 1.0);
         assert_eq!(cpu.run(2), RunOutcome::Completed);
-        assert_eq!(cpu.f64_of(3).to_bits(), 0x7ff8_0000_0000_0000);
-        assert_eq!(cpu.f64_of(4).to_bits(), 0x7ff8_0000_0000_0000);
+        // A signaling NaN sets NV but FMIN/FMAX still return the
+        // other operand (Stage 2: the old code gave canonical NaN).
+        assert_eq!(cpu.f64_of(3).to_bits(), 0x3ff0_0000_0000_0000);
+        assert_eq!(cpu.f64_of(4).to_bits(), 0x3ff0_0000_0000_0000);
         assert_eq!(fflags(&cpu), 0x10);
         // Signed zeros: FMIN(-0, +0) = -0, FMAX(-0, +0) = +0.
         let mut cpu = cpu_with(&code);
@@ -5397,8 +10304,8 @@ mod tests {
         // rm=7 (DYN) takes frm: frm=1 (RTZ) truncates 2.9 -> 2, while
         // rm=0 (RNE) rounds 2.9 -> 3.
         let code = [
-            enc_fp(0x21, 0, 1, 7, 3), // fcvt.w.d x3, f1 (rm=DYN)
-            enc_fp(0x21, 0, 1, 0, 4), // fcvt.w.d x4, f1 (rm=RNE)
+            enc_fp(0x61, 0, 1, 7, 3), // fcvt.w.d x3, f1 (rm=DYN)
+            enc_fp(0x61, 0, 1, 0, 4), // fcvt.w.d x4, f1 (rm=RNE)
         ];
         let mut cpu = cpu_with(&code);
         cpu.set_f64(1, 2.9);
@@ -5406,5 +10313,1655 @@ mod tests {
         assert_eq!(cpu.run(2), RunOutcome::Completed);
         assert_eq!(cpu.reg(3), 2);
         assert_eq!(cpu.reg(4), 3);
+    }
+
+    #[test]
+    fn b_zba_shifted_add_and_add_uw() {
+        // sh1add/sh2add/sh3add, add.uw, sh*.uw, slli.uw.
+        let code = [
+            enc_r(0x10, 2, 1, 2, 3, 0x33), // sh1add x3, x1, x2
+            enc_r(0x10, 2, 1, 4, 4, 0x33), // sh2add x4, x1, x2
+            enc_r(0x10, 2, 1, 6, 5, 0x33), // sh3add x5, x1, x2
+            enc_r(0x04, 7, 6, 0, 8, 0x3b), // add.uw x8, x6, x7
+            enc_r(0x10, 7, 6, 2, 9, 0x3b), // sh1add.uw x9, x6, x7
+            enc_i(0x85, 6, 1, 10, 0x1b),   // slli.uw x10, x6, 5
+        ];
+        let mut cpu = cpu_with(&code);
+        cpu.set_reg(1, 5);
+        cpu.set_reg(2, 3);
+        cpu.set_reg(6, 0xffff_ffff);
+        cpu.set_reg(7, 1);
+        assert_eq!(cpu.run(6), RunOutcome::Completed);
+        assert_eq!(cpu.reg(3), 13); // (5<<1) + 3
+        assert_eq!(cpu.reg(4), 23); // (5<<2) + 3
+        assert_eq!(cpu.reg(5), 43); // (5<<3) + 3
+        assert_eq!(cpu.reg(8), 0x1_0000_0000); // 0xffffffff + 1
+        assert_eq!(cpu.reg(9), 0x1_ffff_ffff); // (0xffffffff<<1) + 1
+        assert_eq!(cpu.reg(10), 0x1fffffffe0); // (0xffffffff<<5), no sext
+    }
+
+    #[test]
+    fn b_zbb_count_rotate_and_minmax() {
+        // clz/ctz/cpop, rol/ror (+w), min/max/minu/maxu, andn/orn/xnor.
+        let code = [
+            enc_i(0x600, 1, 1, 3, 0x13),      // clz x3, x1
+            enc_i(0x601, 1, 1, 4, 0x13),      // ctz x4, x1
+            enc_i(0x602, 1, 1, 5, 0x13),      // cpop x5, x1
+            enc_r(0x30, 2, 1, 1, 6, 0x33),    // rol x6, x1, x2
+            enc_r(0x30, 2, 1, 5, 7, 0x33),    // ror x7, x1, x2
+            enc_r(0x30, 2, 1, 1, 8, 0x3b),    // rolw x8, x1, x2
+            enc_r(0x30, 2, 1, 5, 9, 0x3b),    // rorw x9, x1, x2
+            enc_r(0x05, 11, 10, 4, 12, 0x33), // min x12, x10, x11
+            enc_r(0x05, 11, 10, 6, 13, 0x33), // max x13, x10, x11
+            enc_r(0x05, 11, 10, 5, 14, 0x33), // minu x14, x10, x11
+            enc_r(0x05, 11, 10, 7, 15, 0x33), // maxu x15, x10, x11
+            enc_r(0x20, 11, 10, 7, 16, 0x33), // andn x16, x10, x11
+            enc_r(0x20, 11, 10, 6, 17, 0x33), // orn x17, x10, x11
+            enc_r(0x20, 11, 10, 4, 18, 0x33), // xnor x18, x10, x11
+        ];
+        let mut cpu = cpu_with(&code);
+        cpu.set_reg(1, 0x8000_0000_0000_0001);
+        cpu.set_reg(2, 1);
+        cpu.set_reg(10, (-5i64) as u64);
+        cpu.set_reg(11, 3);
+        assert_eq!(cpu.run(14), RunOutcome::Completed);
+        assert_eq!(cpu.reg(3), 0); // clz: top bit set
+        assert_eq!(cpu.reg(4), 0); // ctz: low bit set
+        assert_eq!(cpu.reg(5), 2); // cpop: two bits
+        assert_eq!(cpu.reg(6), 3); // rol by 1
+        assert_eq!(cpu.reg(7), 0xc000_0000_0000_0000); // ror by 1
+        assert_eq!(cpu.reg(8), 2); // rolw: low word 1 rol 1 -> 2, sext32
+        assert_eq!(cpu.reg(9), 0xffff_ffff_8000_0000); // rorw
+        assert_eq!(cpu.reg(12), (-5i64) as u64); // min
+        assert_eq!(cpu.reg(13), 3); // max
+        assert_eq!(cpu.reg(14), 3); // minu
+        assert_eq!(cpu.reg(15), (-5i64) as u64); // maxu
+        assert_eq!(cpu.reg(16), (-5i64) as u64 & !3); // andn
+        assert_eq!(cpu.reg(17), (-5i64) as u64 | !3); // orn
+        assert_eq!(cpu.reg(18), !((-5i64) as u64 ^ 3)); // xnor
+    }
+
+    #[test]
+    fn b_zbb_sext_zext_orc_rev8_and_word_counts() {
+        // sext.b/sext.h, zext.h, orc.b, rev8, rori/roriw, clzw/ctzw/cpopw.
+        let code = [
+            enc_i(0x604, 1, 1, 3, 0x13),   // sext.b x3, x1
+            enc_i(0x605, 1, 1, 4, 0x13),   // sext.h x4, x1
+            enc_r(0x04, 0, 1, 4, 5, 0x3b), // zext.h x5, x1
+            enc_i(0x287, 1, 5, 6, 0x13),   // orc.b x6, x1 (funct7 0x14, rs2 7)
+            enc_i(0x6b8, 1, 5, 7, 0x13),   // rev8 x7, x1 (funct7 0x35, rs2 24)
+            enc_i(0x604, 1, 5, 8, 0x13),   // rori x8, x1, 4 (funct7 0x30)
+            enc_i(0x604, 1, 5, 9, 0x1b),   // roriw x9, x1, 4
+            enc_i(0x600, 1, 1, 10, 0x1b),  // clzw x10, x1
+            enc_i(0x601, 1, 1, 11, 0x1b),  // ctzw x11, x1
+            enc_i(0x602, 1, 1, 12, 0x1b),  // cpopw x12, x1
+        ];
+        let mut cpu = cpu_with(&code);
+        cpu.set_reg(1, 0x0001_0002_0003_8004);
+        assert_eq!(cpu.run(10), RunOutcome::Completed);
+        assert_eq!(cpu.reg(3), 4); // sext.b of 0x04 -> 4
+        assert_eq!(cpu.reg(4), 0xffff_ffff_ffff_8004); // sext.h of 0x8004
+        assert_eq!(cpu.reg(5), 0x8004); // zext.h
+        assert_eq!(cpu.reg(6), 0x00ff_00ff_00ff_ffff); // orc.b
+        assert_eq!(cpu.reg(7), 0x0480_0300_0200_0100); // rev8
+        assert_eq!(cpu.reg(8), 0x4000_1000_2000_3800); // rori by 4
+        assert_eq!(cpu.reg(9), 0x4000_3800); // roriw by 4, sext32 (positive)
+        assert_eq!(cpu.reg(10), 14); // clzw of 0x00038004
+        assert_eq!(cpu.reg(11), 2); // ctzw
+        assert_eq!(cpu.reg(12), 4); // cpopw of 0x00038004
+    }
+
+    #[test]
+    fn b_zbs_bit_ops_and_zicond() {
+        // bset/bclr/bext/binv (+immediate forms) and czero.eqz/nez.
+        let code = [
+            enc_r(0x14, 2, 1, 1, 3, 0x33),  // bset x3, x1, x2
+            enc_r(0x24, 2, 1, 1, 4, 0x33),  // bclr x4, x1, x2
+            enc_r(0x24, 2, 1, 5, 5, 0x33),  // bext x5, x1, x2
+            enc_r(0x34, 2, 1, 1, 6, 0x33),  // binv x6, x1, x2
+            enc_i(0x285, 1, 1, 7, 0x13),    // bseti x7, x1, 5
+            enc_i(0x485, 1, 1, 8, 0x13),    // bclri x8, x1, 5
+            enc_i(0x685, 1, 1, 9, 0x13),    // binvi x9, x1, 5
+            enc_i(0x485, 1, 5, 10, 0x13),   // bexti x10, x1, 5 (funct7 0x24, funct3 5)
+            enc_r(0x07, 2, 1, 5, 11, 0x33), // czero.eqz x11, x1, x2
+            enc_r(0x07, 2, 1, 7, 12, 0x33), // czero.nez x12, x1, x2
+            enc_r(0x07, 0, 1, 5, 13, 0x33), // czero.eqz x13, x1, x0
+            enc_r(0x07, 0, 1, 7, 14, 0x33), // czero.nez x14, x1, x0
+            // High shamt (>= 32): funct7 bit 0 is shamt[5], so
+            // these have funct7 0x15/0x25/0x31/0x25, not
+            // 0x14/0x24/0x30/0x24 (Stage 2: the old decoder
+            // trapped them as illegal).
+            enc_i(0x2bf, 1, 1, 15, 0x13), // bseti x15, x1, 63
+            enc_i(0x4a8, 1, 1, 16, 0x13), // bclri x16, x1, 40
+            enc_i(0x628, 1, 5, 17, 0x13), // rori x17, x1, 40
+            enc_i(0x4a1, 1, 5, 18, 0x13), // bexti x18, x1, 33
+        ];
+        let mut cpu = cpu_with(&code);
+        cpu.set_reg(1, 0b1010);
+        cpu.set_reg(2, 1);
+        assert_eq!(cpu.run(16), RunOutcome::Completed);
+        assert_eq!(cpu.reg(3), 0b1010); // bset bit 1 (already set)
+        assert_eq!(cpu.reg(4), 0b1000); // bclr bit 1
+        assert_eq!(cpu.reg(5), 1); // bext bit 1
+        assert_eq!(cpu.reg(6), 0b1000); // binv bit 1
+        assert_eq!(cpu.reg(7), 0b10_1010); // bseti bit 5
+        assert_eq!(cpu.reg(8), 0b1010); // bclri bit 5 (already clear)
+        assert_eq!(cpu.reg(9), 0b10_1010); // binvi bit 5
+        assert_eq!(cpu.reg(10), 0); // bexti bit 5
+        assert_eq!(cpu.reg(11), 0b1010); // czero.eqz, rs2 != 0
+        assert_eq!(cpu.reg(12), 0); // czero.nez, rs2 != 0
+        assert_eq!(cpu.reg(13), 0); // czero.eqz, rs2 == 0
+        assert_eq!(cpu.reg(14), 0b1010); // czero.nez, rs2 == 0
+        assert_eq!(cpu.reg(15), 0x8000_0000_0000_000a); // bseti bit 63
+        assert_eq!(cpu.reg(16), 0b1010); // bclri bit 40 (already clear)
+        assert_eq!(cpu.reg(17), 0x0a00_0000); // rori by 40: bits 1,3 -> 25,27
+        assert_eq!(cpu.reg(18), 0); // bexti bit 33
+    }
+
+    #[test]
+    fn b_reserved_encodings_trap() {
+        // zext.h with rs2 != 0, clz with rs2 = 3, orc.b with rs2 != 7,
+        // rev8 with rs2 != 24 are all illegal.
+        let words = [
+            enc_r(0x04, 1, 1, 4, 3, 0x3b), // zext.h with rs2=1
+            enc_i(0x603, 1, 1, 3, 0x13),   // clz-like with rs2=3
+            enc_i(0x286, 1, 5, 3, 0x13),   // orc.b-like with rs2=6
+            enc_i(0x6b7, 1, 5, 3, 0x13),   // rev8-like with rs2=23
+        ];
+        for w in words {
+            let mut cpu = cpu_with(&[w]);
+            cpu.set_reg(1, 0xff);
+            assert!(matches!(
+                cpu.step(),
+                StepOutcome::Trapped(Trap {
+                    kind: TrapKind::IllegalInstruction,
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn cbo_zero_zeroes_a_block_and_cbo_clean_is_nop() {
+        // cbo.zero (funct12 4) zeroes 64 bytes at rs1; cbo.clean
+        // (funct12 1) leaves memory alone. Both go through the
+        // bus. (The old test encoded funct12 0x80/0x20, which
+        // are reserved — the real op is rs2 with funct7 0.)
+        let mut cpu = cpu_with(&[
+            (4 << 20) | (10 << 15) | (2 << 12) | 0x0f, // cbo.zero (x10)
+            (1 << 20) | (10 << 15) | (2 << 12) | 0x0f, // cbo.clean (x10)
+        ]);
+        cpu.bus.map(0x2000, 0x1000, Perms::RW);
+        cpu.bus.write_bytes(0x2000, &[0xaa; 64]);
+        cpu.set_reg(10, 0x2000);
+        assert_eq!(cpu.run(2), RunOutcome::Completed);
+        let mut buf = [0u8; 64];
+        assert!(cpu.bus.read_bytes(0x2000, &mut buf));
+        assert_eq!(buf, [0u8; 64]);
+    }
+
+    #[test]
+    fn zfhmin_load_store_and_moves() {
+        // flh/fsh round-trip a half, fmv.x.h / fmv.h.x move the bits.
+        // flh f1, 0(x2): opcode 0x07 funct3 1; fsh f1, 0(x2): 0x27 funct3 1.
+        let flh = (2 << 15) | (1 << 12) | (1 << 7) | 0x07;
+        let fsh = (1 << 20) | (2 << 15) | (1 << 12) | 0x27;
+        let code = [
+            flh,
+            enc_fp(0x72, 0, 1, 0, 3), // fmv.x.h x3, f1
+            enc_fp(0x7a, 0, 3, 0, 4), // fmv.h.x f4, x3
+            fsh,
+        ];
+        let mut cpu = cpu_with(&code);
+        cpu.bus.map(0x2000, 0x1000, Perms::RW);
+        cpu.bus.write_bytes(0x2000, &0x3c00u16.to_le_bytes()); // 1.0 as f16
+        cpu.set_reg(2, 0x2000);
+        assert_eq!(cpu.run(4), RunOutcome::Completed);
+        assert_eq!(cpu.f16_of(1), 0x3c00);
+        assert_eq!(cpu.reg(3), 0x3c00); // fmv.x.h sign-extends 0x3c00
+        assert_eq!(cpu.f16_of(4), 0x3c00); // fmv.h.x round-trips
+        let mut buf = [0u8; 2];
+        assert!(cpu.bus.read_bytes(0x2000, &mut buf));
+        assert_eq!(buf, 0x3c00u16.to_le_bytes());
+    }
+
+    #[test]
+    fn zfhmin_fcvt_half() {
+        // fcvt.s.h (0x20 rs2=2), fcvt.h.s (0x22 rs2=0), fcvt.d.h
+        // (0x21 rs2=2), fcvt.h.d (0x22 rs2=1).
+        let code = [
+            enc_fp(0x20, 2, 1, 0, 3), // fcvt.s.h f3, f1
+            enc_fp(0x22, 0, 3, 0, 4), // fcvt.h.s f4, f3
+            enc_fp(0x21, 2, 1, 0, 5), // fcvt.d.h f5, f1
+            enc_fp(0x22, 1, 5, 0, 6), // fcvt.h.d f6, f5
+        ];
+        let mut cpu = cpu_with(&code);
+        cpu.set_f16(1, 0x3c00); // 1.0
+        assert_eq!(cpu.run(4), RunOutcome::Completed);
+        assert_eq!(cpu.f32_of(3), 1.0);
+        assert_eq!(cpu.f16_of(4), 0x3c00);
+        assert_eq!(cpu.f64_of(5), 1.0);
+        assert_eq!(cpu.f16_of(6), 0x3c00);
+        // 1.5 as f32 -> f16 0x3e00; overflow 1e30 -> inf + OF/NX.
+        let mut cpu = cpu_with(&[enc_fp(0x22, 0, 1, 0, 3)]);
+        cpu.set_f32(1, 1.5);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.f16_of(3), 0x3e00);
+        let mut cpu = cpu_with(&[enc_fp(0x22, 0, 1, 0, 3)]);
+        cpu.set_f32(1, 1e30);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.f16_of(3), 0x7c00);
+        assert_eq!(fflags(&cpu), 0x04 | 0x01); // OF | NX
+    }
+
+    #[test]
+    fn zfa_fminm_fround_fli_fcvmod() {
+        // FMINM.S: any NaN input yields the canonical NaN (NV
+        // only if signaling); otherwise the min.
+        let mut cpu = cpu_with(&[enc_fp(0x14, 2, 1, 2, 3)]);
+        cpu.set_f32(1, f32::NAN);
+        cpu.set_f32(2, 1.5);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.f32_of(3).to_bits(), 0x7fc0_0000);
+        assert_eq!(fflags(&cpu), 0);
+        let mut cpu = cpu_with(&[enc_fp(0x14, 2, 1, 2, 3)]);
+        cpu.set_f32(1, 2.5);
+        cpu.set_f32(2, 1.5);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.f32_of(3), 1.5);
+        // FMINM.H: same, on halves.
+        let mut cpu = cpu_with(&[enc_fp(0x16, 2, 1, 2, 3)]);
+        cpu.set_f16(1, 0x7e00); // qNaN
+        cpu.set_f16(2, 0x3c00); // 1.0
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.f16_of(3), 0x7e00);
+        assert_eq!(fflags(&cpu), 0);
+        // FROUND.S (RNE): 2.5 -> 2.0, 3.5 -> 4.0, no flags.
+        // FROUNDNX.S: same values, but NX is set when inexact.
+        let mut cpu = cpu_with(&[
+            enc_fp(0x20, 4, 1, 0, 3), // fround.s f3, f1
+            enc_fp(0x20, 5, 2, 0, 4), // froundnx.s f4, f2
+        ]);
+        cpu.set_f32(1, 2.5);
+        cpu.set_f32(2, 3.5);
+        assert_eq!(cpu.run(2), RunOutcome::Completed);
+        assert_eq!(cpu.f32_of(3), 2.0);
+        assert_eq!(cpu.f32_of(4), 4.0);
+        assert_eq!(fflags(&cpu), 0x01); // NX from FROUNDNX only
+                                        // FROUND.D (RTZ, funct3 1): -2.5 -> -2.0.
+        let mut cpu = cpu_with(&[enc_fp(0x21, 4, 1, 1, 3)]);
+        cpu.set_f64(1, -2.5);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.f64_of(3), -2.0);
+        assert_eq!(fflags(&cpu), 0);
+        // FROUND.H (RNE): 1.5 (0x3e00) stays 1.5? No — 1.5 rounds
+        // to 2.0 (0x4000); FROUNDNX.H sets NX.
+        let mut cpu = cpu_with(&[
+            enc_fp(0x22, 4, 1, 0, 3), // fround.h f3, f1
+            enc_fp(0x22, 5, 1, 0, 4), // froundnx.h f4, f1
+        ]);
+        cpu.set_f16(1, 0x3e00); // 1.5
+        assert_eq!(cpu.run(2), RunOutcome::Completed);
+        assert_eq!(cpu.f16_of(3), 0x4000); // 2.0
+        assert_eq!(cpu.f16_of(4), 0x4000);
+        assert_eq!(fflags(&cpu), 0x01);
+        // FLI.S: index 16 -> 1.0, index 0 -> -1.0, index 30 -> inf.
+        let mut cpu = cpu_with(&[
+            enc_fp(0x78, 1, 16, 0, 3),
+            enc_fp(0x78, 1, 0, 0, 4),
+            enc_fp(0x78, 1, 30, 0, 5),
+        ]);
+        assert_eq!(cpu.run(3), RunOutcome::Completed);
+        assert_eq!(cpu.f32_of(3), 1.0);
+        assert_eq!(cpu.f32_of(4), -1.0);
+        assert_eq!(cpu.f32_of(5), f32::INFINITY);
+        assert_eq!(fflags(&cpu), 0);
+        // FLI.D index 1 is the f64 min normal (2^-1022); FLI.H
+        // index 16 is 1.0 (0x3c00).
+        let mut cpu = cpu_with(&[enc_fp(0x79, 1, 1, 0, 3)]);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.f64_of(3), 2f64.powi(-1022));
+        let mut cpu = cpu_with(&[enc_fp(0x7a, 1, 16, 0, 3)]);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.f16_of(3), 0x3c00);
+        // FCVTMOD.W.D: 2^32 + 5 -> 5, but out of range so NV is
+        // set (Stage 2: the old code set no flags here); -1.5 ->
+        // -1 with NX (inexact); inf -> 0 + NV.
+        let mut cpu = cpu_with(&[enc_fp(0x61, 8, 1, 1, 3)]);
+        cpu.set_f64(1, 4_294_967_301.0);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.reg(3), 5);
+        assert_eq!(fflags(&cpu), 0x10);
+        let mut cpu = cpu_with(&[enc_fp(0x61, 8, 1, 1, 3)]);
+        cpu.set_f64(1, -1.5);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.reg(3), (-1i64) as u64);
+        assert_eq!(fflags(&cpu), 0x01); // NX: inexact
+        let mut cpu = cpu_with(&[enc_fp(0x61, 8, 1, 1, 3)]);
+        cpu.set_f64(1, f64::INFINITY);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.reg(3), 0);
+        assert_eq!(fflags(&cpu), 0x10); // NV
+                                        // FLEQ.H: 1.0 <= 1.0 -> 1; qNaN -> 0, no flag.
+        let mut cpu = cpu_with(&[enc_fp(0x52, 2, 1, 4, 3)]);
+        cpu.set_f16(1, 0x3c00);
+        cpu.set_f16(2, 0x3c00);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.reg(3), 1);
+        let mut cpu = cpu_with(&[enc_fp(0x52, 2, 1, 4, 3)]);
+        cpu.set_f16(1, 0x7e00);
+        cpu.set_f16(2, 0x3c00);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.reg(3), 0);
+        assert_eq!(fflags(&cpu), 0);
+    }
+
+    #[test]
+    fn zimop_mop_writes_zero() {
+        // MOP.R.0 (SYSTEM funct3 4, funct7 0x40): writes 0 to rd.
+        let mop = (0x40u32 << 25) | (4 << 12) | (3 << 7) | 0x73;
+        let mut cpu = cpu_with(&[mop]);
+        cpu.set_reg(3, 42);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.reg(3), 0);
+        // MOP.RR.0 (funct7 0x41, bit 25 set) also writes 0.
+        let mop_rr = (0x41u32 << 25) | (4 << 12) | (3 << 7) | 0x73;
+        let mut cpu = cpu_with(&[mop_rr]);
+        cpu.set_reg(3, 42);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.reg(3), 0);
+        // SYSTEM funct3 4 with funct7 bit 6 clear is illegal.
+        let bad = (4 << 12) | (3 << 7) | 0x73;
+        let mut cpu = cpu_with(&[bad]);
+        assert!(matches!(cpu.step(), StepOutcome::Trapped(_)));
+    }
+
+    #[test]
+    fn sstc_stimecmp_drives_stip() {
+        // stimecmp defaults to u64::MAX (never pending). Writing 0
+        // makes time >= stimecmp immediately, so a mip read shows
+        // STIP; writing MAX again clears it. time == cycles here
+        // (the test bus has no CLINT).
+        let code = [
+            enc_i(0x14d, 1, 1, 3, 0x73), // csrrw x3, stimecmp, x1
+            enc_i(0x344, 0, 2, 4, 0x73), // csrr x4, mip, x0
+            enc_i(0x14d, 2, 1, 5, 0x73), // csrrw x5, stimecmp, x2
+            enc_i(0x344, 0, 2, 6, 0x73), // csrr x6, mip, x0
+        ];
+        let mut cpu = cpu_with(&code);
+        cpu.set_reg(1, 0);
+        cpu.set_reg(2, u64::MAX);
+        assert_eq!(cpu.run(4), RunOutcome::Completed);
+        assert_eq!(cpu.reg(3), u64::MAX); // old stimecmp
+        assert_ne!(cpu.reg(4) & MIP_STIP, 0); // STIP pending
+        assert_eq!(cpu.reg(5), 0); // old stimecmp
+        assert_eq!(cpu.reg(6) & MIP_STIP, 0); // STIP clear again
+    }
+
+    #[test]
+    fn sv48_satp_accepted_through_cpu() {
+        // Sv48 (mode 9) is accepted via csrrw; Sv57 (mode 10) is
+        // still ignored (see sv39_satp_warl_rejects_sv57_through_cpu).
+        let code = [
+            enc_i(0x180, 1, 1, 3, 0x73), // csrrw x3, satp, x1
+            enc_i(0x180, 0, 2, 4, 0x73), // csrr x4, satp, x0
+        ];
+        let mut cpu = cpu_with(&code);
+        cpu.set_reg(1, (9u64 << 60) | 0x42);
+        assert_eq!(cpu.run(2), RunOutcome::Completed);
+        assert_eq!(cpu.reg(4), (9u64 << 60) | 0x42);
+    }
+
+    // --- Vector (RVV 1.0, Stage 3) ---
+
+    fn enc_vop(funct6: u32, funct3: u32, vm: bool, vd: u32, vs1: u32, vs2: u32) -> u32 {
+        (funct6 << 26)
+            | ((vm as u32) << 25)
+            | (vs2 << 20)
+            | (vs1 << 15)
+            | (funct3 << 12)
+            | (vd << 7)
+            | 0x57
+    }
+
+    fn enc_vsetvli(rd: u32, rs1: u32, vtype: u32) -> u32 {
+        (vtype << 20) | (rs1 << 15) | (7 << 12) | (rd << 7) | 0x57
+    }
+
+    fn enc_vsetivli(rd: u32, uimm: u32, vtype: u32) -> u32 {
+        // vsetivli: funct7 0x60 (bits 31 and 30 set) — funct7
+        // 0x40 alone is vsetvl (verified with the assembler).
+        (0x60 << 25) | (vtype << 20) | (uimm << 15) | (7 << 12) | (rd << 7) | 0x57
+    }
+
+    fn enc_vsetvl(rd: u32, rs1: u32, rs2: u32) -> u32 {
+        (0x40 << 25) | (rs2 << 20) | (rs1 << 15) | (7 << 12) | (rd << 7) | 0x57
+    }
+
+    fn enc_vload(f3: u32, nf: u32, mop: u32, vm: bool, vd: u32, rs1: u32, vs2: u32) -> u32 {
+        (nf << 29)
+            | (mop << 26)
+            | ((vm as u32) << 25)
+            | (vs2 << 20)
+            | (rs1 << 15)
+            | (f3 << 12)
+            | (vd << 7)
+            | 0x07
+    }
+
+    fn enc_vstore(f3: u32, nf: u32, mop: u32, vm: bool, vd: u32, rs1: u32, vs2: u32) -> u32 {
+        (nf << 29)
+            | (mop << 26)
+            | ((vm as u32) << 25)
+            | (vs2 << 20)
+            | (rs1 << 15)
+            | (f3 << 12)
+            | (vd << 7)
+            | 0x27
+    }
+
+    /// A CPU with VS enabled (VS=Dirty), like `cpu_with` but
+    /// with the vector unit on.
+    fn cpu_vec(code: &[u32]) -> Cpu<FlatMemory> {
+        let mut cpu = cpu_with(code);
+        cpu.csrs
+            .write(CSR_MSTATUS, cpu.csrs.raw(CSR_MSTATUS) | MSTATUS_VS_DIRTY);
+        cpu
+    }
+
+    #[test]
+    fn vector_vsetvli_vsetivli_vsetvl() {
+        // vsetvli x5, x0, e32/m1 (vtype 16): avl 0 -> VLMAX 4.
+        // vsetivli x6, 3, e8/m2 (vtype 1): vl = 3.
+        // vsetvl x7, x8, x9 (e16/m1, vtype 8): avl 5 -> vl 5
+        // (vlmax 8).
+        let code = [
+            enc_vsetvli(5, 0, 16),
+            enc_vsetivli(6, 3, 1),
+            enc_vsetvl(7, 8, 9),
+        ];
+        let mut cpu = cpu_vec(&code);
+        cpu.set_reg(8, 5);
+        cpu.set_reg(9, 8);
+        assert_eq!(cpu.run(3), RunOutcome::Completed);
+        assert_eq!(cpu.reg(5), 4);
+        assert_eq!(cpu.reg(6), 3);
+        assert_eq!(cpu.reg(7), 5);
+        assert_eq!(cpu.vec.vl, 5);
+        assert_eq!(cpu.vec.vtype, 8);
+        assert_eq!(cpu.vec.vstart, 0);
+    }
+
+    #[test]
+    fn vector_vs_off_traps_and_vill() {
+        // With VS off, vsetvli traps as illegal.
+        let code = [enc_vsetvli(5, 0, 16)];
+        let mut cpu = cpu_with(&code);
+        assert!(matches!(cpu.step(), StepOutcome::Trapped(_)));
+        // With VS on, an illegal vtype (SEW code 4) sets
+        // vl = 0 and vtype.vill, and a later vadd traps.
+        let code = [
+            enc_vsetvli(5, 0, 0x20),      // sew code 4 -> vill
+            enc_vop(0, 0, true, 1, 3, 2), // vadd.vv v1, v2, v3
+        ];
+        let mut cpu = cpu_vec(&code);
+        assert_eq!(cpu.run(1), RunOutcome::Completed);
+        assert_eq!(cpu.reg(5), 0);
+        assert_eq!(cpu.vec.vl, 0);
+        assert_ne!(cpu.vec.vtype & (1 << 63), 0);
+        assert!(matches!(cpu.step(), StepOutcome::Trapped(_)));
+    }
+
+    #[test]
+    fn vector_int_add_sub_and_scalar_forms() {
+        let code = [
+            enc_vsetvli(5, 0, 16),                // e32, m1, vl 4
+            enc_vop(0b000000, 0, true, 1, 3, 2),  // vadd.vv v1, v2, v3
+            enc_vop(0b000010, 0, true, 4, 3, 2),  // vsub.vv v4, v2, v3
+            enc_vop(0b000000, 4, true, 5, 10, 2), // vadd.vx v5, v2, x10
+            enc_vop(0b000000, 3, true, 6, 29, 2), // vadd.vi v6, v2, -3
+        ];
+        let mut cpu = cpu_vec(&code);
+        for i in 0..4u64 {
+            cpu.vec.set_elem(2, 4, i, 10 + i);
+            cpu.vec.set_elem(3, 4, i, 1 + i);
+        }
+        cpu.set_reg(10, 100);
+        assert_eq!(cpu.run(5), RunOutcome::Completed);
+        for i in 0..4u64 {
+            assert_eq!(cpu.vec.elem(1, 4, i), 11 + 2 * i);
+            assert_eq!(cpu.vec.elem(4, 4, i), 9);
+            assert_eq!(cpu.vec.elem(5, 4, i), 110 + i);
+            assert_eq!(cpu.vec.elem(6, 4, i), 7 + i);
+        }
+        assert_eq!(cpu.vec.vstart, 0);
+        // VS is Dirty after vector instructions.
+        assert_eq!(
+            cpu.csrs.raw(CSR_MSTATUS) & MSTATUS_VS_MASK,
+            MSTATUS_VS_DIRTY
+        );
+    }
+
+    #[test]
+    fn vector_masking_leaves_inactive_elements() {
+        let code = [
+            enc_vsetvli(5, 0, 16),
+            enc_vop(0b000000, 0, false, 1, 3, 2), // vadd.vv v1, v2, v3, v0.t
+        ];
+        let mut cpu = cpu_vec(&code);
+        for i in 0..4u64 {
+            cpu.vec.set_elem(2, 4, i, 10);
+            cpu.vec.set_elem(3, 4, i, 1);
+            cpu.vec.set_elem(1, 4, i, 0xdead);
+        }
+        cpu.vec.set_mask_bit(0, true);
+        cpu.vec.set_mask_bit(1, false);
+        cpu.vec.set_mask_bit(2, true);
+        cpu.vec.set_mask_bit(3, false);
+        assert_eq!(cpu.run(2), RunOutcome::Completed);
+        assert_eq!(cpu.vec.elem(1, 4, 0), 11);
+        assert_eq!(cpu.vec.elem(1, 4, 1), 0xdead);
+        assert_eq!(cpu.vec.elem(1, 4, 2), 11);
+        assert_eq!(cpu.vec.elem(1, 4, 3), 0xdead);
+    }
+
+    #[test]
+    fn vector_mclass_mul_and_mac() {
+        // vmul family (funct3 2) and vmacc family (funct3 2),
+        // plus the VX forms (funct3 6). a = vs2, b = vs1.
+        let code = [
+            enc_vsetvli(5, 0, 16),                // e32, vl 4
+            enc_vop(0b100101, 2, true, 1, 3, 2),  // vmul.vv v1, v2, v3
+            enc_vop(0b100111, 2, true, 4, 3, 2),  // vmulh.vv v4, v2, v3
+            enc_vop(0b100100, 2, true, 5, 3, 2),  // vmulhu.vv v5, v2, v3
+            enc_vop(0b101101, 2, true, 6, 3, 2),  // vmacc.vv v6, v2, v3
+            enc_vop(0b101001, 2, true, 7, 3, 2),  // vmadd.vv v7, v2, v3
+            enc_vop(0b100101, 6, true, 8, 10, 2), // vmul.vx v8, v2, x10
+        ];
+        let mut cpu = cpu_vec(&code);
+        // v2 = [-2, 3, -4, 5], v3 = [3, -2, 7, 2].
+        let a = [-2i64, 3, -4, 5];
+        let b = [3i64, -2, 7, 2];
+        for i in 0..4u64 {
+            cpu.vec.set_elem(2, 4, i, a[i as usize] as u64);
+            cpu.vec.set_elem(3, 4, i, b[i as usize] as u64);
+            cpu.vec.set_elem(6, 4, i, 100);
+            cpu.vec.set_elem(7, 4, i, 100);
+        }
+        cpu.set_reg(10, 3);
+        assert_eq!(cpu.run(7), RunOutcome::Completed);
+        for i in 0..4u64 {
+            let (x, y) = (a[i as usize], b[i as usize]);
+            assert_eq!(
+                cpu.vec.elem(1, 4, i),
+                (x.wrapping_mul(y)) as u64 & 0xffff_ffff
+            );
+            // vmulh: high 32 bits of signed * signed.
+            assert_eq!(
+                cpu.vec.elem(4, 4, i),
+                (((x as i128 * y as i128) >> 32) as u64) & 0xffff_ffff
+            );
+            // vmulhu: high 32 bits of unsigned * unsigned
+            // (of the 32-bit element values).
+            assert_eq!(
+                cpu.vec.elem(5, 4, i),
+                (((x as u32 as u128 * y as u32 as u128) >> 32) as u64) & 0xffff_ffff
+            );
+            // vmacc: 100 + a*b.
+            assert_eq!(cpu.vec.elem(6, 4, i), (100 + x * y) as u64 & 0xffff_ffff);
+            // vmadd: b*100 + a.
+            assert_eq!(cpu.vec.elem(7, 4, i), (y * 100 + x) as u64 & 0xffff_ffff);
+            // vmul.vx: a * 3.
+            assert_eq!(cpu.vec.elem(8, 4, i), (x * 3) as u64 & 0xffff_ffff);
+        }
+    }
+
+    #[test]
+    fn vector_shifts_and_narrowing() {
+        let code = [
+            enc_vsetvli(5, 0, 16),               // e32, vl 4
+            enc_vop(0b100101, 0, true, 1, 3, 2), // vsll.vv v1, v2, v3
+            enc_vop(0b101000, 0, true, 4, 3, 2), // vsrl.vv v4, v2, v3
+            enc_vop(0b101001, 0, true, 5, 3, 2), // vsra.vv v5, v2, v3
+            enc_vop(0b101010, 0, true, 7, 3, 2), // vssrl.vv v7, v2, v3
+            enc_vop(0b101100, 3, true, 8, 8, 2), // vnsrl.wi v8, v2, 8
+        ];
+        let mut cpu = cpu_vec(&code);
+        // v2 = [0x100, 0x200, -16, -1] (e32), v3 = shifts [1,2,3,4].
+        let a = [0x100u64, 0x200, (-16i64) as u64, (-1i64) as u64];
+        for i in 0..4u64 {
+            cpu.vec.set_elem(2, 4, i, a[i as usize]);
+            cpu.vec.set_elem(3, 4, i, i + 1);
+        }
+        assert_eq!(cpu.run(6), RunOutcome::Completed);
+        assert_eq!(cpu.vec.elem(1, 4, 0), 0x200);
+        assert_eq!(cpu.vec.elem(1, 4, 1), 0x800);
+        assert_eq!(cpu.vec.elem(1, 4, 2), (-16i64 << 3) as u64 & 0xffff_ffff);
+        assert_eq!(cpu.vec.elem(1, 4, 3), (-1i64 << 4) as u64 & 0xffff_ffff);
+        assert_eq!(cpu.vec.elem(4, 4, 0), 0x80);
+        assert_eq!(cpu.vec.elem(4, 4, 1), 0x80);
+        assert_eq!(cpu.vec.elem(4, 4, 2), 0x1fff_fffe); // 0xfffffff0 >> 3
+        assert_eq!(cpu.vec.elem(4, 4, 3), 0x0fff_ffff);
+        assert_eq!(cpu.vec.elem(5, 4, 0), 0x80);
+        assert_eq!(cpu.vec.elem(5, 4, 1), 0x80);
+        assert_eq!(cpu.vec.elem(5, 4, 2), (-2i64) as u64 & 0xffff_ffff);
+        assert_eq!(cpu.vec.elem(5, 4, 3), (-1i64) as u64 & 0xffff_ffff);
+        // vssrl: (a >> s) with RNE rounding; no remainder here.
+        assert_eq!(cpu.vec.elem(7, 4, 0), 0x80);
+        assert_eq!(cpu.vec.elem(7, 4, 1), 0x80);
+        // vnsrl.wi v8, v2, 8: narrow the wide view of v2.
+        // Wide element 0 = 0x0000020000000100 -> >> 8 = 0x200000001
+        // -> low 32 bits = 1.
+        assert_eq!(cpu.vec.elem(8, 4, 0), 1);
+    }
+
+    #[test]
+    fn vector_vsmul_rounding() {
+        // vsmul: (a * b) >> SEW with RNE (vxrm) rounding.
+        let code = [
+            enc_vsetvli(5, 0, 16),               // e32, vl 4
+            enc_vop(0b100111, 0, true, 1, 3, 2), // vsmul.vv v1, v2, v3
+        ];
+        let mut cpu = cpu_vec(&code);
+        // Products: 2^30, 2^31, 3*2^30, 2^32 -> >> 32 gives
+        // 0.25 -> 0, 0.5 -> 0 (ties to even), 0.75 -> 1, 1 -> 1.
+        for i in 0..4u64 {
+            cpu.vec.set_elem(2, 4, i, 0x4000_0000);
+            cpu.vec.set_elem(3, 4, i, i + 1);
+        }
+        assert_eq!(cpu.run(2), RunOutcome::Completed);
+        assert_eq!(cpu.vec.elem(1, 4, 0), 0);
+        assert_eq!(cpu.vec.elem(1, 4, 1), 0);
+        assert_eq!(cpu.vec.elem(1, 4, 2), 1);
+        assert_eq!(cpu.vec.elem(1, 4, 3), 1);
+    }
+
+    #[test]
+    fn vector_fp_fma_sgnj_moves() {
+        let code = [
+            enc_vsetvli(5, 0, 16),               // e32, vl 4
+            enc_vop(0b101100, 1, true, 1, 3, 2), // vfmacc.vv v1, v2, v3
+            enc_vop(0b101000, 1, true, 4, 3, 2), // vfmadd.vv v4, v2, v3
+            enc_vop(0b001000, 1, true, 5, 3, 2), // vfsgnj.vv v5, v2, v3
+            enc_vop(0b001001, 1, true, 6, 3, 2), // vfsgnjn.vv v6, v2, v3
+            enc_vop(0b001010, 1, true, 7, 3, 2), // vfsgnjx.vv v7, v2, v3
+        ];
+        let mut cpu = cpu_vec(&code);
+        // v2 = [1.5, -2.0, 3.0, -4.0], v3 = [2.0, 2.0, -2.0, -2.0].
+        let a = [1.5f32, -2.0, 3.0, -4.0];
+        let b = [2.0f32, 2.0, -2.0, -2.0];
+        for i in 0..4u64 {
+            cpu.vec.set_elem(2, 4, i, a[i as usize].to_bits() as u64);
+            cpu.vec.set_elem(3, 4, i, b[i as usize].to_bits() as u64);
+            cpu.vec.set_elem(1, 4, i, 10.0f32.to_bits() as u64);
+            cpu.vec.set_elem(4, 4, i, 10.0f32.to_bits() as u64);
+        }
+        assert_eq!(cpu.run(6), RunOutcome::Completed);
+        for i in 0..4u64 {
+            // vfmacc: 10 + a*b.
+            assert_eq!(
+                f32::from_bits(cpu.vec.elem(1, 4, i) as u32),
+                10.0 + a[i as usize] * b[i as usize]
+            );
+            // vfmadd: b*10 + a.
+            assert_eq!(
+                f32::from_bits(cpu.vec.elem(4, 4, i) as u32),
+                b[i as usize] * 10.0 + a[i as usize]
+            );
+            // vfsgnj: sign of b (vs1), magnitude of a (vs2).
+            let want = a[i as usize].abs()
+                * if b[i as usize].is_sign_negative() {
+                    -1.0
+                } else {
+                    1.0
+                };
+            assert_eq!(f32::from_bits(cpu.vec.elem(5, 4, i) as u32), want);
+            // vfsgnjn: negated sign of b.
+            let want = a[i as usize].abs()
+                * if b[i as usize].is_sign_negative() {
+                    1.0
+                } else {
+                    -1.0
+                };
+            assert_eq!(f32::from_bits(cpu.vec.elem(6, 4, i) as u32), want);
+            // vfsgnjx: sign of a XOR sign of b.
+            let neg = a[i as usize].is_sign_negative() ^ b[i as usize].is_sign_negative();
+            let want = a[i as usize].abs() * if neg { -1.0 } else { 1.0 };
+            assert_eq!(f32::from_bits(cpu.vec.elem(7, 4, i) as u32), want);
+        }
+        // vfmv.f.s / vfmv.s.f round trip.
+        let code = [
+            enc_vsetvli(5, 0, 16),
+            enc_vop(0b010000, 1, true, 10, 0, 2), // vfmv.f.s f10, v2
+            enc_vop(0b010000, 5, true, 1, 10, 0), // vfmv.s.f v1, f10
+        ];
+        let mut cpu = cpu_vec(&code);
+        cpu.vec.set_elem(2, 4, 0, 2.5f32.to_bits() as u64);
+        assert_eq!(cpu.run(3), RunOutcome::Completed);
+        assert_eq!(cpu.f32_of(10), 2.5);
+        assert_eq!(f32::from_bits(cpu.vec.elem(1, 4, 0) as u32), 2.5);
+    }
+
+    #[test]
+    fn vector_unmasked_ma_does_not_clobber() {
+        // Regression: fill_masked_off_ones used to fill by
+        // v0's bits even for unmasked (vm == 1) operations, so
+        // with ma set and v0 all zero it overwrote every freshly
+        // written element with 0xFF. v0 is not a mask for an
+        // unmasked op, so the results must survive.
+        let code = [
+            enc_vsetvli(5, 0, 208),              // e32, m1, ta, ma
+            enc_vop(0b000000, 0, true, 1, 3, 2), // vadd.vv v1, v2, v3
+        ];
+        let mut cpu = cpu_vec(&code);
+        for i in 0..4u64 {
+            cpu.vec.set_elem(2, 4, i, 10);
+            cpu.vec.set_elem(3, 4, i, 1);
+        }
+        assert_eq!(cpu.run(2), RunOutcome::Completed);
+        for i in 0..4u64 {
+            assert_eq!(cpu.vec.elem(1, 4, i), 11);
+        }
+    }
+
+    #[test]
+    fn vector_unit_load_store_round_trip() {
+        let code = [
+            enc_u(2, 10, 0x37),                  // lui x10, 2 (0x2000)
+            enc_u(3, 11, 0x37),                  // lui x11, 3 (0x3000)
+            enc_vsetvli(5, 0, 16),               // e32, vl 4
+            enc_vload(6, 0, 0, true, 1, 10, 0),  // vle32.v v1, (x10)
+            enc_vstore(6, 0, 0, true, 1, 11, 0), // vse32.v v1, (x11)
+        ];
+        let mut cpu = cpu_vec(&code);
+        let data: Vec<u8> = (0..4u32)
+            .flat_map(|i| (100 + i * 10).to_le_bytes())
+            .collect();
+        assert!(cpu.bus.write_bytes(0x2000, &data));
+        assert_eq!(cpu.run(5), RunOutcome::Completed);
+        for i in 0..4u64 {
+            assert_eq!(cpu.vec.elem(1, 4, i), 100 + i * 10);
+            assert_eq!(
+                cpu.bus.read_u32(0x3000 + i * 4).unwrap(),
+                100 + i as u32 * 10
+            );
+        }
+    }
+
+    #[test]
+    fn vector_strided_and_indexed_loads() {
+        let code = [
+            enc_u(2, 10, 0x37),                  // lui x10, 2
+            enc_vsetvli(5, 0, 16),               // e32, vl 4
+            enc_vload(6, 0, 2, true, 1, 10, 11), // vlse32.v v1, (x10), x11
+            enc_vload(6, 0, 1, true, 4, 10, 2),  // vluxei32.v v4, (x10), v2
+        ];
+        let mut cpu = cpu_vec(&code);
+        cpu.set_reg(11, 8); // stride 8
+        for i in 0..8u64 {
+            assert!(cpu.bus.write_u32(0x2000 + i * 4, 1000 + i as u32).is_ok());
+        }
+        for i in 0..4u64 {
+            cpu.vec.set_elem(2, 4, i, (3 - i) * 8); // indices 24, 16, 8, 0
+        }
+        assert_eq!(cpu.run(4), RunOutcome::Completed);
+        assert_eq!(cpu.vec.elem(1, 4, 0), 1000);
+        assert_eq!(cpu.vec.elem(1, 4, 1), 1002);
+        assert_eq!(cpu.vec.elem(1, 4, 2), 1004);
+        assert_eq!(cpu.vec.elem(1, 4, 3), 1006);
+        assert_eq!(cpu.vec.elem(4, 4, 0), 1006);
+        assert_eq!(cpu.vec.elem(4, 4, 1), 1004);
+        assert_eq!(cpu.vec.elem(4, 4, 2), 1002);
+        assert_eq!(cpu.vec.elem(4, 4, 3), 1000);
+    }
+
+    #[test]
+    fn vector_segment_load_store() {
+        let code = [
+            enc_u(2, 10, 0x37),                  // lui x10, 2
+            enc_u(3, 11, 0x37),                  // lui x11, 3
+            enc_vsetvli(5, 0, 16),               // e32, vl 4
+            enc_vload(6, 1, 0, true, 4, 10, 0),  // vlseg2e32.v v4, (x10)
+            enc_vstore(6, 1, 0, true, 4, 11, 0), // vsseg2e32.v v4, (x11)
+        ];
+        let mut cpu = cpu_vec(&code);
+        // Interleaved: a0 b0 a1 b1 a2 b2 a3 b3.
+        let mut data = Vec::new();
+        for i in 0..4u32 {
+            data.extend_from_slice(&(10 + i).to_le_bytes());
+            data.extend_from_slice(&(20 + i).to_le_bytes());
+        }
+        assert!(cpu.bus.write_bytes(0x2000, &data));
+        assert_eq!(cpu.run(5), RunOutcome::Completed);
+        for i in 0..4u64 {
+            assert_eq!(cpu.vec.elem(4, 4, i), 10 + i);
+            assert_eq!(cpu.vec.elem(5, 4, i), 20 + i);
+            assert_eq!(cpu.bus.read_u32(0x3000 + i * 8).unwrap(), 10 + i as u32);
+            assert_eq!(cpu.bus.read_u32(0x3000 + i * 8 + 4).unwrap(), 20 + i as u32);
+        }
+    }
+
+    #[test]
+    fn vector_fp_add_mul() {
+        let code = [
+            enc_vsetvli(5, 0, 16),               // e32, vl 4
+            enc_vop(0b000000, 1, true, 1, 3, 2), // vfadd.vv v1, v2, v3
+            enc_vop(0b100100, 1, true, 4, 3, 2), // vfmul.vv v4, v2, v3
+        ];
+        let mut cpu = cpu_vec(&code);
+        for i in 0..4u64 {
+            cpu.vec
+                .set_elem(2, 4, i, (1.5f32 + i as f32).to_bits() as u64);
+            cpu.vec.set_elem(3, 4, i, 2.0f32.to_bits() as u64);
+        }
+        assert_eq!(cpu.run(3), RunOutcome::Completed);
+        for i in 0..4u64 {
+            assert_eq!(f32::from_bits(cpu.vec.elem(1, 4, i) as u32), 3.5 + i as f32);
+            assert_eq!(
+                f32::from_bits(cpu.vec.elem(4, 4, i) as u32),
+                (1.5 + i as f32) * 2.0
+            );
+        }
+        // Half precision: 1.0..8.0 plus 1.0 -> 2.0..9.0.
+        // (f16 bits: 1.0 = 0x3c00, 2.0 = 0x4000, 3.0 = 0x4200,
+        // 4.0 = 0x4400, 5.0 = 0x4500, 6.0 = 0x4600, 7.0 = 0x4700,
+        // 8.0 = 0x4800, 9.0 = 0x4900.)
+        let code = [
+            enc_vsetvli(5, 0, 8),                // e16, m1, vl 8
+            enc_vop(0b000000, 1, true, 1, 3, 2), // vfadd.vv v1, v2, v3
+        ];
+        let mut cpu = cpu_vec(&code);
+        let h = [
+            0x3c00u64, 0x4000, 0x4200, 0x4400, 0x4500, 0x4600, 0x4700, 0x4800,
+        ];
+        let want = [
+            0x4000u64, 0x4200, 0x4400, 0x4500, 0x4600, 0x4700, 0x4800, 0x4880,
+        ];
+        for i in 0..8u64 {
+            cpu.vec.set_elem(2, 2, i, h[i as usize]);
+            cpu.vec.set_elem(3, 2, i, 0x3c00);
+        }
+        assert_eq!(cpu.run(2), RunOutcome::Completed);
+        for i in 0..8u64 {
+            assert_eq!(cpu.vec.elem(1, 2, i), want[i as usize]);
+        }
+    }
+
+    #[test]
+    fn vector_vstart_resumes_and_clears() {
+        let code = [
+            enc_vsetvli(5, 0, 16),
+            enc_vop(0b000000, 0, true, 1, 3, 2), // vadd.vv v1, v2, v3
+        ];
+        let mut cpu = cpu_vec(&code);
+        for i in 0..4u64 {
+            cpu.vec.set_elem(2, 4, i, 10);
+            cpu.vec.set_elem(3, 4, i, 1);
+            cpu.vec.set_elem(1, 4, i, 0xdead);
+        }
+        assert_eq!(cpu.run(1), RunOutcome::Completed);
+        cpu.vec.vstart = 2;
+        assert_eq!(cpu.run(1), RunOutcome::Completed);
+        assert_eq!(cpu.vec.elem(1, 4, 0), 0xdead);
+        assert_eq!(cpu.vec.elem(1, 4, 1), 0xdead);
+        assert_eq!(cpu.vec.elem(1, 4, 2), 11);
+        assert_eq!(cpu.vec.elem(1, 4, 3), 11);
+        assert_eq!(cpu.vec.vstart, 0);
+    }
+
+    #[test]
+    fn vector_compare_and_mask_logic() {
+        let code = [
+            enc_vsetvli(5, 0, 16),
+            enc_vop(0b011000, 0, true, 1, 3, 2), // vmseq.vv v1, v2, v3
+            enc_vop(0b011001, 2, true, 4, 6, 5), // vmand.mm v4, v5, v6
+        ];
+        let mut cpu = cpu_vec(&code);
+        for i in 0..4u64 {
+            cpu.vec.set_elem(2, 4, i, i);
+            cpu.vec.set_elem(3, 4, i, if i % 2 == 0 { i } else { 99 });
+        }
+        // Mask operands for vmand live in their own registers
+        // (mask bits share bytes with element data, so writing
+        // them into v2/v3 would corrupt the vmseq operands):
+        // v5 bits 0,1 set; v6 bits 1,2 set.
+        cpu.vec.set_mask_bit_in(5, 0, true);
+        cpu.vec.set_mask_bit_in(5, 1, true);
+        cpu.vec.set_mask_bit_in(6, 1, true);
+        cpu.vec.set_mask_bit_in(6, 2, true);
+        assert_eq!(cpu.run(3), RunOutcome::Completed);
+        // vmseq: elements 0 and 2 equal.
+        assert!(cpu.v_mask_of(1, 0));
+        assert!(!cpu.v_mask_of(1, 1));
+        assert!(cpu.v_mask_of(1, 2));
+        assert!(!cpu.v_mask_of(1, 3));
+        // vmand: only bit 1 is set in both.
+        assert!(!cpu.v_mask_of(4, 0));
+        assert!(cpu.v_mask_of(4, 1));
+        assert!(!cpu.v_mask_of(4, 2));
+        assert!(!cpu.v_mask_of(4, 3));
+    }
+
+    #[test]
+    fn vector_reduction_and_widening() {
+        let code = [
+            enc_vsetvli(5, 0, 16),
+            enc_vop(0b000000, 2, true, 1, 3, 2), // vredsum.vs v1, v2, v3
+            enc_vop(0b110000, 2, true, 4, 3, 2), // vwaddu.vv v4, v2, v3
+            enc_vop(0b110000, 6, true, 7, 10, 2), // vwaddu.vx v7, v2, x10
+        ];
+        let mut cpu = cpu_vec(&code);
+        for i in 0..4u64 {
+            cpu.vec.set_elem(2, 4, i, i + 1);
+            cpu.vec.set_elem(3, 4, i, 10);
+        }
+        cpu.set_reg(10, 100);
+        assert_eq!(cpu.run(4), RunOutcome::Completed);
+        assert_eq!(cpu.vec.elem(1, 4, 0), 20); // 10 + 1+2+3+4
+        for i in 0..4u64 {
+            assert_eq!(cpu.vec.elem(4, 8, i), 11 + i);
+            assert_eq!(cpu.vec.elem(7, 8, i), 101 + i);
+        }
+    }
+
+    #[test]
+    fn vector_carry_add_uses_v0_as_operand() {
+        // vadc/vmadc take the carry-in from v0 and write every
+        // element (v0 is an operand, not a predication mask).
+        let code = [
+            enc_vsetvli(5, 0, 16),
+            enc_vop(0b010000, 0, false, 1, 3, 2), // vadc.vvm v1, v2, v3, v0
+            enc_vop(0b010001, 0, false, 4, 3, 2), // vmadc.vvm v4, v2, v3, v0
+        ];
+        let mut cpu = cpu_vec(&code);
+        cpu.vec.set_elem(2, 4, 0, 0xffff_ffff);
+        cpu.vec.set_elem(3, 4, 0, 1);
+        for i in 1..4u64 {
+            cpu.vec.set_elem(2, 4, i, 5);
+            cpu.vec.set_elem(3, 4, i, 1);
+        }
+        cpu.vec.set_mask_bit(1, true); // carry-in for element 1
+        assert_eq!(cpu.run(3), RunOutcome::Completed);
+        assert_eq!(cpu.vec.elem(1, 4, 0), 0); // 0xffffffff + 1 wraps
+        assert_eq!(cpu.vec.elem(1, 4, 1), 7); // 5 + 1 + carry 1
+        assert_eq!(cpu.vec.elem(1, 4, 2), 6);
+        assert_eq!(cpu.vec.elem(1, 4, 3), 6);
+        assert!(cpu.v_mask_of(4, 0)); // carry out of element 0
+        assert!(!cpu.v_mask_of(4, 1));
+        assert!(!cpu.v_mask_of(4, 2));
+        assert!(!cpu.v_mask_of(4, 3));
+    }
+
+    #[test]
+    fn vector_slide_and_gather() {
+        let code = [
+            enc_vsetvli(5, 0, 16),
+            enc_vop(0b001110, 4, true, 1, 10, 2), // vslideup.vx v1, v2, x10
+            enc_vop(0b001100, 0, true, 4, 3, 2),  // vrgather.vv v4, v2, v3
+        ];
+        let mut cpu = cpu_vec(&code);
+        for i in 0..4u64 {
+            cpu.vec.set_elem(2, 4, i, 10 + i);
+            cpu.vec.set_elem(3, 4, i, 3 - i);
+            cpu.vec.set_elem(1, 4, i, 0xdead);
+        }
+        cpu.set_reg(10, 2);
+        assert_eq!(cpu.run(3), RunOutcome::Completed);
+        assert_eq!(cpu.vec.elem(1, 4, 0), 0xdead);
+        assert_eq!(cpu.vec.elem(1, 4, 1), 0xdead);
+        assert_eq!(cpu.vec.elem(1, 4, 2), 10);
+        assert_eq!(cpu.vec.elem(1, 4, 3), 11);
+        assert_eq!(cpu.vec.elem(4, 4, 0), 13);
+        assert_eq!(cpu.vec.elem(4, 4, 1), 12);
+        assert_eq!(cpu.vec.elem(4, 4, 2), 11);
+        assert_eq!(cpu.vec.elem(4, 4, 3), 10);
+    }
+
+    #[test]
+    fn vector_merge_and_move() {
+        let code = [
+            enc_vsetvli(5, 0, 16),
+            enc_vop(0b010111, 0, false, 1, 3, 2), // vmerge.vvm v1, v2, v3, v0
+            enc_vop(0b010111, 4, true, 4, 10, 0), // vmv.v.x v4, x10
+        ];
+        let mut cpu = cpu_vec(&code);
+        for i in 0..4u64 {
+            cpu.vec.set_elem(2, 4, i, 100 + i);
+            cpu.vec.set_elem(3, 4, i, 200 + i);
+        }
+        cpu.vec.set_mask_bit(0, true);
+        cpu.vec.set_mask_bit(1, false);
+        cpu.vec.set_mask_bit(2, true);
+        cpu.vec.set_mask_bit(3, false);
+        cpu.set_reg(10, 42);
+        assert_eq!(cpu.run(3), RunOutcome::Completed);
+        assert_eq!(cpu.vec.elem(1, 4, 0), 200);
+        assert_eq!(cpu.vec.elem(1, 4, 1), 101);
+        assert_eq!(cpu.vec.elem(1, 4, 2), 202);
+        assert_eq!(cpu.vec.elem(1, 4, 3), 103);
+        for i in 0..4u64 {
+            assert_eq!(cpu.vec.elem(4, 4, i), 42);
+        }
+    }
+
+    #[test]
+    fn vector_csrs_vlenb_vl_vtype_vstart() {
+        let code = [
+            enc_i(0xc22, 0, 2, 5, 0x73), // csrr x5, vlenb
+            enc_vsetvli(6, 0, 16),       // e32, vl 4
+            enc_i(0xc20, 0, 2, 7, 0x73), // csrr x7, vl
+            enc_i(0xc21, 0, 2, 8, 0x73), // csrr x8, vtype
+            enc_i(0x008, 0, 2, 9, 0x73), // csrr x9, vstart
+        ];
+        let mut cpu = cpu_vec(&code);
+        assert_eq!(cpu.run(5), RunOutcome::Completed);
+        assert_eq!(cpu.reg(5), 16); // vlenb, readable with VS on
+        assert_eq!(cpu.reg(6), 4); // vl from vsetvli
+        assert_eq!(cpu.reg(7), 4);
+        assert_eq!(cpu.reg(8), 16);
+        assert_eq!(cpu.reg(9), 0);
+        // vlenb is readable even with VS off; vl is not.
+        let mut cpu = cpu_with(&[enc_i(0xc22, 0, 2, 5, 0x73)]);
+        assert_eq!(cpu.run(1), RunOutcome::Completed);
+        assert_eq!(cpu.reg(5), 16);
+        let mut cpu = cpu_with(&[enc_i(0xc20, 0, 2, 5, 0x73)]);
+        assert!(matches!(cpu.step(), StepOutcome::Trapped(_)));
+    }
+
+    #[test]
+    fn vector_load_fault_sets_vstart() {
+        let code = [
+            enc_u(0x20, 10, 0x37),              // lui x10, 0x20 (0x20000, unmapped)
+            enc_vsetvli(5, 0, 16),              // e32, vl 4
+            enc_vload(6, 0, 0, true, 1, 10, 0), // vle32.v v1, (x10)
+        ];
+        let mut cpu = cpu_vec(&code);
+        assert_eq!(cpu.run(2), RunOutcome::Completed);
+        assert!(matches!(cpu.step(), StepOutcome::Trapped(_)));
+        assert_eq!(cpu.vec.vstart, 0); // faulted on element 0
+    }
+
+    #[test]
+    fn vector_decode_encodings() {
+        use crate::decode::decode;
+        // vadd.vv v1, v2, v3
+        assert!(matches!(
+            decode(enc_vop(0, 0, true, 1, 3, 2)),
+            Instruction::VOp {
+                funct6: 0,
+                funct3: 0,
+                ..
+            }
+        ));
+        // vle32.v v1, (x10)
+        assert!(matches!(
+            decode(enc_vload(6, 0, 0, true, 1, 10, 0)),
+            Instruction::VLoad {
+                eew: 32,
+                mop: 0,
+                ..
+            }
+        ));
+        // vse32.v v1, (x10)
+        assert!(matches!(
+            decode(enc_vstore(6, 0, 0, true, 1, 10, 0)),
+            Instruction::VStore { eew: 32, .. }
+        ));
+        // vsetvli / vsetivli / vsetvl
+        assert!(matches!(
+            decode(enc_vsetvli(5, 0, 16)),
+            Instruction::VSet { kind: 0, .. }
+        ));
+        assert!(matches!(
+            decode(enc_vsetivli(5, 3, 16)),
+            Instruction::VSet { kind: 1, .. }
+        ));
+        assert!(matches!(
+            decode(enc_vsetvl(5, 6, 7)),
+            Instruction::VSet { kind: 2, .. }
+        ));
+        // misa has the V bit after Cpu::new.
+        let cpu = cpu_vec(&[]);
+        assert_ne!(cpu.csrs.raw(CSR_MISA) & (1 << 21), 0);
+    }
+
+    const HRET: u32 = 0x2020_0073;
+
+    /// HLV encoding: funct7 (bits 31:25), rs2 sub-opcode, rs1,
+    /// funct3 4, rd, opcode 0x73.
+    fn enc_hlv(funct7: u32, rs2: u32, rs1: u32, rd: u32) -> u32 {
+        (funct7 << 25) | (rs2 << 20) | (rs1 << 15) | (4 << 12) | (rd << 7) | 0x73
+    }
+
+    /// HSV encoding: funct7, rs2 (data), rs1, funct3 4, rd=0.
+    fn enc_hsv(funct7: u32, rs2: u32, rs1: u32) -> u32 {
+        (funct7 << 25) | (rs2 << 20) | (rs1 << 15) | (4 << 12) | 0x73
+    }
+
+    /// HFENCE encoding: funct7, rs1, rs2, funct3 0, rd=0.
+    fn enc_hfence(funct7: u32, rs1: u32, rs2: u32) -> u32 {
+        (funct7 << 25) | (rs2 << 20) | (rs1 << 15) | 0x73
+    }
+
+    fn pte(ppn: u64, flags: u64) -> u64 {
+        (ppn << 10) | flags
+    }
+
+    /// A CPU in HS-mode on a translating bus, with a guest set
+    /// up: VS-stage (vsatp Sv39, root PPN 3) maps VA 0x1000 ->
+    /// GPA 0x1000 (guest data, byte 0x42 at PA 0x2000) and VA
+    /// 0x2000 -> GPA 0x2000 (guest code, the program itself at
+    /// PA 0x1000); the G-stage (hgatp Sv39x4, root PPN 12)
+    /// maps GPA 0x1000 -> PA 0x2000, GPA 0x2000 -> PA 0x1000,
+    /// and identity-maps the VS table pages. Code runs at
+    /// 0x1000 in HS-mode (satp Bare) or at 0x2000 in VS-mode.
+    fn cpu_hyp(code: &[u32]) -> Cpu<Sv39Memory<FlatMemory>> {
+        let mut phys = FlatMemory::new(0, 0x10000);
+        let mut bytes = Vec::new();
+        for word in code {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        assert!(phys.write_bytes(0x1000, &bytes));
+        let w = |m: &mut FlatMemory, addr: u64, v: u64| {
+            m.write_u64(addr, v).unwrap();
+        };
+        // S-page leaf (no U): a VS-mode fetch may not come
+        // from a U page, and HLV at VS effective privilege
+        // needs no SUM for an S page.
+        let s_leaf = 1 | 2 | 4 | 8 | 0x40 | 0x80;
+        // G-stage leaves need U (privilege is always U there).
+        let g_leaf = s_leaf | 16;
+        w(&mut phys, 0x3000, pte(4, 1)); // VS root[0] -> L1
+        w(&mut phys, 0x4000, pte(5, 1)); // VS L1[0] -> L0
+        w(&mut phys, 0x5008, pte(1, s_leaf)); // VA 0x1000 -> GPA 0x1000
+        w(&mut phys, 0x5010, pte(2, s_leaf)); // VA 0x2000 -> GPA 0x2000
+        w(&mut phys, 0xc000, pte(13, 1)); // G root[0] -> L1
+        w(&mut phys, 0xd000, pte(14, 1)); // G L1[0] -> L0
+        w(&mut phys, 0xe008, pte(2, g_leaf)); // GPA 0x1000 -> PA 0x2000
+        w(&mut phys, 0xe010, pte(1, g_leaf)); // GPA 0x2000 -> PA 0x1000
+        w(&mut phys, 0xe018, pte(3, g_leaf)); // VS tables identity
+        w(&mut phys, 0xe020, pte(4, g_leaf));
+        w(&mut phys, 0xe028, pte(5, g_leaf));
+        phys.write_u8(0x2000, 0x42).unwrap();
+        let mut cpu = Cpu::new(Sv39Memory::new(phys));
+        cpu.pc = 0x1000;
+        cpu.privilege = PrivilegeMode::Supervisor;
+        cpu.csrs.raw_write(CSR_HGATP, (8u64 << 60) | 12);
+        cpu.csrs.raw_write(CSR_VSATP, (8u64 << 60) | 3);
+        cpu.csrs.raw_write(CSR_HSTATUS, HSTATUS_SPVP);
+        cpu.csrs.raw_write(CSR_VSSTATUS, MSTATUS_SUM);
+        cpu.csrs.raw_write(CSR_MTVEC, 0x8000);
+        // (Stage 8, PMP): the firmware grant, as in cpu_sv39 —
+        // without it the per-step PMP push (all-OFF) would deny
+        // every HS/VS-mode access.
+        cpu.csrs.apply_firmware_pmp();
+        cpu
+    }
+
+    #[test]
+    fn hypervisor_hlv_reads_guest_memory() {
+        // lui x10, 1 (x10 = 0x1000); hlv.b x11, (x10).
+        let mut cpu = cpu_hyp(&[enc_u(1, 10, 0x37), enc_hlv(0x30, 0, 10, 11)]);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.reg(11), 0x42);
+        // hlv.bu of the same byte is also 0x42; hlv.w reads
+        // the word at PA 0x2000 (0x42 followed by zeros).
+        let mut cpu = cpu_hyp(&[enc_u(1, 10, 0x37), enc_hlv(0x34, 0, 10, 11)]);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.reg(11), 0x42);
+    }
+
+    #[test]
+    fn hypervisor_hsv_writes_guest_memory() {
+        // lui x10, 1; addi x12, x0, 0x77; hsv.b x12, (x10).
+        let mut cpu = cpu_hyp(&[
+            enc_u(1, 10, 0x37),
+            enc_i(0x77, 0, 0, 12, 0x13),
+            enc_hsv(0x31, 12, 10),
+        ]);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.bus.inner().read_u8(0x2000), Ok(0x77));
+        // The host's own page at PA 0x1000 is untouched.
+        assert_ne!(cpu.bus.inner().read_u8(0x1000), Ok(0x77));
+    }
+
+    #[test]
+    fn hypervisor_hlv_traps_in_vs_and_u_modes() {
+        // HLV in VS-mode is a virtual-instruction exception (22).
+        let mut cpu = cpu_hyp(&[enc_hlv(0x30, 0, 10, 11)]);
+        cpu.bus
+            .inner()
+            .write_u32(0x2000, enc_hlv(0x30, 0, 10, 11))
+            .unwrap();
+        cpu.virt = true;
+        cpu.pc = 0x2000;
+        cpu.set_reg(10, 0x1000);
+        assert_eq!(
+            cpu.step(),
+            StepOutcome::Trapped(Trap::new(
+                TrapKind::VirtualInstruction,
+                enc_hlv(0x30, 0, 10, 11) as u64
+            ))
+        );
+        assert_eq!(cpu.csrs.raw(CSR_MCAUSE), 22);
+        assert_eq!(cpu.pc, 0x8000);
+        // HLV in U-mode with HU=0 is illegal (2).
+        let mut cpu = cpu_hyp(&[enc_u(1, 10, 0x37), enc_hlv(0x30, 0, 10, 11)]);
+        cpu.privilege = PrivilegeMode::User;
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(
+            cpu.step(),
+            StepOutcome::Trapped(Trap::new(
+                TrapKind::IllegalInstruction,
+                enc_hlv(0x30, 0, 10, 11) as u64
+            ))
+        );
+        assert_eq!(cpu.csrs.raw(CSR_MCAUSE), 2);
+        // HLV in U-mode with HU=1 works like HS-mode.
+        let mut cpu = cpu_hyp(&[enc_u(1, 10, 0x37), enc_hlv(0x30, 0, 10, 11)]);
+        cpu.privilege = PrivilegeMode::User;
+        cpu.csrs.raw_write(CSR_HSTATUS, HSTATUS_SPVP | HSTATUS_HU);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.reg(11), 0x42);
+    }
+
+    #[test]
+    fn hypervisor_hfence_privilege_rules() {
+        // HFENCE.VVMA in HS-mode just flushes: Ran.
+        let mut cpu = cpu_hyp(&[enc_hfence(0x11, 0, 0)]);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        // HFENCE.GVMA in HS-mode with TVM=0: Ran.
+        let mut cpu = cpu_hyp(&[enc_hfence(0x31, 0, 0)]);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        // HFENCE.GVMA in HS-mode with TVM=1: illegal.
+        let mut cpu = cpu_hyp(&[enc_hfence(0x31, 0, 0)]);
+        cpu.csrs
+            .raw_write(CSR_MSTATUS, cpu.csrs.raw(CSR_MSTATUS) | MSTATUS_TVM);
+        assert_eq!(
+            cpu.step(),
+            StepOutcome::Trapped(Trap::new(
+                TrapKind::IllegalInstruction,
+                enc_hfence(0x31, 0, 0) as u64
+            ))
+        );
+        // HFENCE.VVMA in VS-mode: virtual instruction.
+        let mut cpu = cpu_hyp(&[enc_hfence(0x11, 0, 0)]);
+        cpu.bus
+            .inner()
+            .write_u32(0x2000, enc_hfence(0x11, 0, 0))
+            .unwrap();
+        cpu.virt = true;
+        cpu.pc = 0x2000;
+        assert_eq!(
+            cpu.step(),
+            StepOutcome::Trapped(Trap::new(
+                TrapKind::VirtualInstruction,
+                enc_hfence(0x11, 0, 0) as u64
+            ))
+        );
+        assert_eq!(cpu.csrs.raw(CSR_MCAUSE), 22);
+        // HFENCE.VVMA in U-mode: illegal.
+        let mut cpu = cpu_hyp(&[enc_hfence(0x11, 0, 0)]);
+        cpu.privilege = PrivilegeMode::User;
+        assert_eq!(
+            cpu.step(),
+            StepOutcome::Trapped(Trap::new(
+                TrapKind::IllegalInstruction,
+                enc_hfence(0x11, 0, 0) as u64
+            ))
+        );
+    }
+
+    #[test]
+    fn hypervisor_virtual_timer_interrupt_to_vs() {
+        // A VS timer interrupt (VSTIP from vstimecmp) delegated
+        // by mideleg + hideleg goes to VS, reported in vscause
+        // as the S-level timer code (5), not the VS code (6).
+        let mut cpu = cpu_hyp(&[enc_i(0, 0, 0, 0, 0x13)]);
+        cpu.virt = true;
+        cpu.pc = 0x2000;
+        cpu.csrs.raw_write(CSR_VSSTATUS, MSTATUS_SIE);
+        cpu.csrs.raw_write(CSR_VSTVEC, 0x9000);
+        cpu.csrs.raw_write(CSR_MIDELEG, 1 << 6);
+        cpu.csrs.raw_write(CSR_HIDELEG, 1 << 6);
+        cpu.csrs.raw_write(CSR_MIE, MIP_VSTIP);
+        cpu.csrs.raw_write(CSR_VSTIMECMP, 0);
+        assert_eq!(cpu.step(), StepOutcome::Interrupt(6));
+        assert_eq!(cpu.pc, 0x9000);
+        assert_eq!(cpu.csrs.raw(CSR_VSCAUSE), (1u64 << 63) | 5);
+        assert_eq!(cpu.csrs.raw(CSR_VSEPC), 0x2000);
+        assert!(cpu.virt);
+        assert_eq!(cpu.privilege, PrivilegeMode::Supervisor);
+    }
+
+    #[test]
+    fn hypervisor_trap_delegated_to_vs() {
+        // A VS load page fault (cause 13) delegated by medeleg
+        // + hedeleg goes to VS: vsepc/vscause/vstval written,
+        // pc = vstvec, V stays 1.
+        let mut cpu = cpu_hyp(&[enc_i(0, 0, 2, 11, 0x03)]);
+        cpu.virt = true;
+        cpu.pc = 0x2000;
+        cpu.csrs.raw_write(CSR_VSTVEC, 0x9000);
+        cpu.csrs.raw_write(CSR_MEDELEG, 1 << 13);
+        cpu.csrs.raw_write(CSR_HEDELEG, 1 << 13);
+        assert_eq!(
+            cpu.step(),
+            StepOutcome::Trapped(Trap::new(TrapKind::LoadPageFault, 0))
+        );
+        assert_eq!(cpu.csrs.raw(CSR_VSCAUSE), 13);
+        assert_eq!(cpu.csrs.raw(CSR_VSEPC), 0x2000);
+        assert_eq!(cpu.csrs.raw(CSR_VSTVAL), 0);
+        assert_eq!(cpu.pc, 0x9000);
+        assert!(cpu.virt);
+    }
+
+    #[test]
+    fn hypervisor_guest_page_fault_to_hs_with_htval() {
+        // A G-stage fault (cause 21) is never delegated to VS,
+        // even with hedeleg bit 21 set: it goes to HS with
+        // stval = the guest VA, htval = GPA>>2, hstatus SPV=1
+        // (was a guest) and SPVP=1 (was VS), GVA=1.
+        let mut cpu = cpu_hyp(&[enc_u(1, 10, 0x37), enc_i(0, 10, 2, 11, 0x03)]);
+        cpu.virt = true;
+        cpu.pc = 0x2000;
+        cpu.bus.inner().write_u64(0xe008, 0).unwrap();
+        cpu.csrs.raw_write(CSR_MEDELEG, 1 << 21);
+        cpu.csrs.raw_write(CSR_HEDELEG, 1 << 21);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(
+            cpu.step(),
+            StepOutcome::Trapped(Trap::new(TrapKind::LoadGuestPageFault, 0x1000))
+        );
+        assert_eq!(cpu.csrs.raw(CSR_SCAUSE), 21);
+        assert_eq!(cpu.csrs.raw(CSR_SEPC), 0x2004);
+        assert_eq!(cpu.csrs.raw(CSR_STVAL), 0x1000);
+        assert_eq!(cpu.csrs.raw(CSR_HTVAL), 0x400);
+        let hs = cpu.csrs.raw(CSR_HSTATUS);
+        assert_ne!(hs & HSTATUS_SPV, 0);
+        assert_ne!(hs & HSTATUS_SPVP, 0);
+        assert_ne!(hs & HSTATUS_GVA, 0);
+        assert!(!cpu.virt);
+        assert_eq!(cpu.privilege, PrivilegeMode::Supervisor);
+    }
+
+    #[test]
+    fn hypervisor_sret_and_hret_return_to_vs() {
+        // SRET in HS-mode sets V from hstatus.SPV.
+        let mut cpu = cpu_hyp(&[SRET]);
+        cpu.csrs.raw_write(CSR_SEPC, 0x2000);
+        cpu.csrs
+            .raw_write(CSR_MSTATUS, (1u64 << MSTATUS_SPP_SHIFT) | MSTATUS_SPIE);
+        cpu.csrs.raw_write(CSR_HSTATUS, HSTATUS_SPV);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.pc, 0x2000);
+        assert!(cpu.virt);
+        assert_eq!(cpu.privilege, PrivilegeMode::Supervisor);
+        // HRET does the same.
+        let mut cpu = cpu_hyp(&[HRET]);
+        cpu.csrs.raw_write(CSR_SEPC, 0x2000);
+        cpu.csrs
+            .raw_write(CSR_MSTATUS, (1u64 << MSTATUS_SPP_SHIFT) | MSTATUS_SPIE);
+        cpu.csrs.raw_write(CSR_HSTATUS, HSTATUS_SPV);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.pc, 0x2000);
+        assert!(cpu.virt);
+        // HRET in VS-mode is a virtual instruction.
+        let mut cpu = cpu_hyp(&[HRET]);
+        cpu.bus.inner().write_u32(0x2000, HRET).unwrap();
+        cpu.virt = true;
+        cpu.pc = 0x2000;
+        assert_eq!(
+            cpu.step(),
+            StepOutcome::Trapped(Trap::new(TrapKind::VirtualInstruction, HRET as u64))
+        );
+        assert_eq!(cpu.csrs.raw(CSR_MCAUSE), 22);
+    }
+
+    #[test]
+    fn hypervisor_mret_restores_v_from_mpv() {
+        // MRET with MPP=S and MPV=1 returns to VS-mode.
+        let mut cpu = cpu_with(&[MRET]);
+        cpu.csrs.raw_write(
+            CSR_MSTATUS,
+            MSTATUS_MPIE | (1u64 << MSTATUS_MPP_SHIFT) | MSTATUS_MPV,
+        );
+        cpu.csrs.raw_write(CSR_MEPC, 0x2000);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.pc, 0x2000);
+        assert_eq!(cpu.privilege, PrivilegeMode::Supervisor);
+        assert!(cpu.virt);
+        // MRET with MPP=M and MPV=1 stays in M-mode with V=0.
+        let mut cpu = cpu_with(&[MRET]);
+        cpu.csrs.raw_write(
+            CSR_MSTATUS,
+            MSTATUS_MPIE | (3u64 << MSTATUS_MPP_SHIFT) | MSTATUS_MPV,
+        );
+        cpu.csrs.raw_write(CSR_MEPC, 0x2000);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.privilege, PrivilegeMode::Machine);
+        assert!(!cpu.virt);
+    }
+
+    #[test]
+    fn hypervisor_ecall_vs_is_cause_10() {
+        // ECALL from VS-mode traps with cause 10 (not 9).
+        let mut cpu = cpu_hyp(&[0x0000_0073]);
+        cpu.virt = true;
+        cpu.pc = 0x2000;
+        assert_eq!(cpu.step(), StepOutcome::Ecall(TrapKind::EcallVS));
+        assert_eq!(cpu.csrs.raw(CSR_MCAUSE), 10);
+    }
+
+    #[test]
+    fn hypervisor_vs_csr_access_rules() {
+        // In VS-mode, reading sstatus redirects to vsstatus.
+        let mut cpu = cpu_hyp(&[enc_i(0x100, 0, 2, 11, 0x73)]);
+        cpu.virt = true;
+        cpu.pc = 0x2000;
+        cpu.csrs.raw_write(CSR_VSSTATUS, MSTATUS_SUM);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.reg(11) & MSTATUS_SUM, MSTATUS_SUM);
+        // In VS-mode, reading hstatus directly is a virtual
+        // instruction exception.
+        let mut cpu = cpu_hyp(&[enc_i(0x600, 0, 2, 11, 0x73)]);
+        cpu.virt = true;
+        cpu.pc = 0x2000;
+        assert_eq!(
+            cpu.step(),
+            StepOutcome::Trapped(Trap::new(
+                TrapKind::VirtualInstruction,
+                enc_i(0x600, 0, 2, 11, 0x73) as u64
+            ))
+        );
+        assert_eq!(cpu.csrs.raw(CSR_MCAUSE), 22);
+        // In VS-mode, reading vsstatus directly is also a
+        // virtual instruction exception.
+        let mut cpu = cpu_hyp(&[enc_i(0x200, 0, 2, 11, 0x73)]);
+        cpu.bus
+            .inner()
+            .write_u32(0x2000, enc_i(0x200, 0, 2, 11, 0x73))
+            .unwrap();
+        // The helper wrote csrrs x11, vsstatus (0x200) at 0x1000
+        // too — but the VS fetch reads from PA 0x2000, which now
+        // holds the same instruction, so this also traps.
+        cpu.virt = true;
+        cpu.pc = 0x2000;
+        assert_eq!(
+            cpu.step(),
+            StepOutcome::Trapped(Trap::new(
+                TrapKind::VirtualInstruction,
+                enc_i(0x200, 0, 2, 11, 0x73) as u64
+            ))
+        );
+        assert_eq!(cpu.csrs.raw(CSR_MCAUSE), 22);
+    }
+
+    // ------------------------------------------------------------------
+    // Stage 9 (JIT): differential tests — the same program run
+    // under the interpreter and under the JIT must produce the
+    // same guest-visible state (registers, pc, instret, cycles).
+    // The JIT is the differential oracle's opposite: the
+    // interpreter is the oracle, the JIT must match it.
+    // ------------------------------------------------------------------
+
+    /// Run `code` to completion (or `max_steps` steps) with the
+    /// JIT on or off, and return (regs, pc, instret, cycles).
+    fn run_with_jit(code: &[u32], jit: bool, max_steps: u64) -> ([u64; 32], u64, u64, u64) {
+        let mut cpu = cpu_with(code);
+        cpu.block_enabled = true;
+        cpu.jit_enabled = jit;
+        // The last instruction is a `jal x0, 0` self-loop:
+        // stop when pc reaches it, before executing it.
+        let end_pc = 0x1000 + (code.len() - 1) as u64 * 4;
+        let mut steps = 0u64;
+        while steps < max_steps {
+            if cpu.pc == end_pc {
+                break;
+            }
+            match cpu.step() {
+                StepOutcome::Ran => {}
+                // A trap / halt / wait ends the run for these
+                // tests (the programs below do not trap).
+                other => panic!("unexpected step outcome {other:?} with jit={jit}"),
+            }
+            steps += 1;
+        }
+        assert_eq!(cpu.pc, end_pc, "run did not reach the end (jit={jit})");
+        (cpu.regs, cpu.pc, cpu.instret, cpu.cycles)
+    }
+
+    #[test]
+    fn jit_matches_interpreter_integer_program() {
+        // addi loop + mul/div/shifts/branches + a jal, all in
+        // one program. x2 = loop bound (5 iterations of the
+        // 2-instruction loop), then straight-line integer ops.
+        // Encodings use the enc_* helpers above.
+        let code = [
+            enc_i(0, 0, 0, 2, 0x13),        // addi x2, x0, 0 (placeholder, patched below)
+            0x0010_8093,                    // addi x1, x1, 1
+            0xfe20_9ee3,                    // bne x1, x2, -4
+            enc_i(100, 0, 0, 3, 0x13),      // addi x3, x0, 100
+            enc_i(7, 0, 0, 4, 0x13),        // addi x4, x0, 7
+            enc_r(0x00, 4, 3, 0, 8, 0x33),  // add x8, x3, x4
+            enc_r(0x20, 4, 3, 0, 9, 0x33),  // sub x9, x3, x4
+            enc_r(0x01, 4, 3, 0, 10, 0x33), // mul x10, x3, x4
+            enc_r(0x01, 4, 3, 4, 11, 0x33), // div x11, x3, x4
+            enc_r(0x01, 5, 3, 6, 12, 0x33), // rem x12, x3, x5 (x5 = 0)
+            enc_r(0x00, 4, 3, 1, 13, 0x33), // sll x13, x3, x4
+            enc_r(0x20, 4, 3, 5, 14, 0x33), // sra x14, x3, x4
+            0x0000_006f,                    // jal x0, 0 (self-loop at the end)
+        ];
+        // The loop bound lives in x2: set it before running
+        // by patching the first instruction to addi x2, x0, 5.
+        let mut code = code;
+        code[0] = enc_i(5, 0, 0, 2, 0x13);
+        // The trailing jal self-loops forever; run_with_jit
+        // stops when pc reaches the jal's address, before
+        // executing it — so the run is bounded and both
+        // engines retire the same instructions. (Without
+        // the jal, execution would fall off the end of the
+        // code into zero bytes and trap as illegal.)
+        let (regs_i, pc_i, instret_i, cycles_i) = run_with_jit(&code, false, 100);
+        let (regs_j, pc_j, instret_j, cycles_j) = run_with_jit(&code, true, 100);
+        assert_eq!(regs_i, regs_j, "registers differ: interp vs JIT");
+        assert_eq!(pc_i, pc_j);
+        assert_eq!(instret_i, instret_j);
+        assert_eq!(cycles_i, cycles_j);
+        assert_eq!(regs_j[1], 5);
+        assert_eq!(regs_j[8], 107);
+        assert_eq!(regs_j[9], 93);
+        assert_eq!(regs_j[10], 700);
+        assert_eq!(regs_j[11], 14);
+        assert_eq!(regs_j[12], 100); // rem by zero -> dividend
+        assert_eq!(regs_j[13], 100 << 7);
+        assert_eq!(regs_j[14], 100 >> 7);
+    }
+
+    #[test]
+    fn jit_matches_interpreter_with_load_store_fallback() {
+        // A program that mixes JIT-compilable integer ops with
+        // a load/store (not compilable): the JIT must run the
+        // integer parts natively and fall back to the
+        // interpreter for the memory part, with identical
+        // results. x10 = 42 stored to 0x2000 and loaded back
+        // into x11, with integer ops before and after.
+        let code = [
+            enc_i(42, 0, 0, 10, 0x13),        // addi x10, x0, 42
+            enc_u(2, 11, 0x37),               // lui x11, 2 (0x2000)
+            0x00a5_b023,                      // sd x10, 0(x11)
+            0x0005_b583,                      // ld x11, 0(x11)
+            enc_i(1, 11, 0, 12, 0x13),        // addi x12, x11, 1
+            enc_r(0x00, 12, 11, 0, 13, 0x33), // add x13, x11, x12
+            0x0000_006f,                      // jal x0, 0 (self-loop, run stops here)
+        ];
+        let (regs_i, pc_i, instret_i, cycles_i) = run_with_jit(&code, false, 100);
+        let (regs_j, pc_j, instret_j, cycles_j) = run_with_jit(&code, true, 100);
+        assert_eq!(regs_i, regs_j, "registers differ: interp vs JIT");
+        assert_eq!(pc_i, pc_j);
+        assert_eq!(instret_i, instret_j);
+        assert_eq!(cycles_i, cycles_j);
+        assert_eq!(regs_j[11], 42);
+        assert_eq!(regs_j[12], 43);
+        assert_eq!(regs_j[13], 85);
+    }
+
+    #[test]
+    fn jit_benchmark_synthetic_loop() {
+        // The Stage 6 synthetic loop: 8 addi + 1 bne, run for
+        // 200_000 iterations (1.8M instructions) under the
+        // interpreter and under the JIT, on FlatMemory. This
+        // is a synthetic loop, not a kernel boot — it measures
+        // the JIT on its best case (a hot pure-integer loop),
+        // and it is printed, not asserted on speed (timing
+        // is machine-dependent): the assertion is only that
+        // both engines retire the same instructions with the
+        // same final state.
+        use std::time::Instant;
+        // bne x1, x2, -32: branch at 0x1020 back to 0x1000.
+        let bne = enc_b(-32, 2, 1, 1);
+        let mut code = vec![0x0010_8093u32; 8];
+        code.push(bne);
+        // jal x0, 0 at 0x1024: the loop exits here, and the
+        // run stops (the JIT's budget exit also stops a
+        // self-loop block after CHAIN_MAX retired).
+        code.push(0x0000_006fu32);
+        let bound = 8 * 200_000u64;
+        let run = |jit: bool| -> ([u64; 32], u64, u128) {
+            let mut cpu = cpu_with(&code);
+            cpu.set_reg(2, bound);
+            cpu.block_enabled = true;
+            cpu.jit_enabled = jit;
+            let start = Instant::now();
+            let mut steps = 0u64;
+            while cpu.reg(1) < bound {
+                assert_eq!(cpu.step(), StepOutcome::Ran);
+                steps += 1;
+                assert!(steps < 1_000_000, "loop did not terminate (jit={jit})");
+            }
+            (cpu.regs, cpu.instret, start.elapsed().as_nanos())
+        };
+        let (regs_i, instret_i, nanos_i) = run(false);
+        let (regs_j, instret_j, nanos_j) = run(true);
+        assert_eq!(regs_i, regs_j);
+        assert_eq!(instret_i, instret_j);
+        assert_eq!(regs_j[1], bound);
+        // Exactly the loop's instructions, plus the trailing
+        // `jal` self-loop repeats from the final step (at
+        // most one step's worth, CHAIN_MAX).
+        assert!(instret_i >= 200_000 * 9);
+        assert!(instret_i < 200_000 * 9 + 128);
+        eprintln!(
+            "Stage 9 benchmark (synthetic 8-addi+bne loop, FlatMemory, {} instr): interp {:.1}M instr/s, JIT {:.1}M instr/s, speedup {:.2}x",
+            instret_i,
+            instret_i as f64 / nanos_i as f64 * 1e3,
+            instret_j as f64 / nanos_j as f64 * 1e3,
+            nanos_i as f64 / nanos_j as f64,
+        );
     }
 }

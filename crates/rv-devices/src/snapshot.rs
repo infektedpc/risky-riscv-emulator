@@ -9,7 +9,12 @@
 //! ```text
 //! offset  size  field
 //! 0       8     magic "RV64SNAP"
-//! 8       4     format version (u32 LE, currently 1)
+//! 8       4     format version (u32 LE, currently 5; version 1
+//!               files still decode, with vector state zeroed;
+//!               version 3 files have 4 virtio slots, version 4
+//!               has 5 — net + rng — with the net pending-frame
+//!               list per slot; version 5 widens the PLIC to 96
+//!               sources and appends the PCI devices)
 //! 12      4     hart count (u32 LE)
 //! 16      8     RAM size in bytes (u64 LE)
 //! 24      8     payload length in bytes (u64 LE)
@@ -24,14 +29,17 @@
 //!
 //! What is saved: per-hart CPU state (integer + FP registers, pc,
 //! privilege mode, LR/SC reservation, the whole CSR file, cycle /
-//! instret / decode counters, halted / WFI state), all of RAM, the
-//! derived clock (per-hart step counters + `mtime` re-base), SBI
-//! HSM state (hart states + queued start requests), LR/SC
-//! reservations, the CLINT (MSIP bits + MTIMECMP per hart), the
-//! PLIC (priorities, pending, enables, thresholds), the UART
-//! (registers + input FIFO + output history), the framebuffer
-//! (registers + pixels), and every virtio-MMIO slot (transport
-//! registers, queues, blk/gpu/input device state).
+//! instret / decode counters, halted / WFI state, and the vector
+//! state — vregs, vstart, vl, vtype, vxsat, vxrm, format version 2
+//! onwards), all of RAM, the derived clock (per-hart step counters,
+//! with `mtime` re-based), SBI HSM state (hart states + queued start
+//! requests), LR/SC reservations, the CLINT (MSIP bits + MTIMECMP
+//! per hart), the PLIC (priorities, pending, enables, thresholds),
+//! the UART (registers + input FIFO + output history), the
+//! framebuffer (registers + pixels), and every virtio-MMIO slot
+//! (transport registers, queues, blk/gpu/input device state,
+//! net pending RX frames; rng has no state to save — it fills
+//! from host entropy at drain time).
 //!
 //! What is NOT saved, by design:
 //!
@@ -63,13 +71,21 @@
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 
+use crate::pci::{MsixEntry, PciDeviceSnapshot};
 use crate::virtio::{GpuResource, InputEvent, VirtQueue, VirtioDeviceKind};
 
 /// Snapshot file magic (8 bytes, no NUL).
 pub const SNAPSHOT_MAGIC: &[u8; 8] = b"RV64SNAP";
 /// Current snapshot format version. Bump on any payload layout
-/// change; old files then fail loudly instead of misloading.
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 1;
+/// change; the decoder stays able to read the previous version
+/// (see [`SNAPSHOT_FORMAT_VERSION_MIN`]).
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 5;
+/// Oldest snapshot format version the decoder still reads.
+/// Version 1 snapshots decode with vector state zeroed (they
+/// predate RVV, so no guest state is lost by doing so) and
+/// version 2 snapshots decode with `virt` false (they predate
+/// the hypervisor extension).
+pub const SNAPSHOT_FORMAT_VERSION_MIN: u32 = 1;
 
 /// Fixed header size: magic (8) + version (4) + harts (4) +
 /// RAM size (8) + payload length (8).
@@ -136,6 +152,105 @@ pub struct CpuSnapshot {
     pub halted: bool,
     pub wfi: bool,
     pub decode_calls: u64,
+    /// 32 vector registers, 16 bytes each, flat (VLEN 128).
+    /// Version 2 onwards; version 1 files decode with this
+    /// zeroed (they predate RVV).
+    pub vregs: [u8; 512],
+    pub vstart: u64,
+    pub vl: u64,
+    pub vtype: u64,
+    pub vxsat: bool,
+    pub vxrm: u64,
+    /// The hypervisor virtualization bit (V). Version 3
+    /// onwards; older files decode with this false (they
+    /// predate H, so no guest state is lost by doing so).
+    pub virt: bool,
+}
+
+/// Build a [`VirtioSlotSnapshot`] from a live [`VirtioMmio`]
+/// (shared by the MMIO slots and the PCI virtio devices, whose
+/// wrapped `VirtioMmio` is snapshotted the same way).
+pub fn virtio_slot_snapshot(slot: &crate::virtio::VirtioMmio) -> VirtioSlotSnapshot {
+    VirtioSlotSnapshot {
+        kind: slot.kind,
+        device_id: slot.device_id,
+        legacy: slot.legacy,
+        guest_page_shift: slot.guest_page_shift,
+        guest_page_size: slot.guest_page_size,
+        features: slot.features,
+        driver_features: slot.driver_features,
+        feature_sel: slot.feature_sel,
+        driver_feature_sel: slot.driver_feature_sel,
+        queue_sel: slot.queue_sel,
+        queues: slot.queues.clone(),
+        status: slot.status,
+        interrupt_status: slot.interrupt_status,
+        config_gen: slot.config_gen,
+        blk_capacity: slot.blk.as_ref().map(|b| b.capacity_sectors),
+        gpu: slot.gpu.as_ref().map(|g| GpuSnapshot {
+            resources: g.resources.clone(),
+            scanout_resource: g.scanout_resource,
+            scanout_width: g.scanout_width,
+            scanout_height: g.scanout_height,
+            scanout_pixels: g.scanout_pixels.clone(),
+            has_scanout: g.has_scanout,
+        }),
+        input: slot.input.as_ref().map(|i| InputSnapshot {
+            select: i.select,
+            subsel: i.subsel,
+            pending: i.pending.clone(),
+        }),
+        // Pending virtio-net RX frames are guest state
+        // (loopback echoes not yet delivered); the rng has no
+        // state to save.
+        net_pending: slot
+            .net
+            .as_ref()
+            .map(|n| n.pending_rx.iter().cloned().collect())
+            .unwrap_or_default(),
+    }
+}
+
+/// Apply a [`VirtioSlotSnapshot`] back to a live [`VirtioMmio`]
+/// (the inverse of [`virtio_slot_snapshot`]).
+pub fn restore_virtio_slot(slot: &mut crate::virtio::VirtioMmio, saved: &VirtioSlotSnapshot) {
+    slot.device_id = saved.device_id;
+    slot.legacy = saved.legacy;
+    slot.guest_page_shift = saved.guest_page_shift;
+    slot.guest_page_size = saved.guest_page_size;
+    slot.features = saved.features;
+    slot.driver_features = saved.driver_features;
+    slot.feature_sel = saved.feature_sel;
+    slot.driver_feature_sel = saved.driver_feature_sel;
+    slot.queue_sel = saved.queue_sel;
+    slot.queues = saved.queues.clone();
+    slot.status = saved.status;
+    slot.interrupt_status = saved.interrupt_status;
+    slot.config_gen = saved.config_gen;
+    if let Some(blk) = &mut slot.blk {
+        if let Some(cap) = saved.blk_capacity {
+            blk.capacity_sectors = cap;
+        }
+    }
+    if let (Some(g), Some(s)) = (&mut slot.gpu, &saved.gpu) {
+        g.resources = s.resources.clone();
+        g.scanout_resource = s.scanout_resource;
+        g.scanout_width = s.scanout_width;
+        g.scanout_height = s.scanout_height;
+        g.scanout_pixels = s.scanout_pixels.clone();
+        g.has_scanout = s.has_scanout;
+    }
+    if let (Some(inp), Some(s)) = (&mut slot.input, &saved.input) {
+        inp.select = s.select;
+        inp.subsel = s.subsel;
+        inp.pending = s.pending.clone();
+    }
+    // Pending net RX frames come back; a v3 file has none
+    // (empty list) and leaves the live queue empty, which is
+    // the same thing.
+    if let Some(n) = &mut slot.net {
+        n.pending_rx = saved.net_pending.iter().cloned().collect();
+    }
 }
 
 /// One virtio-MMIO slot's state. The blk disk image bytes are
@@ -160,6 +275,11 @@ pub struct VirtioSlotSnapshot {
     pub blk_capacity: Option<u64>,
     pub gpu: Option<GpuSnapshot>,
     pub input: Option<InputSnapshot>,
+    /// Frames queued for virtio-net RX delivery (loopback
+    /// echoes / host-injected frames not yet delivered).
+    /// Empty for every non-net slot. Format version 4 onwards;
+    /// older files decode with this empty (see `decode`).
+    pub net_pending: Vec<Vec<u8>>,
 }
 
 /// virtio-gpu device state.
@@ -221,10 +341,12 @@ pub struct Snapshot {
     pub uart_divisor_latch: u16,
     pub uart_input: Vec<u8>,
     pub uart_output: Vec<u8>,
-    // PLIC
-    pub plic_priorities: [u32; 32],
-    pub plic_pending: u32,
-    pub plic_enable: Vec<u32>,
+    // PLIC (96 sources from format version 5; older files
+    // carry 32 priorities, a u32 pending word and one enable
+    // word per context — see `decode_payload`).
+    pub plic_priorities: [u32; 96],
+    pub plic_pending: u128,
+    pub plic_enable: Vec<[u32; 3]>,
     pub plic_threshold: Vec<u32>,
     // Framebuffer
     pub fb_width: u32,
@@ -234,8 +356,13 @@ pub struct Snapshot {
     pub fb_enabled: bool,
     pub fb_pixels: Vec<u8>,
     // virtio slots, in slot order (0 = blk, 1 = gpu, 2 = input,
-    // 3 = unused).
+    // 3 = net, 4 = rng; format version 3 and older had 4 slots
+    // with slot 3 unused).
     pub virtio: Vec<VirtioSlotSnapshot>,
+    /// PCI virtio devices (net, blk), in slot order.
+    /// Format version 5 onwards; older files decode with this
+    /// empty (they predate PCI, so no guest state is lost).
+    pub pci: Vec<PciDeviceSnapshot>,
 }
 
 impl Snapshot {
@@ -260,7 +387,7 @@ pub fn peek_header(bytes: &[u8]) -> Result<SnapshotHeader, SnapshotError> {
         return Err(SnapshotError::BadMagic);
     }
     let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-    if version != SNAPSHOT_FORMAT_VERSION {
+    if !(SNAPSHOT_FORMAT_VERSION_MIN..=SNAPSHOT_FORMAT_VERSION).contains(&version) {
         return Err(SnapshotError::UnsupportedVersion(version));
     }
     let harts = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
@@ -275,7 +402,7 @@ pub fn peek_header(bytes: &[u8]) -> Result<SnapshotHeader, SnapshotError> {
 /// Encode a snapshot to file bytes (header + payload +
 /// checksum).
 pub fn encode(snapshot: &Snapshot) -> Vec<u8> {
-    let payload = encode_payload(snapshot);
+    let payload = encode_payload(snapshot, SNAPSHOT_FORMAT_VERSION);
     let mut out = Vec::with_capacity(SNAPSHOT_HEADER_LEN + payload.len() + 8);
     out.extend_from_slice(SNAPSHOT_MAGIC);
     out.extend_from_slice(&SNAPSHOT_FORMAT_VERSION.to_le_bytes());
@@ -468,6 +595,8 @@ fn kind_to_u8(kind: VirtioDeviceKind) -> u8 {
         VirtioDeviceKind::Block => 0,
         VirtioDeviceKind::Gpu => 1,
         VirtioDeviceKind::Input => 2,
+        VirtioDeviceKind::Net => 4,
+        VirtioDeviceKind::Rng => 5,
         VirtioDeviceKind::Unused => 3,
     }
 }
@@ -478,23 +607,35 @@ fn kind_from_u8(v: u8) -> Result<VirtioDeviceKind, SnapshotError> {
         1 => Ok(VirtioDeviceKind::Gpu),
         2 => Ok(VirtioDeviceKind::Input),
         3 => Ok(VirtioDeviceKind::Unused),
+        4 => Ok(VirtioDeviceKind::Net),
+        5 => Ok(VirtioDeviceKind::Rng),
         _ => Err(SnapshotError::Corrupt(format!("bad virtio kind {v}"))),
     }
 }
 
-/// The expected kind for a virtio slot index (0 = blk, 1 = gpu,
-/// 2 = input, 3 = unused). Decode rejects a slot whose kind
-/// does not match its position.
-fn expected_kind(slot: usize) -> VirtioDeviceKind {
-    match slot {
-        0 => VirtioDeviceKind::Block,
-        1 => VirtioDeviceKind::Gpu,
-        2 => VirtioDeviceKind::Input,
+/// The expected kind for a virtio slot index. Format version 4
+/// has 5 slots (0 = blk, 1 = gpu, 2 = input, 3 = net, 4 =
+/// rng); older files have 4 slots with slot 3 unused. Decode
+/// rejects a slot whose kind does not match its position.
+fn expected_kind(slot: usize, n_slots: usize) -> VirtioDeviceKind {
+    match (slot, n_slots) {
+        (0, _) => VirtioDeviceKind::Block,
+        (1, _) => VirtioDeviceKind::Gpu,
+        (2, _) => VirtioDeviceKind::Input,
+        (3, 5) => VirtioDeviceKind::Net,
+        (4, 5) => VirtioDeviceKind::Rng,
         _ => VirtioDeviceKind::Unused,
     }
 }
 
-fn encode_payload(s: &Snapshot) -> Vec<u8> {
+/// Encode the payload in the layout of `version`: version >= 4
+/// adds the per-slot net pending-frame list, version >= 5
+/// widens the PLIC to 96 sources and appends the PCI devices.
+/// The compatibility tests build old-version payloads with
+/// this (a v1/v2 file is a v1/v2-layout payload with the
+/// vector block / virt bool spliced out afterwards).
+fn encode_payload(s: &Snapshot, version: u32) -> Vec<u8> {
+    let include_net_pending = version >= 4;
     let mut w = Writer::new();
     w.u32(s.harts as u32);
     w.u64(s.ram_size);
@@ -521,6 +662,13 @@ fn encode_payload(s: &Snapshot) -> Vec<u8> {
         w.bool(cpu.halted);
         w.bool(cpu.wfi);
         w.u64(cpu.decode_calls);
+        w.bytes(&cpu.vregs);
+        w.u64(cpu.vstart);
+        w.u64(cpu.vl);
+        w.u64(cpu.vtype);
+        w.bool(cpu.vxsat);
+        w.u64(cpu.vxrm);
+        w.bool(cpu.virt);
     }
     w.bytes(&s.ram);
     w.u32(s.hart_steps.len() as u32);
@@ -564,13 +712,29 @@ fn encode_payload(s: &Snapshot) -> Vec<u8> {
     w.u16(s.uart_divisor_latch);
     w.bytes(&s.uart_input);
     w.bytes(&s.uart_output);
-    for p in s.plic_priorities {
-        w.u32(p);
-    }
-    w.u32(s.plic_pending);
-    w.u32(s.plic_enable.len() as u32);
-    for v in &s.plic_enable {
-        w.u32(*v);
+    if version >= 5 {
+        for p in s.plic_priorities {
+            w.u32(p);
+        }
+        // Format version 5: the pending mask is 96 bits (two
+        // u64s) and each context has three enable words.
+        w.u64(s.plic_pending as u64);
+        w.u64((s.plic_pending >> 64) as u64);
+        w.u32(s.plic_enable.len() as u32);
+        for v in &s.plic_enable {
+            for word in v {
+                w.u32(*word);
+            }
+        }
+    } else {
+        for p in s.plic_priorities.iter().take(32) {
+            w.u32(*p);
+        }
+        w.u32(s.plic_pending as u32);
+        w.u32(s.plic_enable.len() as u32);
+        for v in &s.plic_enable {
+            w.u32(v[0]);
+        }
     }
     w.u32(s.plic_threshold.len() as u32);
     for v in &s.plic_threshold {
@@ -584,75 +748,262 @@ fn encode_payload(s: &Snapshot) -> Vec<u8> {
     w.bytes(&s.fb_pixels);
     w.u32(s.virtio.len() as u32);
     for slot in &s.virtio {
-        w.u8(kind_to_u8(slot.kind));
-        w.u32(slot.device_id);
-        w.bool(slot.legacy);
-        w.u32(slot.guest_page_shift);
-        w.u32(slot.guest_page_size);
-        w.u64(slot.features);
-        w.u64(slot.driver_features);
-        w.u32(slot.feature_sel);
-        w.u32(slot.driver_feature_sel);
-        w.u32(slot.queue_sel);
-        w.u32(slot.queues.len() as u32);
-        for q in &slot.queues {
-            w.u16(q.num);
-            w.bool(q.ready);
-            w.u64(q.desc_addr);
-            w.u64(q.avail_addr);
-            w.u64(q.used_addr);
-            w.u32(q.align);
-            w.u16(q.last_avail_idx);
-            w.u16(q.used_idx);
+        encode_virtio_slot(&mut w, slot, include_net_pending);
+    }
+    // Format version 5: the PCI virtio devices, appended at
+    // the end so older decoders never reach them (they stop
+    // after the MMIO slots — a v4 file simply has no bytes
+    // left here, and decode reads this only for version >= 5).
+    if version < 5 {
+        return w.buf;
+    }
+    w.u32(s.pci.len() as u32);
+    for dev in &s.pci {
+        w.u32(dev.slot);
+        w.u32(dev.device_id);
+        for b in dev.bars {
+            w.u64(b);
         }
-        w.u32(slot.status);
-        w.u32(slot.interrupt_status);
-        w.u32(slot.config_gen);
-        w.opt_u64(&slot.blk_capacity);
-        match &slot.gpu {
-            Some(g) => {
-                w.bool(true);
-                w.u32(g.resources.len() as u32);
-                for (id, res) in &g.resources {
-                    w.u32(*id);
-                    w.u32(res.width);
-                    w.u32(res.height);
-                    w.u32(res.format);
-                    w.u32(res.backing.len() as u32);
-                    for (addr, len) in &res.backing {
-                        w.u64(*addr);
-                        w.u32(*len);
-                    }
-                    w.bytes(&res.pixels);
-                }
-                w.u32(g.scanout_resource);
-                w.u32(g.scanout_width);
-                w.u32(g.scanout_height);
-                w.bytes(&g.scanout_pixels);
-                w.bool(g.has_scanout);
-            }
-            None => w.bool(false),
+        w.u16(dev.command);
+        w.u8(dev.interrupt_line);
+        w.bool(dev.msi_enabled);
+        w.u64(dev.msi_addr);
+        w.u32(dev.msi_data);
+        w.u32(dev.msi_mask);
+        w.u32(dev.msi_pending);
+        w.bool(dev.msix_enabled);
+        w.u32(dev.msix_table.len() as u32);
+        for e in &dev.msix_table {
+            w.u64(e.addr);
+            w.u32(e.data);
+            w.bool(e.masked);
         }
-        match &slot.input {
-            Some(inp) => {
-                w.bool(true);
-                w.u8(inp.select);
-                w.u8(inp.subsel);
-                w.u32(inp.pending.len() as u32);
-                for ev in &inp.pending {
-                    w.u16(ev.ev_type);
-                    w.u16(ev.code);
-                    w.u32(ev.value as u32);
-                }
-            }
-            None => w.bool(false),
+        w.u64(dev.msix_pending);
+        w.u32(dev.queue_vectors.len() as u32);
+        for v in &dev.queue_vectors {
+            w.u16(*v);
         }
+        w.u16(dev.config_vector);
+        encode_virtio_slot(&mut w, &dev.virtio, true);
     }
     w.buf
 }
 
+/// Write one virtio slot's state (MMIO or PCI-wrapped) to the
+/// payload writer. Shared by the MMIO slot loop and the PCI
+/// section above so the two encodings cannot drift apart.
+fn encode_virtio_slot(w: &mut Writer, slot: &VirtioSlotSnapshot, include_net_pending: bool) {
+    w.u8(kind_to_u8(slot.kind));
+    w.u32(slot.device_id);
+    w.bool(slot.legacy);
+    w.u32(slot.guest_page_shift);
+    w.u32(slot.guest_page_size);
+    w.u64(slot.features);
+    w.u64(slot.driver_features);
+    w.u32(slot.feature_sel);
+    w.u32(slot.driver_feature_sel);
+    w.u32(slot.queue_sel);
+    w.u32(slot.queues.len() as u32);
+    for q in &slot.queues {
+        w.u16(q.num);
+        w.bool(q.ready);
+        w.u64(q.desc_addr);
+        w.u64(q.avail_addr);
+        w.u64(q.used_addr);
+        w.u32(q.align);
+        w.u16(q.last_avail_idx);
+        w.u16(q.used_idx);
+    }
+    w.u32(slot.status);
+    w.u32(slot.interrupt_status);
+    w.u32(slot.config_gen);
+    w.opt_u64(&slot.blk_capacity);
+    match &slot.gpu {
+        Some(g) => {
+            w.bool(true);
+            w.u32(g.resources.len() as u32);
+            for (id, res) in &g.resources {
+                w.u32(*id);
+                w.u32(res.width);
+                w.u32(res.height);
+                w.u32(res.format);
+                w.u32(res.backing.len() as u32);
+                for (addr, len) in &res.backing {
+                    w.u64(*addr);
+                    w.u32(*len);
+                }
+                w.bytes(&res.pixels);
+            }
+            w.u32(g.scanout_resource);
+            w.u32(g.scanout_width);
+            w.u32(g.scanout_height);
+            w.bytes(&g.scanout_pixels);
+            w.bool(g.has_scanout);
+        }
+        None => w.bool(false),
+    }
+    match &slot.input {
+        Some(inp) => {
+            w.bool(true);
+            w.u8(inp.select);
+            w.u8(inp.subsel);
+            w.u32(inp.pending.len() as u32);
+            for ev in &inp.pending {
+                w.u16(ev.ev_type);
+                w.u16(ev.code);
+                w.u32(ev.value as u32);
+            }
+        }
+        None => w.bool(false),
+    }
+    // Format version 4: pending virtio-net RX frames for
+    // this slot (empty for every non-net slot). Older files
+    // have no such field; decode reads it only when the
+    // file has 5 slots.
+    if include_net_pending {
+        w.u32(slot.net_pending.len() as u32);
+        for frame in &slot.net_pending {
+            w.bytes(frame);
+        }
+    }
+}
+
 fn corrupt(msg: &str) -> SnapshotError {
     SnapshotError::Corrupt(msg.to_string())
+}
+
+/// Decode one virtio slot's state. `slot_idx` is the MMIO
+/// slot index for kind checking (0..4); `usize::MAX` skips the
+/// kind check, for PCI-wrapped devices whose kind is not tied
+/// to an MMIO slot position. `include_net_pending` is true
+/// for format version >= 4 files (the per-slot net
+/// pending-frame list); older files have no such field.
+fn decode_virtio_slot(
+    r: &mut Reader<'_>,
+    include_net_pending: bool,
+    n_slots: usize,
+    slot_idx: usize,
+) -> Result<VirtioSlotSnapshot, SnapshotError> {
+    let kind = kind_from_u8(r.u8()?)?;
+    if slot_idx != usize::MAX && kind != expected_kind(slot_idx, n_slots) {
+        return Err(corrupt("virtio slot kind does not match its position"));
+    }
+    let device_id = r.u32()?;
+    let legacy = r.bool()?;
+    let guest_page_shift = r.u32()?;
+    let guest_page_size = r.u32()?;
+    let features = r.u64()?;
+    let driver_features = r.u64()?;
+    let feature_sel = r.u32()?;
+    let driver_feature_sel = r.u32()?;
+    let queue_sel = r.u32()?;
+    let n_q = r.u32()? as usize;
+    if n_q != 2 {
+        return Err(corrupt("virtio queue count is not 2"));
+    }
+    let mut queues = Vec::with_capacity(n_q);
+    for _ in 0..n_q {
+        queues.push(VirtQueue {
+            num: r.u16()?,
+            ready: r.bool()?,
+            desc_addr: r.u64()?,
+            avail_addr: r.u64()?,
+            used_addr: r.u64()?,
+            align: r.u32()?,
+            last_avail_idx: r.u16()?,
+            used_idx: r.u16()?,
+        });
+    }
+    let status = r.u32()?;
+    let interrupt_status = r.u32()?;
+    let config_gen = r.u32()?;
+    let blk_capacity = r.opt_u64()?;
+    let gpu = if r.bool()? {
+        let n_res = r.u32()? as usize;
+        let mut resources = HashMap::with_capacity(n_res);
+        for _ in 0..n_res {
+            let id = r.u32()?;
+            let width = r.u32()?;
+            let height = r.u32()?;
+            let format = r.u32()?;
+            let n_backing = r.u32()? as usize;
+            let mut backing = Vec::with_capacity(n_backing);
+            for _ in 0..n_backing {
+                backing.push((r.u64()?, r.u32()?));
+            }
+            let pixels = r.bytes()?;
+            resources.insert(
+                id,
+                GpuResource {
+                    width,
+                    height,
+                    format,
+                    backing,
+                    pixels,
+                },
+            );
+        }
+        Some(GpuSnapshot {
+            resources,
+            scanout_resource: r.u32()?,
+            scanout_width: r.u32()?,
+            scanout_height: r.u32()?,
+            scanout_pixels: r.bytes()?,
+            has_scanout: r.bool()?,
+        })
+    } else {
+        None
+    };
+    let input = if r.bool()? {
+        let select = r.u8()?;
+        let subsel = r.u8()?;
+        let n_ev = r.u32()? as usize;
+        let mut pending = VecDeque::with_capacity(n_ev);
+        for _ in 0..n_ev {
+            pending.push_back(InputEvent {
+                ev_type: r.u16()?,
+                code: r.u16()?,
+                value: r.u32()? as i32,
+            });
+        }
+        Some(InputSnapshot {
+            select,
+            subsel,
+            pending,
+        })
+    } else {
+        None
+    };
+    let net_pending = if include_net_pending {
+        let n = r.u32()? as usize;
+        let mut frames = Vec::with_capacity(n);
+        for _ in 0..n {
+            frames.push(r.bytes()?);
+        }
+        frames
+    } else {
+        Vec::new()
+    };
+    Ok(VirtioSlotSnapshot {
+        kind,
+        device_id,
+        legacy,
+        guest_page_shift,
+        guest_page_size,
+        features,
+        driver_features,
+        feature_sel,
+        driver_feature_sel,
+        queue_sel,
+        queues,
+        status,
+        interrupt_status,
+        config_gen,
+        blk_capacity,
+        gpu,
+        input,
+        net_pending,
+    })
 }
 
 fn decode_payload(r: &mut Reader<'_>, header: SnapshotHeader) -> Result<Snapshot, SnapshotError> {
@@ -700,6 +1051,26 @@ fn decode_payload(r: &mut Reader<'_>, header: SnapshotHeader) -> Result<Snapshot
         let halted = r.bool()?;
         let wfi = r.bool()?;
         let decode_calls = r.u64()?;
+        // Vector state is version 2 onwards; version 1 files
+        // predate RVV and decode with it zeroed.
+        let (vregs, vstart, vl, vtype, vxsat, vxrm) = if header.version >= 2 {
+            let mut vregs = [0u8; 512];
+            let bytes = r.bytes()?;
+            if bytes.len() != 512 {
+                return Err(corrupt("vector register block is not 512 bytes"));
+            }
+            vregs.copy_from_slice(&bytes);
+            (vregs, r.u64()?, r.u64()?, r.u64()?, r.bool()?, r.u64()?)
+        } else {
+            ([0u8; 512], 0, 0, 1 << 63, false, 0)
+        };
+        // The hypervisor V bit is version 3 onwards; older
+        // files predate H and decode with it false.
+        let virt = if header.version >= 3 {
+            r.bool()?
+        } else {
+            false
+        };
         cpus.push(CpuSnapshot {
             regs,
             fregs,
@@ -713,6 +1084,13 @@ fn decode_payload(r: &mut Reader<'_>, header: SnapshotHeader) -> Result<Snapshot
             halted,
             wfi,
             decode_calls,
+            vregs,
+            vstart,
+            vl,
+            vtype,
+            vxsat,
+            vxrm,
+            virt,
         });
     }
     let ram = r.bytes()?;
@@ -785,18 +1163,41 @@ fn decode_payload(r: &mut Reader<'_>, header: SnapshotHeader) -> Result<Snapshot
     let uart_divisor_latch = r.u16()?;
     let uart_input = r.bytes()?;
     let uart_output = r.bytes()?;
-    let mut plic_priorities = [0u32; 32];
-    for v in plic_priorities.iter_mut() {
-        *v = r.u32()?;
+    // Format version 5 widens the PLIC to 96 sources: 96
+    // priorities, a 96-bit pending mask (two u64s) and three
+    // enable words per context. Older files carry 32
+    // priorities, a u32 pending word and one enable word per
+    // context; the rest decodes zeroed / unmasked.
+    let mut plic_priorities = [0u32; 96];
+    if header.version >= 5 {
+        for v in plic_priorities.iter_mut() {
+            *v = r.u32()?;
+        }
+    } else {
+        for v in plic_priorities.iter_mut().take(32) {
+            *v = r.u32()?;
+        }
     }
-    let plic_pending = r.u32()?;
+    let plic_pending = if header.version >= 5 {
+        let lo = r.u64()? as u128;
+        let hi = r.u64()? as u128;
+        lo | (hi << 64)
+    } else {
+        r.u32()? as u128
+    };
     let n_en = r.u32()? as usize;
     if n_en != 2 * harts {
         return Err(corrupt("PLIC enable count differs from 2*harts"));
     }
     let mut plic_enable = Vec::with_capacity(n_en);
-    for _ in 0..n_en {
-        plic_enable.push(r.u32()?);
+    if header.version >= 5 {
+        for _ in 0..n_en {
+            plic_enable.push([r.u32()?, r.u32()?, r.u32()?]);
+        }
+    } else {
+        for _ in 0..n_en {
+            plic_enable.push([r.u32()?, 0, 0]);
+        }
     }
     let n_thr = r.u32()? as usize;
     if n_thr != 2 * harts {
@@ -816,121 +1217,90 @@ fn decode_payload(r: &mut Reader<'_>, header: SnapshotHeader) -> Result<Snapshot
         return Err(corrupt("framebuffer pixel length differs from dimensions"));
     }
     let n_slots = r.u32()? as usize;
-    if n_slots != 4 {
-        return Err(corrupt("virtio slot count is not 4"));
+    // Format version 4 has 5 slots (net + rng); older files
+    // have 4 (slot 3 unused). The net pending-frame field is
+    // present per slot only in 5-slot files.
+    if n_slots != 4 && n_slots != 5 {
+        return Err(corrupt("virtio slot count is not 4 or 5"));
     }
     let mut virtio = Vec::with_capacity(n_slots);
     for slot_idx in 0..n_slots {
-        let kind = kind_from_u8(r.u8()?)?;
-        if kind != expected_kind(slot_idx) {
-            return Err(corrupt("virtio slot kind does not match its position"));
+        virtio.push(decode_virtio_slot(
+            r,
+            header.version >= 4,
+            n_slots,
+            slot_idx,
+        )?);
+    }
+    // Format version 5: the PCI virtio devices, appended after
+    // the MMIO slots. Older files have no bytes left here.
+    let pci = if header.version >= 5 {
+        let n_pci = r.u32()? as usize;
+        if n_pci > 2 {
+            return Err(corrupt("PCI device count is not 0..=2"));
         }
-        let device_id = r.u32()?;
-        let legacy = r.bool()?;
-        let guest_page_shift = r.u32()?;
-        let guest_page_size = r.u32()?;
-        let features = r.u64()?;
-        let driver_features = r.u64()?;
-        let feature_sel = r.u32()?;
-        let driver_feature_sel = r.u32()?;
-        let queue_sel = r.u32()?;
-        let n_q = r.u32()? as usize;
-        if n_q != 2 {
-            return Err(corrupt("virtio queue count is not 2"));
-        }
-        let mut queues = Vec::with_capacity(n_q);
-        for _ in 0..n_q {
-            queues.push(VirtQueue {
-                num: r.u16()?,
-                ready: r.bool()?,
-                desc_addr: r.u64()?,
-                avail_addr: r.u64()?,
-                used_addr: r.u64()?,
-                align: r.u32()?,
-                last_avail_idx: r.u16()?,
-                used_idx: r.u16()?,
-            });
-        }
-        let status = r.u32()?;
-        let interrupt_status = r.u32()?;
-        let config_gen = r.u32()?;
-        let blk_capacity = r.opt_u64()?;
-        let gpu = if r.bool()? {
-            let n_res = r.u32()? as usize;
-            let mut resources = HashMap::with_capacity(n_res);
-            for _ in 0..n_res {
-                let id = r.u32()?;
-                let width = r.u32()?;
-                let height = r.u32()?;
-                let format = r.u32()?;
-                let n_backing = r.u32()? as usize;
-                let mut backing = Vec::with_capacity(n_backing);
-                for _ in 0..n_backing {
-                    backing.push((r.u64()?, r.u32()?));
-                }
-                let pixels = r.bytes()?;
-                resources.insert(
-                    id,
-                    GpuResource {
-                        width,
-                        height,
-                        format,
-                        backing,
-                        pixels,
-                    },
-                );
+        let mut pci = Vec::with_capacity(n_pci);
+        for _ in 0..n_pci {
+            let slot = r.u32()?;
+            let device_id = r.u32()?;
+            let mut bars = [0u64; 6];
+            for b in bars.iter_mut() {
+                *b = r.u64()?;
             }
-            Some(GpuSnapshot {
-                resources,
-                scanout_resource: r.u32()?,
-                scanout_width: r.u32()?,
-                scanout_height: r.u32()?,
-                scanout_pixels: r.bytes()?,
-                has_scanout: r.bool()?,
-            })
-        } else {
-            None
-        };
-        let input = if r.bool()? {
-            let select = r.u8()?;
-            let subsel = r.u8()?;
-            let n_ev = r.u32()? as usize;
-            let mut pending = VecDeque::with_capacity(n_ev);
-            for _ in 0..n_ev {
-                pending.push_back(InputEvent {
-                    ev_type: r.u16()?,
-                    code: r.u16()?,
-                    value: r.u32()? as i32,
+            let command = r.u16()?;
+            let interrupt_line = r.u8()?;
+            let msi_enabled = r.bool()?;
+            let msi_addr = r.u64()?;
+            let msi_data = r.u32()?;
+            let msi_mask = r.u32()?;
+            let msi_pending = r.u32()?;
+            let msix_enabled = r.bool()?;
+            let n_msix = r.u32()? as usize;
+            if n_msix > 16 {
+                return Err(corrupt("MSI-X table size is not 0..=16"));
+            }
+            let mut msix_table = Vec::with_capacity(n_msix);
+            for _ in 0..n_msix {
+                msix_table.push(MsixEntry {
+                    addr: r.u64()?,
+                    data: r.u32()?,
+                    masked: r.bool()?,
                 });
             }
-            Some(InputSnapshot {
-                select,
-                subsel,
-                pending,
-            })
-        } else {
-            None
-        };
-        virtio.push(VirtioSlotSnapshot {
-            kind,
-            device_id,
-            legacy,
-            guest_page_shift,
-            guest_page_size,
-            features,
-            driver_features,
-            feature_sel,
-            driver_feature_sel,
-            queue_sel,
-            queues,
-            status,
-            interrupt_status,
-            config_gen,
-            blk_capacity,
-            gpu,
-            input,
-        });
-    }
+            let msix_pending = r.u64()?;
+            let n_vec = r.u32()? as usize;
+            if n_vec > 16 {
+                return Err(corrupt("MSI-X vector count is not 0..=16"));
+            }
+            let mut queue_vectors = Vec::with_capacity(n_vec);
+            for _ in 0..n_vec {
+                queue_vectors.push(r.u16()?);
+            }
+            let config_vector = r.u16()?;
+            let virtio = decode_virtio_slot(r, true, 5, usize::MAX)?;
+            pci.push(PciDeviceSnapshot {
+                slot,
+                device_id,
+                bars,
+                command,
+                interrupt_line,
+                msi_enabled,
+                msi_addr,
+                msi_data,
+                msi_mask,
+                msi_pending,
+                msix_enabled,
+                msix_table,
+                msix_pending,
+                queue_vectors,
+                config_vector,
+                virtio,
+            });
+        }
+        pci
+    } else {
+        Vec::new()
+    };
     Ok(Snapshot {
         harts,
         ram_size,
@@ -967,6 +1337,7 @@ fn decode_payload(r: &mut Reader<'_>, header: SnapshotHeader) -> Result<Snapshot
         fb_enabled,
         fb_pixels,
         virtio,
+        pci,
     })
 }
 
@@ -984,7 +1355,8 @@ mod tests {
             VirtioDeviceKind::Block,
             VirtioDeviceKind::Gpu,
             VirtioDeviceKind::Input,
-            VirtioDeviceKind::Unused,
+            VirtioDeviceKind::Net,
+            VirtioDeviceKind::Rng,
         ] {
             let mmio = VirtioMmio::new(kind);
             let gpu = mmio.gpu.as_ref().map(|g| GpuSnapshot {
@@ -1003,6 +1375,13 @@ mod tests {
                     subsel: i.subsel,
                     pending: i.pending.clone(),
                 });
+            // One pending loopback frame on the net slot, so
+            // the round trip proves pending RX survives.
+            let net_pending = if kind == VirtioDeviceKind::Net {
+                vec![vec![0xde, 0xad, 0xbe, 0xef]]
+            } else {
+                Vec::new()
+            };
             virtio.push(VirtioSlotSnapshot {
                 kind: mmio.kind,
                 device_id: mmio.device_id,
@@ -1021,6 +1400,7 @@ mod tests {
                 blk_capacity: mmio.blk.as_ref().map(|b| b.capacity_sectors),
                 gpu,
                 input,
+                net_pending,
             });
         }
         Snapshot {
@@ -1043,6 +1423,18 @@ mod tests {
                 halted: false,
                 wfi: true,
                 decode_calls: 40,
+                vregs: {
+                    let mut v = [0u8; 512];
+                    v[0] = 0x11;
+                    v[511] = 0x22;
+                    v
+                },
+                vstart: 2,
+                vl: 4,
+                vtype: 0xd0,
+                vxsat: true,
+                vxrm: 1,
+                virt: true,
             }],
             ram: vec![0xaa; 16],
             hart_steps: vec![42],
@@ -1061,9 +1453,9 @@ mod tests {
             uart_divisor_latch: 1,
             uart_input: b"hi".to_vec(),
             uart_output: b"yo".to_vec(),
-            plic_priorities: [0; 32],
+            plic_priorities: [0; 96],
             plic_pending: 1 << 10,
-            plic_enable: vec![0, 1 << 10],
+            plic_enable: vec![[0; 3], [1 << 10, 0, 0]],
             plic_threshold: vec![0, 0],
             fb_width: 2,
             fb_height: 1,
@@ -1072,6 +1464,7 @@ mod tests {
             fb_enabled: true,
             fb_pixels: vec![0; 8],
             virtio,
+            pci: Vec::new(),
         }
     }
 
@@ -1085,18 +1478,189 @@ mod tests {
         assert_eq!(back.cpus[0].pc, 0x8020_0000);
         assert_eq!(back.cpus[0].csrs[0x300], 0x1234);
         assert_eq!(back.cpus[0].reservation, Some(0x8020_1000));
+        assert_eq!(back.cpus[0].vregs[0], 0x11);
+        assert_eq!(back.cpus[0].vregs[511], 0x22);
+        assert_eq!(back.cpus[0].vstart, 2);
+        assert_eq!(back.cpus[0].vl, 4);
+        assert_eq!(back.cpus[0].vtype, 0xd0);
+        assert!(back.cpus[0].vxsat);
+        assert_eq!(back.cpus[0].vxrm, 1);
+        assert!(back.cpus[0].virt);
         assert_eq!(back.disk_path.as_deref(), Some("/tmp/disk.img"));
         assert_eq!(back.uart_input, b"hi");
         assert_eq!(back.plic_pending, 1 << 10);
-        assert_eq!(back.virtio.len(), 4);
+        assert_eq!(back.virtio.len(), 5);
         assert_eq!(back.virtio[0].blk_capacity, Some(0));
         assert!(back.virtio[1].gpu.is_some());
         assert!(back.virtio[2].input.is_some());
-        assert!(back.virtio[3].gpu.is_none());
+        assert_eq!(back.virtio[3].kind, VirtioDeviceKind::Net);
+        assert_eq!(back.virtio[3].device_id, 1);
+        assert_eq!(
+            back.virtio[3].net_pending,
+            vec![vec![0xde, 0xad, 0xbe, 0xef]]
+        );
+        assert_eq!(back.virtio[4].kind, VirtioDeviceKind::Rng);
+        assert_eq!(back.virtio[4].device_id, 4);
+        assert!(back.virtio[4].net_pending.is_empty());
         let header = peek_header(&bytes).expect("header peeks");
         assert_eq!(header.harts, 1);
         assert_eq!(header.ram_size, 16);
         assert_eq!(header.version, SNAPSHOT_FORMAT_VERSION);
+    }
+
+    #[test]
+    fn version_1_file_decodes_with_vector_state_zeroed() {
+        // A version 1 file is a version 3 file with the per-CPU
+        // vector block (553 bytes: u64 len + 512 vregs + vstart +
+        // vl + vtype + vxsat bool + vxrm) and the trailing virt
+        // bool (1 byte) spliced out and the header version set
+        // to 1. Walk the payload with the module's own Reader
+        // to find the block offset, so the test tracks the
+        // format if it changes.
+        let mut snap = synthetic();
+        snap.virtio.truncate(4);
+        snap.virtio[3].kind = VirtioDeviceKind::Unused;
+        snap.virtio[3].device_id = 0;
+        snap.virtio[3].net_pending = Vec::new();
+        let payload = encode_payload(&snap, 1);
+        let payload = &payload[..];
+        let mut r = Reader::new(payload);
+        let _ = r.u32().unwrap(); // harts
+        let _ = r.u64().unwrap(); // ram_size
+        let _ = r.u64().unwrap(); // steps_at_save
+        let _ = r.opt_u64().unwrap(); // dtb_addr
+        let _ = r.opt_str().unwrap(); // disk_path
+        let _ = r.u64().unwrap(); // disk_capacity_sectors
+        for _ in 0..32 {
+            let _ = r.u64().unwrap();
+        } // regs
+        for _ in 0..32 {
+            let _ = r.u64().unwrap();
+        } // fregs
+        let _ = r.u64().unwrap(); // pc
+        let _ = r.u8().unwrap(); // privilege
+        let _ = r.u64().unwrap(); // hart_id
+        let _ = r.opt_u64().unwrap(); // reservation
+        for _ in 0..4096 {
+            let _ = r.u64().unwrap();
+        } // csrs
+        let _ = r.u64().unwrap(); // cycles
+        let _ = r.u64().unwrap(); // instret
+        let _ = r.bool().unwrap(); // halted
+        let _ = r.bool().unwrap(); // wfi
+        let _ = r.u64().unwrap(); // decode_calls
+        let vec_start = r.pos;
+        const VEC_BLOCK: usize = 8 + 512 + 8 + 8 + 8 + 1 + 8 + 1;
+        let mut v1_payload = Vec::with_capacity(payload.len() - VEC_BLOCK);
+        v1_payload.extend_from_slice(&payload[..vec_start]);
+        v1_payload.extend_from_slice(&payload[vec_start + VEC_BLOCK..]);
+        let mut v1 = Vec::with_capacity(SNAPSHOT_HEADER_LEN + v1_payload.len() + 8);
+        v1.extend_from_slice(SNAPSHOT_MAGIC);
+        v1.extend_from_slice(&1u32.to_le_bytes());
+        v1.extend_from_slice(&1u32.to_le_bytes()); // harts
+        v1.extend_from_slice(&16u64.to_le_bytes()); // ram_size
+        v1.extend_from_slice(&(v1_payload.len() as u64).to_le_bytes());
+        v1.extend_from_slice(&v1_payload);
+        v1.extend_from_slice(&fnv1a(&v1_payload).to_le_bytes());
+        let back = decode(&v1).expect("version 1 snapshot decodes");
+        assert_eq!(back.cpus[0].pc, 0x8020_0000);
+        assert_eq!(back.cpus[0].vregs, [0u8; 512]);
+        assert_eq!(back.cpus[0].vstart, 0);
+        assert_eq!(back.cpus[0].vl, 0);
+        assert_eq!(back.cpus[0].vtype, 1 << 63); // vill reset
+        assert!(!back.cpus[0].vxsat);
+        assert_eq!(back.cpus[0].vxrm, 0);
+    }
+
+    #[test]
+    fn version_3_file_decodes_with_four_slots() {
+        // A version 3 file has 4 virtio slots (slot 3 unused)
+        // and no per-slot net pending-frame field. Build one
+        // from the synthetic snapshot with the v3 payload
+        // encoder and a version-3 header.
+        let mut snap = synthetic();
+        snap.virtio.truncate(4);
+        snap.virtio[3].kind = VirtioDeviceKind::Unused;
+        snap.virtio[3].device_id = 0;
+        snap.virtio[3].net_pending = Vec::new();
+        let payload = encode_payload(&snap, 3);
+        let mut v3 = Vec::with_capacity(SNAPSHOT_HEADER_LEN + payload.len() + 8);
+        v3.extend_from_slice(SNAPSHOT_MAGIC);
+        v3.extend_from_slice(&3u32.to_le_bytes());
+        v3.extend_from_slice(&(snap.harts as u32).to_le_bytes());
+        v3.extend_from_slice(&snap.ram_size.to_le_bytes());
+        v3.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        v3.extend_from_slice(&payload);
+        v3.extend_from_slice(&fnv1a(&payload).to_le_bytes());
+        let back = decode(&v3).expect("version 3 snapshot decodes");
+        assert_eq!(back.virtio.len(), 4);
+        assert_eq!(back.virtio[3].kind, VirtioDeviceKind::Unused);
+        assert!(back.virtio[3].net_pending.is_empty());
+        assert_eq!(back.cpus[0].pc, 0x8020_0000);
+    }
+
+    #[test]
+    fn version_2_file_decodes_with_virt_false() {
+        // A version 2 file is a version 3 file with the per-CPU
+        // virt bool (1 byte, the last byte of each CPU record)
+        // spliced out and the header version set to 2. Walk the
+        // payload with the module's own Reader to find the bool
+        // offset, so the test tracks the format if it changes.
+        let mut snap = synthetic();
+        snap.virtio.truncate(4);
+        snap.virtio[3].kind = VirtioDeviceKind::Unused;
+        snap.virtio[3].device_id = 0;
+        snap.virtio[3].net_pending = Vec::new();
+        let payload = encode_payload(&snap, 2);
+        let payload = &payload[..];
+        let mut r = Reader::new(payload);
+        let _ = r.u32().unwrap(); // harts
+        let _ = r.u64().unwrap(); // ram_size
+        let _ = r.u64().unwrap(); // steps_at_save
+        let _ = r.opt_u64().unwrap(); // dtb_addr
+        let _ = r.opt_str().unwrap(); // disk_path
+        let _ = r.u64().unwrap(); // disk_capacity_sectors
+        for _ in 0..32 {
+            let _ = r.u64().unwrap();
+        } // regs
+        for _ in 0..32 {
+            let _ = r.u64().unwrap();
+        } // fregs
+        let _ = r.u64().unwrap(); // pc
+        let _ = r.u8().unwrap(); // privilege
+        let _ = r.u64().unwrap(); // hart_id
+        let _ = r.opt_u64().unwrap(); // reservation
+        for _ in 0..4096 {
+            let _ = r.u64().unwrap();
+        } // csrs
+        let _ = r.u64().unwrap(); // cycles
+        let _ = r.u64().unwrap(); // instret
+        let _ = r.bool().unwrap(); // halted
+        let _ = r.bool().unwrap(); // wfi
+        let _ = r.u64().unwrap(); // decode_calls
+        let _ = r.bytes().unwrap(); // vregs
+        let _ = r.u64().unwrap(); // vstart
+        let _ = r.u64().unwrap(); // vl
+        let _ = r.u64().unwrap(); // vtype
+        let _ = r.bool().unwrap(); // vxsat
+        let _ = r.u64().unwrap(); // vxrm
+        let virt_pos = r.pos;
+        let mut v2_payload = Vec::with_capacity(payload.len() - 1);
+        v2_payload.extend_from_slice(&payload[..virt_pos]);
+        v2_payload.extend_from_slice(&payload[virt_pos + 1..]);
+        let mut v2 = Vec::with_capacity(SNAPSHOT_HEADER_LEN + v2_payload.len() + 8);
+        v2.extend_from_slice(SNAPSHOT_MAGIC);
+        v2.extend_from_slice(&2u32.to_le_bytes());
+        v2.extend_from_slice(&1u32.to_le_bytes()); // harts
+        v2.extend_from_slice(&16u64.to_le_bytes()); // ram_size
+        v2.extend_from_slice(&(v2_payload.len() as u64).to_le_bytes());
+        v2.extend_from_slice(&v2_payload);
+        v2.extend_from_slice(&fnv1a(&v2_payload).to_le_bytes());
+        let back = decode(&v2).expect("version 2 snapshot decodes");
+        assert_eq!(back.cpus[0].pc, 0x8020_0000);
+        assert_eq!(back.cpus[0].vregs[0], 0x11);
+        assert_eq!(back.cpus[0].vregs[511], 0x22);
+        assert!(!back.cpus[0].virt); // v2 predates H
     }
 
     #[test]
