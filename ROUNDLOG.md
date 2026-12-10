@@ -3665,3 +3665,377 @@ source 42.
   everything" — so the push of all the local risky stages
   together is now unblocked from the PCI side. Nothing was
   pushed or committed in this stage.
+
+## Linux boot stall investigation — __delay / calibrate_delay (2026-12-10)
+
+On-box symptom (Joel's box, release build of 950a87e): Linux
+7.4.0-rc6 (`.../riscvlinux/linux/arch/riscv/boot/Image`,
+`--disk .../riscvlinux/riscv_rootfs.img`,
+`--bootargs "console=ttyS0 root=/dev/vda rw"`) exhausts its
+step budget at pc `0xffffffff80c53a6c` (`__delay`+0x1e per
+System.map) with zero kernel console output — interpreter
+(2B instructions) and `--jit` (500M) alike. Same stall family
+as the old known `__delay` stall at `0xffffffff80c02f5c`.
+
+What was checked, in the code (no emulator bug found):
+
+- The Sstc path end to end, in the shape Linux uses it: a
+  future `stimecmp` deadline (rdtime + 1000) armed by an
+  S-mode guest that enables `sie.STIE` + `sstatus.SIE` and
+  spins in a `j .` loop. Two new regression tests in
+  `crates/rv-devices/src/system.rs`, both passing:
+  `sstc_future_deadline_tick_preempts_a_calibrate_like_loop`
+  (Bare mode) and
+  `sstc_tick_preempts_a_calibrate_like_loop_under_sv48`
+  (Sv48 on, `stvec` a kernel-style VA
+  `0xffffffff80000100` resolved through a 4-level Sv48 tree
+  built in the test, 2 MB superpage leaves, A|D set). The
+  tick is taken, the handler counts and re-arms, `scause`
+  is the supervisor timer interrupt (5). CLINT mtimecmp
+  stays MAX in both, so the tick can only come from Sstc.
+- The pieces behind it, read not assumed: `mtime` is the
+  busiest hart's retired steps (`bus.rs:467` `mtime`,
+  `:490` `note_steps`, called with `retired_this_step` in
+  `system.rs:428` `step_one`, so blocks and JIT advance time
+  by the retired count, not by 1); `time_value()`
+  (`cpu.rs:271`) reads that shared mtime; STIP is derived
+  (`cpu.rs:910` `effective_mip`, `stimecmp <= time`) and
+  OR'd with the stored mip bit, so the runner's
+  level-driven STIP (`system.rs:639` `refresh_interrupts`,
+  `timer_pending` = mtime >= mtimecmp) and the derived
+  Sstc bit cannot mask each other; `check_interrupts`
+  (`cpu.rs:1244`) takes delegated STIP from S-mode when
+  `sstatus.SIE` is set, and `take_interrupt` (`cpu.rs:1117`)
+  targets S when `mideleg` bit 5 is set (the OpenSBI-style
+  handoff, `apply_handoff_delegation`, 0x222, applied by
+  `load_linux_kernel` for both ELF vmlinux and flat Image,
+  `system.rs:1093`/`1155`, S-mode + DTB in a1). SBI TIME
+  `set_timer` (`sbi.rs:150`) writes both mtimecmp and
+  stimecmp and clears STIP, so the SBI and Sstc paths agree
+  on the deadline.
+- The console silence is expected, not a second bug: the
+  DTB `chosen` node (`dtb.rs:211`) has no `stdout-path`,
+  so there is no earlycon; printks before the 8250 driver
+  registers (which happens after `calibrate_delay`, in
+  driver init) are buffered, not printed. DTB verified:
+  `riscv,isa` `rv64imafdcvh`, `riscv,isa-extensions`
+  includes `sstc`, `timebase-frequency` 10,000,000, UART
+  `serial@10000000` ns16550a IRQ 10.
+- Three failures on the way were the probe guest's own
+  hand-encoded words, not the emulator (kept in the test
+  comments so nobody re-learns them): `lui t0, 0x80000`
+  sign-extends to `0xffffffff80000000` on RV64; the
+  hand-written `auipc` word `0x2b7` is actually LUI
+  (AUIPC is `0x297`); `sstatus` 0x100 is SPP, not SIE
+  (SIE is 0x2). All guest words in the new tests are the
+  `riscv-none-elf-as -march=rv64gc` outputs
+  (`/tmp/sstc_guest.s`, `/tmp/sstc_sv48.s`).
+
+Most likely cause (not proven — no vmlinux in this
+sandbox, and the stall could not be reproduced here):
+the stall is NOT in risky's timer machinery — every
+timer path Linux can take (Sstc direct, SBI TIME via
+CLINT) is proven to deliver a tick through the run loop,
+in Bare and Sv48, interpreter path. What is still open
+is whether this Image + rootfs boots anywhere at all:
+the QEMU control boot of the same Image + disk was
+asked for and never answered. If QEMU stalls too, it is
+the kernel or rootfs, not risky; if QEMU boots, the
+difference must be in something only the real kernel
+exercises (a device interaction — virtio-blk/disk or
+UART probe — past `calibrate_delay`, or a guest state
+the synthetic guests do not reproduce).
+
+On-box experiment to run next (Joel's box, in order):
+
+1. QEMU control boot, same files and args:
+   `qemu-system-riscv64 -machine virt -cpu rv64 -m 128M
+   -kernel /media/infektedpc/1TB/Workspace/riscvlinux/linux/arch/riscv/boot/Image
+   -append "console=ttyS0 root=/dev/vda rw"
+   -drive file=/media/infektedpc/1TB/Workspace/riscvlinux/riscv_rootfs.img,format=raw,if=virtio
+   -nographic` — boots to a prompt, or stalls the same
+   way? That one answer splits kernel/rootfs from risky.
+2. If QEMU boots and risky still stalls: a GDB-stub
+   session on risky (`--gdb-port 1234`, then from gdb:
+   `info registers time stimecmp`, `print $mip`,
+   `print $sie`, `print $sstatus`, `print $satp`) taken
+   while it sits in `__delay`, to see whether a deadline
+   is armed and STIP is pending-but-untaken, or no
+   deadline was ever programmed.
+3. If QEMU stalls too: the kernel/rootfs side — try
+   the known-good RustOS kernel under risky, or a
+   different rootfs / bootargs (`root=/dev/vda` vs the
+   actual partition), before touching risky again.
+
+**Verification.** `cargo test -p rv-core --lib`: 278
+passed, 0 failed. `cargo test -p rv-devices --lib`:
+130 passed, 2 failed (the same 2 pre-existing
+missing-hello.elf failures). Full workspace: 514
+passed, 4 failed (baseline 512/4 — the +2 are the new
+tests; the 4 are the known hello.elf false positives).
+`cargo fmt --check` clean. `cargo clippy -p rv-devices
+--all-targets -- -D warnings` still fails on a
+pre-existing doc nit in untouched code:
+`clippy::doc-lazy-continuation` at
+`crates/rv-core/src/mmu.rs:980` (a list-continuation
+line in a doc comment, `atomic with respect to other
+harts' stores.`); left unfixed, out of scope for this
+investigation. Nothing pushed or committed.
+
+## Linux boot stall investigation, follow-up — QEMU boots, risky stalls (2026-12-10)
+
+Decisive new fact (Erin, 2026-12-10): the same Image +
+`riscv_rootfs.img`, same bootargs, 128M, 1 hart, **boots
+in QEMU to a `UCanLinux login:` prompt, root login
+works, fast**. The previous entry's "most likely outside
+risky" conclusion is therefore wrong and is withdrawn:
+the stall is risky-side. The QEMU log's key line is
+`[0.024672] Calibrating delay loop (skipped), value
+calculated using timer frequency.. 20.00 BogoMIPS
+(lpj=40000)` — in QEMU calibration is SKIPPED because
+`lpj_fine` is preset (`riscv_timebase / HZ` =
+10,000,000 / 250 = 40000). In risky the kernel is
+spinning in `__delay`, i.e. it is running the full
+`calibrate_delay` doubling loop, which only exits when
+a jiffy passes. Other QEMU log facts that bound the
+difference: OpenSBI v1.6, SBI 2.0, hart ISA
+`rv64imafdch` + sstc,zicntr,zihpm,zicboz,zicbom,sdtrig,
+svadu (svadu, NOT svade; no B, no V, no Zicond);
+`riscv-timer: Timer interrupt in S-mode is available via
+sstc extension`; PLIC mapped 96 interrupts (same as
+risky); PCI host bridge 30000000, virtio-blk-pci
+`[1af4:1001]`, vda 1048576 blocks (537 MB); goldfish_rtc
+101000 registered as rtc0 (risky has no RTC device);
+memory 62152K/131072K available (128M, same as risky).
+
+New tests this round, in `crates/rv-devices/src/system.rs`
+(hand-encoded guest, no assembler in this sandbox; every
+word was verified against the repo's own decoder first —
+two first drafts were wrong, `addi t3, t3, -1` and
+`bnez t3, -4`, and were caught that way):
+`calibrate_delay_converge_exits_on_sstc_ticks` (Bare)
+and `calibrate_delay_converge_exits_on_sstc_ticks_jit`
+(same guest under the optional JIT). They run
+`init/calibrate.c`'s doubling phase verbatim in an
+S-mode guest — lpj = 1<<12, `__delay(lpj)` (a counted
+`addi`/`bnez` loop, not the `j .` spinner the earlier
+tests used), break when the jiffies counter changes —
+with stimecmp armed one jiffy (40000 ticks) ahead and a
+handler that re-arms `stimecmp = rdtime + 40000` and
+bumps jiffies, preserving t0-t3 on the stack with
+sd/ld (sw/lw would sign-extend the 64-bit RAM pointer
+`0x80000200` to `0xffffffff80000200` on restore — that
+was the first failure of this test, a guest bug, not an
+emulator bug; the fault tval proved it). Both pass: the
+converge loop exits, lpj in range, jiffies >= 1. So the
+Sstc tick IS delivered and taken inside a counted
+`__delay` loop in block mode and under the JIT — neither
+engine starves interrupts in the shape Linux runs.
+
+What this rules in and out (ranked):
+
+1. **lpj_fine not set in risky's boot (most likely,
+   unproven).** Linux sets `lpj_fine = riscv_timebase /
+   HZ` in `time_init()` (`arch/riscv/kernel/time.c`),
+   reading `timebase-frequency` from the `/cpus` DTB
+   node; `calibrate_delay()` skips the loop when
+   `lpj_fine` is set. Risky's DTB has what that needs
+   (`dtb.rs:224-227`: `/cpus` node,
+   `timebase-frequency` 10,000,000; `cpu@0` compatible
+   `"riscv"`), so if `time_init` runs, calibration
+   should skip in risky exactly as in QEMU. The kernel
+   being in `__delay` therefore means either
+   `time_init` did not run / did not set `lpj_fine`
+   for a risky-specific reason, or the `__delay` is not
+   `calibrate_delay_converge` at all. Only a live
+   session on the real vmlinux can tell which.
+2. **Cut off mid-calibration, not stuck forever.**
+   The doubling loop's total iterations if jiffies never
+   advance sum to ~2^31; at the 2B-instruction budget
+   the interpreter is around the `__delay(2^29)` round,
+   the 500M-instruction JIT run around
+   `__delay(2^27)`. "Stuck forever" and "cut off
+   mid-calibration" are the same observation while
+   jiffies are frozen, since the loop only exits on a
+   jiffy or on `loops_per_jiffy` overflowing to 0. A
+   longer budget (e.g. 8B instructions) would
+   distinguish them — but only by burning time; the
+   GDB session below settles it directly.
+3. **A different `__delay` caller.** Not just
+   `calibrate_delay`: an early delay loop waiting on a
+   device (virtio-blk read of the rootfs, PLIC, UART,
+   a cache/TLB operation) would show the same pc. PCI
+   enumeration cannot be the caller — it runs in driver
+   init, after `calibrate_delay` — but a post-calibration
+   `__delay` caller could involve PCI/virtio. The
+   return address in the GDB session identifies the
+   caller; `info symbol` on it is the first thing to
+   read.
+4. **Too-fast clock breaking the arithmetic
+   (unlikely).** mtime advances 1 tick per retired
+   instruction and the timebase is 10 MHz, so at JIT
+   speed time runs ~30x fast. A too-fast clock makes
+   `calibrate_delay_direct` measure a LARGE
+   `loops_per_jiffy` (it counts loop iterations per
+   jiffy), not a tiny one, and the doubling loop's
+   exit depends only on a jiffy passing, not on the
+   rate — so a fast clock cannot freeze it. A deadline
+   armed in the past is also handled: the Sstc tick is
+   level-derived (`stimecmp <= time`), so a past
+   deadline is pending immediately, not lost.
+5. **virtio-blk / multi-GB disk (deprioritised).**
+   The stalled boot uses `riscv_rootfs.img` (537 MB,
+   same size QEMU mounts as vda), not the >4 GB
+   Debian image that OOMs risky's whole-disk-in-RAM
+   load. RustOS boots prove virtio-blk works in risky
+   (hello.txt read, selftest write/read). A virtio
+   queue that never completes would stall in a
+   different place (a virtio wait, not `__delay`)
+   unless the kernel is polling it through a delay
+   loop — again, the return address decides.
+6. **No RTC / no AIA-IMSIC (unlikely).** QEMU's log
+   shows goldfish_rtc registered as rtc0; risky has
+   no RTC device. Nothing in the early boot path
+   (`time_init` → `calibrate_delay`) reads an RTC —
+   the riscv-timer is a clocksource driven by the
+   `time` CSR — so a missing RTC cannot cause the
+   `__delay` spin. AIA/IMSIC is likewise not on the
+   path to `calibrate_delay`; Linux does not wait on
+   MSI machinery before the timer is up.
+
+On-box experiment to run next (Joel's box, exact
+commands — paste them; do not retype from memory):
+
+```
+cd /media/infektedpc/1TB/Workspace/risky-riscv-emulator
+./target/release/rv64-emu --kernel --gdb-port 1234 \
+  --bootargs "console=ttyS0 root=/dev/vda rw" \
+  --disk /media/infektedpc/1TB/Workspace/riscvlinux/riscv_rootfs.img \
+  --max-instructions 2000000000 \
+  /media/infektedpc/1TB/Workspace/riscvlinux/linux/arch/riscv/boot/Image
+```
+
+In a second terminal, same box:
+
+```
+cd /media/infektedpc/1TB/Workspace/riscvlinux/linux
+riscv64-linux-gnu-gdb -q vmlinux
+(gdb) target remote :1234
+(gdb) info registers pc ra sp
+(gdb) info symbol $ra
+(gdb) info symbol $pc
+(gdb) print $time
+(gdb) print $stimecmp
+(gdb) print $mip
+(gdb) print $sie
+(gdb) print $sstatus
+(gdb) print $satp
+(gdb) print $mideleg
+(gdb) print $medeleg
+(gdb) print loops_per_jiffy
+(gdb) print lpj_fine
+(gdb) print preset_lpj
+(gdb) print jiffies
+(gdb) print riscv_timebase
+(gdb) continue
+```
+
+How to read the answers:
+
+- `info symbol $ra` says whether the `__delay` caller
+  is `calibrate_delay_converge` (hypothesis 1/2) or
+  something else (hypothesis 3). If it is not
+  calibrate, stop here and report the symbol — the
+  rest of this list is about a different bug.
+- `lpj_fine` == 40000 and `loops_per_jiffy` == 40000
+  means calibration was skipped and the `__delay`
+  is NOT calibrate_delay (contradiction with the
+  caller — report both). `lpj_fine` == 0 means
+  `time_init` never set it (hypothesis 1): check
+  `riscv_timebase` — 0 means the DTB read failed or
+  `time_init` never ran; 10000000 means the DTB read
+  worked but `lpj_fine` was not assigned, which
+  points at the Linux 7.4 `time_init` path itself.
+- `time` vs `stimecmp`: `stimecmp` far in the future
+  with `mip` STIP clear means no deadline is armed
+  (the tick was never programmed — check `sie` STIE
+  and `sstatus` SIE: if either is 0, interrupts were
+  never enabled for the tick). `stimecmp <= time`
+  with STIP set in `mip` but the handler never
+  entered means the interrupt is pending but not
+  taken (check `sstatus` SIE and `mideleg` bit 5).
+- `satp` tells whether the MMU is on (Sv39) when the
+  stall happens; `jiffies` advancing between two
+  `print jiffies` runs (with a `continue` + Ctrl-C
+  between them) proves ticks are landing and the
+  doubling loop is just slow (hypothesis 2).
+
+**Verification.** New tests
+`calibrate_delay_converge_exits_on_sstc_ticks` and
+`..._jit` both pass in `cargo test -p rv-devices
+--lib`. Full workspace: **516 passed, 4 failed**
+(baseline 514/4 — the +2 are the new tests; the 4
+are the known hello.elf false positives, 2 in
+rv-devices lib and 2 in rv-cli system tests).
+`cargo fmt --check` clean. `cargo clippy
+-p rv-devices --all-targets -- -D warnings` still
+fails only on the pre-existing doc nit in untouched
+code: `clippy::doc-lazy-continuation` at
+`crates/rv-core/src/mmu.rs:980`; left unfixed, out
+of scope for this investigation. Nothing pushed or
+committed; local only, HEAD still 950a87e.
+
+## GDB stub: unknown packets must get an empty reply, not E01 (2026-12-10)
+
+On-box, gdb-multiarch connecting to `--gdb-port 1234`
+failed at once: `Remote replied unexpectedly to
+'vMustReplyEmpty': E01`, and the client disconnected
+(`guest failed: GDB client disconnected at pc
+0x80200000 after 0 steps`). Per the remote protocol an
+unrecognised packet gets an empty reply (`$#00`, "not
+supported"), not `E01` — and gdb-multiarch probes that
+with `vMustReplyEmpty` as one of its first packets.
+
+The stub's dispatch (`crates/rv-devices/src/gdb.rs`,
+`handle_query`) already answered unknown `q*`/`Q*`
+with an empty reply, but anything else fell through
+to a final `reply("E01")` — so `vMustReplyEmpty` (and
+any unknown `v*`/`j*` packet, e.g.
+`jGetLoadedDynamicLibrariesInfos`) got `E01`. Fixed:
+the fall-through now returns an empty reply, with an
+explicit `vMustReplyEmpty` branch documenting the
+observed failure. `E01` is unchanged where it means
+a real failure of a recognised packet (bad register
+number, failed memory read/write, unknown Z type,
+unimplemented `vCont` action) — those branches still
+answer `E01` explicitly.
+
+Checked the rest of the connect sequence: `qSupported`,
+`QStartNoAckMode` (+ the `!` acknowledgement),
+`qfThreadInfo`/`qsThreadInfo`, `qXfer:features:read:*`
+(target.xml + the three feature files), `vCont?`,
+`qSymbol::`, `qOffsets`, `Hg`/`Hc`/`T`/`?`/`g` are
+all already handled; `qTStatus`/`qC`/`qAttached` and
+`QNonStop`/`QAgent` fall through to the (now empty)
+reply like any other unknown packet. The `(No
+debugging symbols found in vmlinux)` on the on-box
+gdb is expected — the vmlinux is stripped — not a
+stub bug.
+
+**Verification.** New test
+`unknown_packets_get_empty_reply_not_e01` in gdb.rs:
+`vMustReplyEmpty`, `qFoo`,
+`jGetLoadedDynamicLibrariesInfos`, `vAttach;1` all
+get `""`, while `p64`, `m9000,4`, `Z9,1000,4`,
+`vCont;r` still get `E01`. Full workspace: **517
+passed, 4 failed** (baseline 516/4 — the +1 is the
+new test; the 4 are the known hello.elf false
+positives). `cargo fmt --check` clean. `cargo clippy
+-p rv-devices --all-targets -- -D warnings` still
+fails only on the pre-existing doc nit in untouched
+code (`clippy::doc-lazy-continuation` at
+`crates/rv-core/src/mmu.rs:980`). No real gdb in
+this sandbox, so no end-to-end gdb-multiarch check
+here — the unit test drives the same framing/ack
+exchange over a real TCP socket. Nothing pushed or
+committed; local only, HEAD still 950a87e.

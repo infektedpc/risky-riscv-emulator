@@ -3092,6 +3092,154 @@ mod tests {
     }
 
     #[test]
+    fn sstc_future_deadline_tick_preempts_a_calibrate_like_loop() {
+        // Regression probe for the on-box Linux 7.4.0-rc6 boot
+        // stall (2026-12-10): the kernel spins in __delay for
+        // 2B instructions (interpreter) and 500M (--jit), ending
+        // at the same pc, with zero console output — the shape of
+        // calibrate_delay waiting for a jiffy that never comes.
+        // This guest is that shape in miniature: an S-mode hart
+        // arms a FUTURE stimecmp deadline (rdtime + 1000, as the
+        // riscv timer driver does with Sstc), enables sie.STIE
+        // and sstatus.SIE, then spins in a `j .` loop; the
+        // handler counts ticks in RAM and re-arms +1000. The
+        // CLINT mtimecmp stays at MAX, so the tick can only come
+        // from the Sstc derived STIP — if the tick is taken, the
+        // whole Sstc path (deadline, derived STIP, take to S,
+        // re-arm) works end to end through the run loop, blocks
+        // included. Words assembled with riscv-none-elf-as
+        // (.option norvc) from /tmp/sstc_guest.s.
+        // NOTE: the handler/counter addresses are built pc-relative
+        // (auipc + addi), NOT with `lui`: on RV64 `lui t0, 0x80000`
+        // sign-extends to 0xffffffff80000000, which is a kernel VA,
+        // not the physical 0x80000000 — the guest would then fault
+        // on its first handler fetch (Bare mode, no such PA).
+        let setup: [u32; 12] = [
+            0x00000297, 0x10028293, 0x10529073, 0x02000293, 0x10429073, 0x00200293, 0x10029073,
+            0xc01022f3, 0x3e800313, 0x006282b3, 0x14d29073, 0x0000006f,
+        ];
+        let handler: [u32; 10] = [
+            0x00000297, 0x10028293, 0x0002a303, 0x00130313, 0x0062a023, 0xc01022f3, 0x3e800313,
+            0x006282b3, 0x14d29073, 0x10200073,
+        ];
+        let mut emu = SystemEmulator::with_default_ram();
+        for (i, w) in setup.iter().enumerate() {
+            emu.shared
+                .bus
+                .write_ram(RAM_BASE + (i as u64) * 4, &w.to_le_bytes());
+        }
+        for (i, w) in handler.iter().enumerate() {
+            emu.shared
+                .bus
+                .write_ram(RAM_BASE + 0x100 + (i as u64) * 4, &w.to_le_bytes());
+        }
+        emu.reset_cpu(RAM_BASE);
+        emu.cpu.privilege = PrivilegeMode::Supervisor;
+        emu.cpu.csrs.apply_handoff_delegation();
+        let result = emu.run(SystemRunOptions {
+            max_steps: 200_000,
+            trace: false,
+        });
+        assert_eq!(result.outcome, SystemOutcome::MaxSteps);
+        // At ~1000 ticks per tick plus handler overhead, 200k
+        // steps must deliver many ticks; zero means the Sstc
+        // tick never preempted the loop.
+        let ticks = emu.shared.bus.read_ram_u64(RAM_BASE + 0x200).unwrap_or(0) as u32;
+        assert!(
+            ticks >= 5,
+            "Sstc tick never fired: {ticks} ticks in 200k steps"
+        );
+        assert_eq!(
+            emu.cpu.csrs.raw(CSR_SCAUSE),
+            5 | (1u64 << 63),
+            "the last take was not the supervisor timer interrupt"
+        );
+    }
+
+    #[test]
+    fn sstc_tick_preempts_a_calibrate_like_loop_under_sv48() {
+        // Same Sstc shape as the test above, but the way Linux
+        // actually runs it: Sv48 on, and `stvec` a kernel-style
+        // VA (0xffffffff80000100) that only resolves through the
+        // page tables. The guest builds a 4-level Sv48 tree in
+        // Rust (2 MB superpage leaves, A|D set so Svade never
+        // faults the walk): VA 0x80000000..0x81000000 identity
+        // mapped, and VA 0xffffffff80000000..0xffffffff81000000
+        // mapped to the same physical 16 MB. If the tick still
+        // fires and the handler (fetched at the high VA, counting
+        // through the high VA) runs, then Sstc delivery survives
+        // translation exactly as the Linux boot needs it — and a
+        // failure here, not in the Bare test, points at the
+        // walker / TLB / interrupt-take-under-translation path.
+        // Guest words assembled with riscv-none-elf-as
+        // (.option norvc) from /tmp/sstc_sv48.s.
+        let setup: [u32; 19] = [
+            0x800002b7, 0x10028293, 0x10529073, 0x02000293, 0x10429073, 0x00200293, 0x10029073,
+            0x00900293, 0x03c29293, 0x00080337, 0x00130313, 0x0062e2b3, 0x18029073, 0x12000073,
+            0xc01022f3, 0x3e800313, 0x006282b3, 0x14d29073, 0x0000006f,
+        ];
+        let handler: [u32; 10] = [
+            0x800002b7, 0x20028293, 0x0002a303, 0x00130313, 0x0062a023, 0xc01022f3, 0x3e800313,
+            0x006282b3, 0x14d29073, 0x10200073,
+        ];
+        let mut emu = SystemEmulator::with_default_ram();
+        for (i, w) in setup.iter().enumerate() {
+            emu.shared
+                .bus
+                .write_ram(RAM_BASE + (i as u64) * 4, &w.to_le_bytes());
+        }
+        for (i, w) in handler.iter().enumerate() {
+            emu.shared
+                .bus
+                .write_ram(RAM_BASE + 0x100 + (i as u64) * 4, &w.to_le_bytes());
+        }
+        // Sv48 tree: L3 root 0x80001000, L2 0x80002000 (low VA) /
+        // 0x80005000 (high VA), L1 0x80003000 / 0x80006000.
+        fn pte_table(pa: u64) -> u64 {
+            ((pa >> 12) << 10) | 0x1
+        }
+        fn pte_leaf_2m(pa: u64) -> u64 {
+            // V|R|W|X|A|D
+            ((pa >> 12) << 10) | 0xcf
+        }
+        let write_pte = |emu: &mut SystemEmulator, table: u64, idx: u64, pte: u64| {
+            emu.shared
+                .bus
+                .write_ram(table + idx * 8, &pte.to_le_bytes());
+        };
+        let low_va = RAM_BASE; // 0x80000000
+        let high_va = 0xffff_ffff_8000_0000u64;
+        let vpn = |va: u64, level: u32| (va >> (12 + 9 * level)) & 0x1ff;
+        write_pte(&mut emu, 0x80001000, vpn(low_va, 3), pte_table(0x80002000));
+        write_pte(&mut emu, 0x80001000, vpn(high_va, 3), pte_table(0x80005000));
+        write_pte(&mut emu, 0x80002000, vpn(low_va, 2), pte_table(0x80003000));
+        write_pte(&mut emu, 0x80005000, vpn(high_va, 2), pte_table(0x80006000));
+        for i in 0..8u64 {
+            let pa = RAM_BASE + i * 0x20_0000;
+            write_pte(&mut emu, 0x80003000, i, pte_leaf_2m(pa));
+            write_pte(&mut emu, 0x80006000, i, pte_leaf_2m(pa));
+        }
+        emu.reset_cpu(RAM_BASE);
+        emu.cpu.privilege = PrivilegeMode::Supervisor;
+        emu.cpu.csrs.apply_handoff_delegation();
+        let result = emu.run(SystemRunOptions {
+            max_steps: 200_000,
+            trace: false,
+        });
+        assert_eq!(result.outcome, SystemOutcome::MaxSteps);
+        let ticks = emu.shared.bus.read_ram_u64(RAM_BASE + 0x200).unwrap_or(0) as u32;
+        assert!(
+            ticks >= 5,
+            "Sstc tick never fired under Sv48: {ticks} ticks in 200k steps"
+        );
+        assert_eq!(
+            emu.cpu.csrs.raw(CSR_SCAUSE),
+            5 | (1u64 << 63),
+            "the last take was not the supervisor timer interrupt"
+        );
+    }
+
+    #[test]
     fn smp_four_harts_boot_stopped_and_share_the_bus() {
         let mut emu = SystemEmulator::with_default_ram_harts(4);
         assert_eq!(emu.hart_count(), 4);
@@ -3749,5 +3897,166 @@ mod tests {
         assert_eq!(result.outcome, SystemOutcome::Halted(0));
         assert_eq!(restored.uart_output(), b"A");
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// Hand-encoded calibrate guest for
+    /// `calibrate_delay_converge_exits_on_sstc_ticks`: setup at
+    /// RAM_BASE, handler at RAM_BASE+0x100, jiffies counter at
+    /// RAM_BASE+0x200, lpj at +0x208, done flag at +0x210.
+    /// Every word was encoded by hand from the RISC-V spec (no
+    /// assembler exists in this sandbox) and verified word by
+    /// word against the repo's own decoder before the test was
+    /// kept; two of the first drafts were wrong
+    /// (`addi t3, t3, -1` and `bnez t3, -4`) and were caught
+    /// that way, not by the test failing.
+    fn calibrate_guest_setup() -> [u32; 31] {
+        [
+            0x0000_0297, // auipc t0, 0
+            0x1002_8293, // addi t0, t0, 0x100
+            0x1052_9073, // csrw stvec, t0
+            0x0200_0293, // addi t1, zero, 0x20 (STIE)
+            0x1042_9073, // csrw sie, t1
+            0x0020_0293, // addi t1, zero, 0x2 (SIE)
+            0x1002_9073, // csrw sstatus, t1
+            0xc010_2e73, // csrr t3, time
+            0x0000_a3b7, // lui t2, 0xA
+            0xc403_8393, // addi t2, t2, -960 -> t2 = 40000
+            0x007e_03b3, // add t2, t3, t2 -> time + 40000
+            0x14d3_9073, // csrw stimecmp, t2
+            0x0000_0297, // auipc t0, 0
+            0x1d02_8293, // addi t0, t0, 0x1d0 -> jiffies ptr
+            0x0000_1337, // lui t1, 0x1 -> lpj = 4096
+            0x0002_a383, // lw t2, 0(t0) ; ticks0 (loop head)
+            0x0003_0e13, // addi t3, t1, 0 ; delay counter = lpj
+            0xfffe_0e13, // addi t3, t3, -1 ; __delay loop
+            0xfe0e_1ee3, // bnez t3, -4
+            0x0002_ae83, // lw t4, 0(t0) ; ticks1
+            0x01d3_9863, // bne t2, t4, +16 ; -> done
+            0x0013_1313, // slli t1, t1, 1 ; lpj <<= 1
+            0x0003_0c63, // beqz t1, +24 ; -> fail
+            0xfe1f_f06f, // j -32 ; -> loop head
+            0x0062_a423, // sw t1, 8(t0) ; lpj_out (done)
+            0x0010_0393, // addi t2, zero, 1
+            0x0072_a823, // sw t2, 16(t0) ; done = 1
+            0x0000_006f, // j .
+            0x0020_0393, // addi t2, zero, 2 (fail)
+            0x0072_a823, // sw t2, 16(t0) ; done = 2
+            0x0000_006f, // j .
+        ]
+    }
+
+    /// Timer handler for the calibrate guest: bumps the jiffies
+    /// counter at RAM_BASE+0x200 and re-arms
+    /// stimecmp = rdtime + 40000, preserving t0-t3 on the stack
+    /// (the main loop keeps lpj in t1 and the delay counter in
+    /// t3 live across ticks, so the handler must not clobber
+    /// them — unlike the earlier `j .` guests, which had no live
+    /// registers). The save/restore is sd/ld, not sw/lw: t0 holds
+    /// a 64-bit RAM pointer (0x80000200), and a 32-bit save would
+    /// sign-extend it back to 0xffffffff80000200 on restore.
+    fn calibrate_guest_handler() -> [u32; 21] {
+        [
+            0x0000_0297, // auipc t0, 0
+            0x1002_8293, // addi t0, t0, 0x100 -> jiffies ptr
+            0xfe01_0113, // addi sp, sp, -32
+            0x0051_3023, // sd t0, 0(sp)
+            0x0061_3423, // sd t1, 8(sp)
+            0x0071_3823, // sd t2, 16(sp)
+            0x01c1_3c23, // sd t3, 24(sp)
+            0x0002_a303, // lw t1, 0(t0)
+            0x0013_0313, // addi t1, t1, 1
+            0x0062_a023, // sw t1, 0(t0)
+            0xc010_2e73, // csrr t3, time
+            0x0000_a3b7, // lui t2, 0xA
+            0xc403_8393, // addi t2, t2, -960 -> t2 = 40000
+            0x007e_03b3, // add t2, t3, t2 -> time + 40000
+            0x14d3_9073, // csrw stimecmp, t2
+            0x0001_3283, // ld t0, 0(sp)
+            0x0081_3303, // ld t1, 8(sp)
+            0x0101_3383, // ld t2, 16(sp)
+            0x0181_3e03, // ld t3, 24(sp)
+            0x0201_0113, // addi sp, sp, 32
+            0x1020_0073, // sret
+        ]
+    }
+
+    #[test]
+    fn calibrate_delay_converge_exits_on_sstc_ticks() {
+        // Interpreter / block path (default).
+        run_calibrate_converge(false);
+    }
+
+    #[test]
+    fn calibrate_delay_converge_exits_on_sstc_ticks_jit() {
+        // Same guest under the optional JIT (Stage 9): the
+        // __delay loop is RV64I, so it is JIT-compiled, while
+        // the handler's CSR ops fall back to the interpreter.
+        // This checks the JIT block does not starve the tick
+        // while it chews through the counted loop natively —
+        // the on-box `--jit` run stalled at the same pc as
+        // the interpreter, so the JIT path needs the same
+        // proof, not an assumption.
+        run_calibrate_converge(true);
+    }
+
+    fn run_calibrate_converge(jit: bool) {
+        // Linux-shaped calibrate_delay_converge (init/calibrate.c):
+        // S-mode, stvec set, sie.STIE + sstatus.SIE, stimecmp
+        // armed one jiffy (40000 ticks at the 10 MHz timebase)
+        // ahead, handler re-arms stimecmp = rdtime + 40000 and
+        // bumps a jiffies counter in RAM. The main loop is the
+        // doubling phase verbatim: lpj = 1<<12, then while the
+        // jiffies counter does not change across __delay(lpj),
+        // lpj <<= 1. It exits only when a jiffy passes during a
+        // delay — i.e. only if the Sstc tick is actually delivered
+        // and taken while the guest is inside a counted loop.
+        // The earlier hand guests spun in `j .` (a branch, so
+        // every iteration was its own block/step and the tick was
+        // checked constantly); __delay is a counted loop of
+        // addi/bnez, which is the shape Linux actually runs in
+        // calibrate_delay_converge. If the tick never lands,
+        // `done` stays 0 and the doubling runs to the budget.
+        let mut emu = SystemEmulator::with_default_ram();
+        emu.set_jit(jit);
+        for (i, w) in calibrate_guest_setup().iter().enumerate() {
+            emu.shared
+                .bus
+                .write_ram(RAM_BASE + 4 * i as u64, &w.to_le_bytes());
+        }
+        for (i, w) in calibrate_guest_handler().iter().enumerate() {
+            emu.shared
+                .bus
+                .write_ram(RAM_BASE + 0x100 + 4 * i as u64, &w.to_le_bytes());
+        }
+        emu.reset_cpu(RAM_BASE);
+        emu.cpu.privilege = PrivilegeMode::Supervisor;
+        emu.cpu.csrs.apply_handoff_delegation();
+        let result = emu.run(SystemRunOptions {
+            max_steps: 200_000,
+            trace: false,
+        });
+        let done = emu
+            .shared
+            .bus
+            .read_ram_u64(RAM_BASE + 0x210)
+            .expect("done flag");
+        let lpj = emu.shared.bus.read_ram_u64(RAM_BASE + 0x208).expect("lpj");
+        let jiffies = emu
+            .shared
+            .bus
+            .read_ram_u64(RAM_BASE + 0x200)
+            .expect("jiffies");
+        assert_eq!(
+            done, 1,
+            "converge loop never exited: lpj={lpj} jiffies={jiffies} outcome={:?} steps={} scause={:#x}",
+            result.outcome,
+            result.steps,
+            emu.cpu.csrs.raw(CSR_SCAUSE),
+        );
+        assert!(
+            (4096..=262_144).contains(&lpj),
+            "converged lpj out of range: lpj={lpj} jiffies={jiffies}"
+        );
+        assert!(jiffies >= 1, "no timer tick was taken: jiffies={jiffies}");
     }
 }

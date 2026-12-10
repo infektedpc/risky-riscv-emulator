@@ -16,6 +16,10 @@
 //!
 //! * `?` — halt reason (`S05`, SIGTRAP).
 //! * `qSupported`, `QStartNoAckMode`, `qXfer:features:read:*`.
+//! * Unknown packets (`vMustReplyEmpty`, `j*`, anything else
+//!   not listed) get an empty reply (`$#00`, "not supported"),
+//!   as the remote protocol requires — `E01` is only for a
+//!   real failure of a recognised packet.
 //! * `qfThreadInfo` / `qsThreadInfo`, `Hc` / `Hg`, `T` — harts
 //!   are GDB threads (thread id = hart id + 1; GDB thread 0 is
 //!   reserved, so hart 0 is thread 1). `Hc-1` / `Hg-1` mean all.
@@ -1015,10 +1019,21 @@ impl GdbServer {
             // Detach ends the run in this stage (see module docs).
             return Ok(QueryAction::End(SystemOutcome::MaxSteps));
         }
-        if packet.starts_with('q') || packet.starts_with('Q') {
-            return reply(""); // unknown query: not supported
+        if packet == "vMustReplyEmpty" {
+            // gdb-multiarch sends this on connect to check the
+            // stub answers an empty reply to an unknown packet.
+            // Answering `E01` here makes it abort the session
+            // ("Remote replied unexpectedly to 'vMustReplyEmpty'").
+            return reply("");
         }
-        reply("E01")
+        // Anything left is an unrecognised packet. The GDB
+        // remote protocol requires an empty reply (`$#00`,
+        // "not supported") for those — `E01` means a real
+        // failure of a recognised packet (bad register number,
+        // failed memory access, unknown Z type, ...), which
+        // the branches above already answer, so it must never
+        // be the fall-through here.
+        reply("")
     }
 
     /// `Hc` / `Hg` thread selection. `rest` is the thread id
@@ -1680,6 +1695,32 @@ mod tests {
             result.outcome,
             SystemOutcome::Failed("killed by GDB".to_string())
         );
+    }
+
+    #[test]
+    fn unknown_packets_get_empty_reply_not_e01() {
+        // Regression test for the on-box gdb-multiarch failure:
+        // it sends `vMustReplyEmpty` on connect to check the
+        // stub answers an empty reply to an unknown packet, and
+        // the stub used to answer `E01`, which made gdb abort
+        // the session ("Remote replied unexpectedly to
+        // 'vMustReplyEmpty'"). Per the remote protocol an
+        // unrecognised packet is "not supported" (`$#00`),
+        // not an error — `E01` stays only for a real failure
+        // of a recognised packet.
+        let (port, rx) = run_server();
+        let mut client = TestClient::connect(port);
+        assert_eq!(client.send("vMustReplyEmpty"), "");
+        assert_eq!(client.send("qFoo"), "");
+        assert_eq!(client.send("jGetLoadedDynamicLibrariesInfos"), "");
+        assert_eq!(client.send("vAttach;1"), "");
+        // Genuine failures of recognised packets still E01.
+        assert_eq!(client.send("p64"), "E01"); // reg 100: no such register
+        assert_eq!(client.send("m9000,4"), "E01"); // out of range
+        assert_eq!(client.send("Z9,1000,4"), "E01"); // unknown Z type
+        assert_eq!(client.send("vCont;r"), "E01"); // range step: not implemented
+        let _ = client.send("k");
+        let _ = rx.recv_timeout(Duration::from_secs(5)).unwrap();
     }
 
     #[test]
