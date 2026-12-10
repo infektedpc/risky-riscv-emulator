@@ -13,17 +13,20 @@
 //! (device 1), slot 4 = virtio-rng (device 4).
 //!
 //! Virtio-net (Stage 5) has two queues: RX (queue 0) and TX
-//! (queue 1). Its backend is a loopback: every transmitted
-//! frame is delivered back to the guest on RX. That makes the
+//! (queue 1). Its default backend is a slirp-style gateway
+//! peer: it answers ARP requests for 10.0.2.2 and ICMP echo
+//! requests to 10.0.2.2, and drops everything else — the
+//! QEMU user-networking behaviour the guest's net self-test
+//! pings against. `--net-backend loopback` selects the old
+//! behaviour instead: every transmitted frame is delivered
+//! back to the guest on RX, byte-identical. That makes the
 //! device fully testable at the virtqueue level (feature
 //! negotiation, TX/RX, MAC, link status) without any host
 //! network access — and it is also the limit: there is no IP
-//! connectivity, no DHCP, no DNS, no NAT. A userspace NAT
-//! (SLIRP-like) backend is owed and would plug in where
-//! `VirtioNetState::pending_rx` is filled / drained; until
-//! then, do not advertise net as working end-to-end. The
-//! backend never bridges to the host LAN: no tap/tun, no raw
-//! socket, no host interface is ever opened.
+//! connectivity beyond the gateway peer, no DHCP, no DNS, no
+//! NAT to the outside. The backend never bridges to the host
+//! LAN: no tap/tun, no raw socket, no host interface is ever
+//! opened.
 //!
 //! Virtio-rng (Stage 5) has one queue (queue 0). The guest
 //! posts writable buffers; the device fills them with host
@@ -213,6 +216,13 @@ pub const VIRTIO_NET_S_LINK_UP: u16 = 1;
 /// locally-chosen tail. Fixed, not random, so a guest sees the
 /// same MAC on every boot and `--stats` runs are reproducible.
 pub const VIRTIO_NET_DEFAULT_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
+/// The gateway peer's MAC (the slirp gateway's address in
+/// QEMU user networking; RustOS's sim uses the same value).
+pub const VIRTIO_NET_GATEWAY_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x57];
+/// The gateway peer's IPv4 address: 10.0.2.2, QEMU
+/// user-networking's default gateway — the only address
+/// RustOS's net self-test pings.
+pub const VIRTIO_NET_GATEWAY_IP: [u8; 4] = [10, 0, 2, 2];
 /// virtio-net MTU advertised in config (Ethernet default).
 pub const VIRTIO_NET_MTU: u16 = 1500;
 /// virtio-net header size (spec §5.1.6): 10 bytes legacy, 12 bytes
@@ -301,7 +311,7 @@ impl VirtioMmio {
             // Net offers MAC + STATUS either way (the guest reads
             // the MAC from config and the link bit from status);
             // no checksum / TSO / multiqueue offload is claimed,
-            // because the loopback backend does none of it.
+            // because neither backend does any of it.
             // Rng offers no device-specific features.
             VirtioDeviceKind::Net => (
                 1,
@@ -405,6 +415,13 @@ impl VirtioMmio {
         // bring-up — would unmount the disk it is about to use
         // (capacity back to 0, every read OutOfRange).
         let disk = self.blk.take().map(|b| (b.disk, b.capacity_sectors));
+        // The net device likewise keeps its backend across a
+        // reset: the MAC, the backend selection, and any frames
+        // queued for delivery. The guest's init reset must not
+        // change the address the stack already learned, and a
+        // reply queued while the guest was resetting is still a
+        // frame the guest is owed.
+        let net = self.net.take();
         // The guest page shift/size are TRANSPORT state, not
         // device state: QEMU's soft reset (the Status=0 path,
         // `virtio_mmio_soft_reset`) leaves them alone — only a
@@ -421,6 +438,9 @@ impl VirtioMmio {
         if let (Some(blk), Some((image, sectors))) = (&mut self.blk, disk) {
             blk.disk = image;
             blk.capacity_sectors = sectors;
+        }
+        if let Some(net) = net {
+            self.net = Some(net);
         }
     }
 
@@ -843,24 +863,178 @@ impl VirtioInputState {
 // Virtio-net (device 1, Stage 5)
 // ---------------------------------------------------------------------------
 
+/// What the net backend does with a transmitted frame.
+///
+/// * `Gateway` (default) — a slirp-style peer: it answers ARP
+///   requests for the gateway (10.0.2.2) and ICMP echo requests
+///   to the gateway, and drops everything else. That is the
+///   whole of what RustOS generates today (its net self-test
+///   pings 10.0.2.2 through ARP + ICMP), and it is the QEMU
+///   user-networking behaviour the driver was written against.
+/// * `Loopback` — every transmitted frame is delivered back to
+///   the receive queue unchanged (byte-identical). The generic
+///   path test: it proves TX + RX move frames without needing
+///   to know what the frame means.
+///
+/// Neither backend touches a host interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NetBackend {
+    #[default]
+    Gateway,
+    Loopback,
+}
+
+impl NetBackend {
+    /// Parse a `--net-backend` value.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "gateway" => Some(NetBackend::Gateway),
+            "loopback" => Some(NetBackend::Loopback),
+            _ => None,
+        }
+    }
+}
+
+/// One's-complement internet checksum (RFC 1071) over `data`:
+/// the 16-bit words summed, carries folded, then inverted.
+/// Used for the IPv4 header and the ICMP payload of gateway
+/// replies. `checksum` of a packet that already carries its
+/// correct checksum returns 0 (the self-check the tests use).
+fn inet_checksum(data: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    let (chunks, remainder) = data.as_chunks::<2>();
+    for w in chunks {
+        sum += u16::from_be_bytes(*w) as u32;
+    }
+    if let Some(&last) = remainder.first() {
+        sum += (last as u32) << 8;
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+/// The gateway peer's answer to one transmitted Ethernet
+/// frame: an ARP reply for 10.0.2.2, or an ICMP echo reply to
+/// 10.0.2.2. Anything else (other ethertypes, other hosts,
+/// malformed frames) gets `None` — dropped silently, like
+/// slirp drops traffic for an unanswered host.
+fn gateway_reply(frame: &[u8]) -> Option<Vec<u8>> {
+    if frame.len() < 14 {
+        return None;
+    }
+    let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
+    let src_mac: [u8; 6] = frame[6..12].try_into().unwrap();
+    match ethertype {
+        0x0806 => {
+            // ARP: 28-byte payload (htype, ptype, hlen, plen,
+            // opcode, sender MAC/IP, target MAC/IP). Only an
+            // ethernet / IPv4 / request (opcode 1) is answered.
+            let arp = frame.get(14..42)?;
+            if u16::from_be_bytes([arp[0], arp[1]]) != 1
+                || u16::from_be_bytes([arp[2], arp[3]]) != 0x0800
+                || arp[4] != 6
+                || arp[5] != 4
+                || u16::from_be_bytes([arp[6], arp[7]]) != 1
+            {
+                return None;
+            }
+            let target_ip: [u8; 4] = arp[24..28].try_into().unwrap();
+            if target_ip != VIRTIO_NET_GATEWAY_IP {
+                return None;
+            }
+            let sender_mac: [u8; 6] = arp[8..14].try_into().unwrap();
+            let sender_ip: [u8; 4] = arp[14..18].try_into().unwrap();
+            let mut reply = Vec::with_capacity(42);
+            reply.extend_from_slice(&src_mac);
+            reply.extend_from_slice(&VIRTIO_NET_GATEWAY_MAC);
+            reply.extend_from_slice(&0x0806u16.to_be_bytes());
+            reply.extend_from_slice(&1u16.to_be_bytes()); // htype ethernet
+            reply.extend_from_slice(&0x0800u16.to_be_bytes()); // ptype ipv4
+            reply.push(6);
+            reply.push(4);
+            reply.extend_from_slice(&2u16.to_be_bytes()); // opcode reply
+            reply.extend_from_slice(&VIRTIO_NET_GATEWAY_MAC);
+            reply.extend_from_slice(&VIRTIO_NET_GATEWAY_IP);
+            reply.extend_from_slice(&sender_mac);
+            reply.extend_from_slice(&sender_ip);
+            Some(reply)
+        }
+        0x0800 => {
+            // IPv4: ICMP echo request to the gateway.
+            let ip = frame.get(14..)?;
+            if ip.len() < 20 || ip[9] != 1 {
+                return None; // not ICMP
+            }
+            let ihl = ((ip[0] & 0x0f) as usize) * 4;
+            if ihl < 20 || ip.len() < ihl {
+                return None;
+            }
+            let total = u16::from_be_bytes([ip[2], ip[3]]) as usize;
+            if total < ihl + 8 || 14 + total > frame.len() {
+                return None;
+            }
+            let dst_ip: [u8; 4] = ip[16..20].try_into().unwrap();
+            if dst_ip != VIRTIO_NET_GATEWAY_IP {
+                return None;
+            }
+            let icmp = &ip[ihl..total];
+            if icmp[0] != 8 {
+                return None; // not an echo request
+            }
+            let src_ip: [u8; 4] = ip[12..16].try_into().unwrap();
+            // Echo reply: same id/seq/payload, type 0, fresh
+            // ICMP checksum; IP src/dst swapped, fresh header
+            // checksum; Ethernet src/dst swapped.
+            let mut reply_icmp = icmp.to_vec();
+            reply_icmp[0] = 0;
+            reply_icmp[2] = 0;
+            reply_icmp[3] = 0;
+            let c = inet_checksum(&reply_icmp);
+            reply_icmp[2..4].copy_from_slice(&c.to_be_bytes());
+            let mut reply_ip = ip[..ihl].to_vec();
+            reply_ip[12..16].copy_from_slice(&dst_ip);
+            reply_ip[16..20].copy_from_slice(&src_ip);
+            reply_ip[10] = 0;
+            reply_ip[11] = 0;
+            let c = inet_checksum(&reply_ip);
+            reply_ip[10..12].copy_from_slice(&c.to_be_bytes());
+            let mut reply = Vec::with_capacity(14 + total);
+            reply.extend_from_slice(&src_mac);
+            reply.extend_from_slice(&VIRTIO_NET_GATEWAY_MAC);
+            reply.extend_from_slice(&0x0800u16.to_be_bytes());
+            reply.extend_from_slice(&reply_ip);
+            reply.extend_from_slice(&reply_icmp);
+            Some(reply)
+        }
+        _ => None,
+    }
+}
+
 /// Host-side state of the virtio-net device.
 ///
 /// Queues: RX is queue 0, TX is queue 1 (no control queue — the
 /// device does not offer `VIRTIO_NET_F_CTRL_VQ`, so the guest
 /// never expects control commands).
 ///
-/// Backend: loopback only. A transmitted frame is appended to
-/// `pending_rx` and delivered back to the guest on the RX queue
-/// by the next drain. No host socket, tap/tun device, or raw
-/// socket is ever opened, so the guest can never reach the host
-/// LAN. `pending_rx` is also the seam a future userspace-NAT
-/// backend plugs into: it would append received frames here
-/// (via `VirtioMmio::inject_net_frame`) instead of TX doing it.
-/// `pending_rx` is snapshot state (see `snapshot.rs`); the
-/// counters are statistics only and are not snapshotted.
+/// Backend: [`NetBackend::Gateway`] by default (ARP + ICMP echo
+/// for 10.0.2.2), [`NetBackend::Loopback`] on request. A
+/// transmitted frame is answered by the backend and the reply
+/// (if any) is appended to `pending_rx` and delivered back to
+/// the guest on the RX queue by the next drain. No host socket,
+/// tap/tun device, or raw socket is ever opened, so the guest
+/// can never reach the host LAN. `pending_rx` is also the seam
+/// a host-side injection plugs into: it appends received frames
+/// here (via `VirtioMmio::inject_net_frame`) instead of TX
+/// doing it. `pending_rx`, the MAC, and the backend are
+/// snapshot state (see `snapshot.rs`); the counters are
+/// statistics only and are not snapshotted.
 pub struct VirtioNetState {
     pub mac: [u8; 6],
-    /// Frames waiting to be delivered on RX (loopback echoes
+    /// The backend answering transmitted frames.
+    pub backend: NetBackend,
+    /// Frames waiting to be delivered on RX (backend replies
     /// and host-injected frames), in arrival order.
     pub pending_rx: VecDeque<Vec<u8>>,
     /// Frames transmitted by the guest (all time).
@@ -872,9 +1046,18 @@ pub struct VirtioNetState {
 }
 
 impl VirtioNetState {
+    /// Set the device MAC (CLI `--net-mac`, or a snapshot
+    /// restore). The config generation does not change — the
+    /// guest reads the MAC once at bring-up, before any
+    /// traffic, so a later change is only visible to a guest
+    /// that re-reads config.
+    pub fn set_mac(&mut self, mac: [u8; 6]) {
+        self.mac = mac;
+    }
+
     /// `virtio_net_config` (spec §5.1.4): mac[6] at 0, status
     /// u16 at 6, max_virtqueue_pairs u16 at 8, mtu u16 at 10.
-    /// Status is always LINK_UP: the loopback link is never down.
+    /// Status is always LINK_UP: the link is never down.
     pub fn read_config(&self, offset: u64) -> u32 {
         let mut cfg = [0u8; 12];
         cfg[0..6].copy_from_slice(&self.mac);
@@ -896,6 +1079,7 @@ impl Default for VirtioNetState {
     fn default() -> Self {
         Self {
             mac: VIRTIO_NET_DEFAULT_MAC,
+            backend: NetBackend::Gateway,
             pending_rx: VecDeque::new(),
             tx_frames: 0,
             rx_frames: 0,
@@ -1409,8 +1593,10 @@ pub fn process_input_queue(ram: &Ram, mmio: &mut VirtioMmio) -> usize {
 }
 
 /// Drain the virtio-net queues (TX queue 1, then RX queue 0).
-/// TX frames are looped back into `pending_rx`; RX then
-/// delivers them to the guest's posted buffers.
+/// TX frames are answered by the backend (`Gateway` replies
+/// to ARP / ICMP echo for 10.0.2.2, `Loopback` echoes the
+/// frame); RX then delivers any reply to the guest's posted
+/// buffers.
 pub fn process_net_queues(ram: &Ram, mmio: &mut VirtioMmio) {
     process_net_tx_queue(ram, mmio);
     process_net_rx_queue(ram, mmio);
@@ -1426,7 +1612,9 @@ fn net_queue_ready(mmio: &VirtioMmio, q: usize) -> bool {
 
 /// Process the virtio-net TX queue (queue 1): strip the
 /// virtio-net header (10 bytes legacy, 12 modern) from each
-/// submitted chain and loop the frame back into `pending_rx`.
+/// submitted chain and answer the frame through the backend:
+/// the gateway replies to ARP / ICMP echo for 10.0.2.2 and
+/// drops anything else, loopback echoes the frame unchanged.
 /// A TX completion writes nothing back, so the used length is
 /// 0 (spec §2.6.8: the used length is the bytes the device
 /// wrote — here, none).
@@ -1469,7 +1657,14 @@ fn process_net_tx_queue(ram: &Ram, mmio: &mut VirtioMmio) {
         }
         if bytes.len() > hdr_len {
             let frame = bytes[hdr_len..].to_vec();
-            net.pending_rx.push_back(frame);
+            match net.backend {
+                NetBackend::Gateway => {
+                    if let Some(reply) = gateway_reply(&frame) {
+                        net.pending_rx.push_back(reply);
+                    }
+                }
+                NetBackend::Loopback => net.pending_rx.push_back(frame),
+            }
             net.tx_frames += 1;
         }
         mmio.queues[1].push_used(ram, head as u32, 0);
@@ -2268,6 +2463,7 @@ mod tests {
     #[test]
     fn net_tx_loops_back_to_rx() {
         let mut h = QueueHarness::new(VirtioDeviceKind::Net);
+        h.mmio.net.as_mut().unwrap().backend = NetBackend::Loopback;
         h.setup_q(1, TX_DESC, TX_AVAIL, TX_USED);
         // RX buffer (queue 0, writable, 2048 bytes) at BUF+0x800.
         let rx_buf = BUF + 0x800;
@@ -2303,6 +2499,7 @@ mod tests {
     #[test]
     fn net_modern_header_is_12_bytes() {
         let mut h = QueueHarness::new(VirtioDeviceKind::Net);
+        h.mmio.net.as_mut().unwrap().backend = NetBackend::Loopback;
         // Negotiate VERSION_1 like a modern guest: the high
         // feature bank bit 32 lands in driver_features.
         h.mmio.write(0x024, 1);
@@ -2355,6 +2552,184 @@ mod tests {
         // A non-net device refuses injection.
         let mut blk = VirtioMmio::new(VirtioDeviceKind::Block);
         assert!(!blk.inject_net_frame(vec![1, 2, 3]));
+    }
+
+    /// The guest's MAC / IP in the net tests (RustOS's static
+    /// address plan: 10.0.2.15 via gateway 10.0.2.2).
+    const GUEST_MAC: [u8; 6] = VIRTIO_NET_DEFAULT_MAC;
+    const GUEST_IP: [u8; 4] = [10, 0, 2, 15];
+
+    /// An ARP request for `target_ip` from the guest.
+    fn arp_request(target_ip: [u8; 4]) -> Vec<u8> {
+        let mut f = Vec::with_capacity(42);
+        f.extend_from_slice(&[0xff; 6]); // broadcast
+        f.extend_from_slice(&GUEST_MAC);
+        f.extend_from_slice(&0x0806u16.to_be_bytes());
+        f.extend_from_slice(&1u16.to_be_bytes()); // htype ethernet
+        f.extend_from_slice(&0x0800u16.to_be_bytes()); // ptype ipv4
+        f.push(6);
+        f.push(4);
+        f.extend_from_slice(&1u16.to_be_bytes()); // opcode request
+        f.extend_from_slice(&GUEST_MAC);
+        f.extend_from_slice(&GUEST_IP);
+        f.extend_from_slice(&[0; 6]);
+        f.extend_from_slice(&target_ip);
+        f
+    }
+
+    /// An ICMP echo request to `dst_ip` with `payload`.
+    fn icmp_echo_request(dst_ip: [u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut icmp = Vec::with_capacity(8 + payload.len());
+        icmp.push(8); // echo request
+        icmp.push(0);
+        icmp.extend_from_slice(&[0, 0]); // checksum (filled below)
+        icmp.extend_from_slice(&0x1234u16.to_be_bytes()); // id
+        icmp.extend_from_slice(&0x0001u16.to_be_bytes()); // seq
+        icmp.extend_from_slice(payload);
+        let c = inet_checksum(&icmp);
+        icmp[2..4].copy_from_slice(&c.to_be_bytes());
+        let total = (20 + icmp.len()) as u16;
+        let mut ip = Vec::with_capacity(20);
+        ip.push(0x45);
+        ip.push(0);
+        ip.extend_from_slice(&total.to_be_bytes());
+        ip.extend_from_slice(&0x0001u16.to_be_bytes()); // id
+        ip.extend_from_slice(&0x4000u16.to_be_bytes()); // DF
+        ip.push(64); // ttl
+        ip.push(1); // ICMP
+        ip.extend_from_slice(&[0, 0]); // checksum (filled below)
+        ip.extend_from_slice(&GUEST_IP);
+        ip.extend_from_slice(&dst_ip);
+        let c = inet_checksum(&ip);
+        ip[10..12].copy_from_slice(&c.to_be_bytes());
+        let mut f = Vec::with_capacity(14 + total as usize);
+        f.extend_from_slice(&VIRTIO_NET_GATEWAY_MAC);
+        f.extend_from_slice(&GUEST_MAC);
+        f.extend_from_slice(&0x0800u16.to_be_bytes());
+        f.extend_from_slice(&ip);
+        f.extend_from_slice(&icmp);
+        f
+    }
+
+    /// Submit one TX frame on queue 1 (10-byte legacy header +
+    /// frame, descriptors 0/1) as avail entry `tx_slot`, with
+    /// the TX queue laid out at TX_DESC / TX_AVAIL / TX_USED.
+    fn send_tx_frame(h: &mut QueueHarness, tx_slot: u16, frame: &[u8]) {
+        h.poke(BUF, &[0u8; 10]);
+        h.poke(BUF + 0x100, frame);
+        h.set_desc_q(TX_DESC, 0, BUF, 10, VIRTQ_DESC_F_NEXT, 1);
+        h.set_desc_q(TX_DESC, 1, BUF + 0x100, frame.len() as u32, 0, 0);
+        h.set_avail_q(TX_AVAIL, tx_slot, 0);
+    }
+
+    /// Post one RX buffer (queue 0, descriptor `idx`) of 2048
+    /// bytes at BUF + 0x800 + idx * 0x800.
+    fn post_rx_buf(h: &mut QueueHarness, idx: u16) {
+        let rx_buf = BUF + 0x800 + idx as u64 * 0x800;
+        h.set_desc(idx, rx_buf, 2048, VIRTQ_DESC_F_WRITE, 0);
+        h.submit(idx);
+    }
+
+    #[test]
+    fn net_gateway_answers_arp_for_its_ip() {
+        let mut h = QueueHarness::new(VirtioDeviceKind::Net);
+        assert_eq!(h.mmio.net.as_ref().unwrap().backend, NetBackend::Gateway);
+        h.setup_q(1, TX_DESC, TX_AVAIL, TX_USED);
+        post_rx_buf(&mut h, 0);
+        send_tx_frame(&mut h, 0, &arp_request(VIRTIO_NET_GATEWAY_IP));
+        process_net_queues(&h.ram, &mut h.mmio);
+        let net = h.mmio.net.as_ref().unwrap();
+        assert_eq!(net.tx_frames, 1);
+        assert_eq!(net.rx_frames, 1);
+        assert!(net.pending_rx.is_empty());
+        // TX completion writes nothing back.
+        assert_eq!(h.used_entry_q(TX_USED, 0), (0, 0));
+        assert_eq!(h.used_idx_q(TX_USED), 1);
+        // One RX completion: the 42-byte ARP reply (used
+        // length = 10-byte header + 42).
+        assert_eq!(h.used_entry(0), (0, 10 + 42));
+        assert_eq!(h.used_idx(), 1);
+        let reply = h.peek(BUF + 0x800, 10 + 42)[10..].to_vec();
+        assert_eq!(reply.len(), 42);
+        assert_eq!(&reply[0..6], &GUEST_MAC); // dst = guest
+        assert_eq!(&reply[6..12], &VIRTIO_NET_GATEWAY_MAC);
+        assert_eq!(u16::from_be_bytes([reply[12], reply[13]]), 0x0806);
+        assert_eq!(u16::from_be_bytes([reply[20], reply[21]]), 2); // reply
+        assert_eq!(&reply[22..28], &VIRTIO_NET_GATEWAY_MAC);
+        assert_eq!(&reply[28..32], &VIRTIO_NET_GATEWAY_IP);
+        assert_eq!(&reply[32..38], &GUEST_MAC);
+        assert_eq!(&reply[38..42], &GUEST_IP);
+        assert_ne!(h.mmio.interrupt_status & 1, 0);
+    }
+
+    #[test]
+    fn net_gateway_answers_icmp_echo_to_its_ip() {
+        let mut h = QueueHarness::new(VirtioDeviceKind::Net);
+        h.setup_q(1, TX_DESC, TX_AVAIL, TX_USED);
+        // ARP first (the stack learns the gateway MAC), then
+        // the echo request — both through the same queues.
+        post_rx_buf(&mut h, 0);
+        send_tx_frame(&mut h, 0, &arp_request(VIRTIO_NET_GATEWAY_IP));
+        process_net_queues(&h.ram, &mut h.mmio);
+        post_rx_buf(&mut h, 1);
+        let echo = icmp_echo_request(VIRTIO_NET_GATEWAY_IP, b"hello");
+        send_tx_frame(&mut h, 1, &echo);
+        process_net_queues(&h.ram, &mut h.mmio);
+        assert_eq!(h.used_idx_q(TX_USED), 2);
+        assert_eq!(h.used_idx(), 2);
+        let reply = h.peek(BUF + 0x1000, 10 + 14 + 20 + 13)[10..].to_vec();
+        assert_eq!(u16::from_be_bytes([reply[12], reply[13]]), 0x0800);
+        // IP: src/dst swapped, checksum valid (summing a
+        // correct header, checksum included, gives 0).
+        assert_eq!(&reply[26..30], &VIRTIO_NET_GATEWAY_IP); // src
+        assert_eq!(&reply[30..34], &GUEST_IP); // dst
+        assert_eq!(inet_checksum(&reply[14..34]), 0);
+        // ICMP: type 0 (reply), same id/seq/payload,
+        // checksum valid.
+        let icmp = &reply[34..];
+        assert_eq!(icmp[0], 0);
+        assert_eq!(u16::from_be_bytes([icmp[4], icmp[5]]), 0x1234);
+        assert_eq!(&icmp[8..], b"hello");
+        assert_eq!(inet_checksum(icmp), 0);
+    }
+
+    #[test]
+    fn net_gateway_ignores_other_hosts() {
+        let mut h = QueueHarness::new(VirtioDeviceKind::Net);
+        h.setup_q(1, TX_DESC, TX_AVAIL, TX_USED);
+        post_rx_buf(&mut h, 0);
+        // ARP for another host: TX completes, no reply.
+        send_tx_frame(&mut h, 0, &arp_request([10, 0, 2, 3]));
+        process_net_queues(&h.ram, &mut h.mmio);
+        assert_eq!(h.used_idx_q(TX_USED), 1);
+        assert_eq!(h.used_idx(), 0);
+        // ICMP to another host: same.
+        send_tx_frame(&mut h, 1, &icmp_echo_request([10, 0, 2, 3], b"hi"));
+        process_net_queues(&h.ram, &mut h.mmio);
+        assert_eq!(h.used_idx_q(TX_USED), 2);
+        assert_eq!(h.used_idx(), 0);
+        let net = h.mmio.net.as_ref().unwrap();
+        assert_eq!(net.tx_frames, 2);
+        assert_eq!(net.rx_frames, 0);
+    }
+
+    #[test]
+    fn net_mac_and_backend_survive_reset() {
+        let mut net = VirtioMmio::new(VirtioDeviceKind::Net);
+        net.net
+            .as_mut()
+            .unwrap()
+            .set_mac([0x52, 0x54, 0x00, 0xaa, 0xbb, 0xcc]);
+        net.net.as_mut().unwrap().backend = NetBackend::Loopback;
+        net.write(0x070, 0x9); // FEATURES_OK etc.
+        net.write(0x070, 0); // Status = 0: reset
+        assert_eq!(net.status, 0);
+        assert_eq!(
+            net.net.as_ref().unwrap().mac,
+            [0x52, 0x54, 0x00, 0xaa, 0xbb, 0xcc]
+        );
+        assert_eq!(net.net.as_ref().unwrap().backend, NetBackend::Loopback);
+        assert_eq!(net.read(0x100).to_le_bytes(), [0x52, 0x54, 0x00, 0xaa]);
     }
 
     #[test]

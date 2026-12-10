@@ -1070,6 +1070,25 @@ impl SystemEmulator {
         self.shared.bus.load_disk(image);
     }
 
+    /// The virtio-net device MAC (slot 3).
+    pub fn net_mac(&self) -> [u8; 6] {
+        self.shared.bus.net_mac()
+    }
+
+    /// Set the virtio-net device MAC (slot 3), before the guest
+    /// reads it at bring-up (`--net-mac`). A snapshot restore
+    /// overrides this with the snapshot's MAC.
+    pub fn set_net_mac(&mut self, mac: [u8; 6]) {
+        self.shared.bus.set_net_mac(mac);
+    }
+
+    /// Set the virtio-net backend (slot 3), before the guest
+    /// runs (`--net-backend`). A snapshot restore overrides
+    /// this with the snapshot's backend.
+    pub fn set_net_backend(&mut self, backend: crate::virtio::NetBackend) {
+        self.shared.bus.set_net_backend(backend);
+    }
+
     /// Load a Linux kernel plus an optional initrd, build a DTB, and
     /// set up the boot registers (a0 = hartid 0, a1 = DTB address).
     /// `bootargs` is the kernel command line.
@@ -2706,6 +2725,7 @@ mod tests {
         assert_eq!(emu.cpu.reg(10), 0);
         assert_eq!(emu.cpu.reg(11), dtb_addr);
     }
+
 
     #[test]
     fn load_linux_kernel_entry_offset_within_image() {

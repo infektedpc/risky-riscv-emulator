@@ -6,7 +6,7 @@
 //! `rv64imafdcvh` plus `riscv,isa-extensions`, sv39 by default with
 //! Sv48 opt-in), and `soc` with uart@10000000, virtio@10001000
 //! (blk), virtio@10002000 (gpu), virtio@10003000 (input),
-//! virtio@10004000 (net, device 1, loopback backend only),
+//! virtio@10004000 (net, device 1, gateway backend by default),
 //! virtio@10005000 (rng, device 4), clint@2000000,
 //! plic@c000000 (96 sources), and pci@30000000 (ECAM host
 //! bridge, virtio-pci net dev 1 / PLIC IRQ 32 and virtio-pci
@@ -318,8 +318,9 @@ pub fn build_dtb_multi(
     b.prop_u32("interrupts", &[3]);
     b.prop_u32("interrupt-parent", &[2]);
     b.end_node();
-    // virtio net (device 1, Stage 5): loopback backend only —
-    // the DTB advertises the device, not IP connectivity.
+    // virtio net (device 1, Stage 5): gateway backend by
+    // default (ARP / ICMP echo for 10.0.2.2) — the DTB
+    // advertises the device, not IP connectivity beyond it.
     b.begin_node("virtio@10004000");
     b.prop_str("compatible", "virtio,mmio");
     b.prop_u64("reg", &[0x1000_4000, 0x1000]);

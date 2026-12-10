@@ -85,6 +85,20 @@ options:
   --initrd FILE          initrd image for --kernel
   --disk FILE            disk image for virtio-blk in --system /
                          --kernel runs (e.g. the RustOS disk)
+  --net-mac MAC          virtio-net MAC address in --system /
+                         --kernel runs, as AA:BB:CC:DD:EE:FF
+                         (default 52:54:00:12:34:56). The net
+                         device (slot 3, virtio@10004000, irq 4)
+                         is always present; this only changes
+                         its address. A snapshot restore
+                         overrides it with the snapshot's MAC.
+  --net-backend BACKEND  virtio-net backend in --system / --kernel
+                         runs: gateway (default — a slirp-style
+                         peer answering ARP / ICMP echo for
+                         10.0.2.2) or loopback (every frame
+                         echoed back). A snapshot restore
+                         overrides it with the snapshot's
+                         backend.
   --bootargs ARGS        kernel command line for --kernel
                          (default: console=ttyS0)
   --gdb-port PORT        system mode only: listen on
@@ -154,6 +168,8 @@ struct Args {
     jit: bool,
     initrd: Option<String>,
     disk: Option<String>,
+    net_mac: Option<[u8; 6]>,
+    net_backend: Option<rv_devices::NetBackend>,
     bootargs: Option<String>,
     gdb_port: Option<u16>,
     snapshot_at: Option<u64>,
@@ -163,6 +179,21 @@ struct Args {
     sig_dump: Option<(u64, u64, String)>,
     smp_explicit: bool,
     version: bool,
+}
+
+fn parse_mac(s: &str) -> Option<[u8; 6]> {
+    let parts: Vec<&str> = s.split(':').collect();
+    if parts.len() != 6 {
+        return None;
+    }
+    let mut mac = [0u8; 6];
+    for (i, p) in parts.iter().enumerate() {
+        if p.len() != 2 {
+            return None;
+        }
+        mac[i] = u8::from_str_radix(p, 16).ok()?;
+    }
+    Some(mac)
 }
 
 fn parse_args(argv: &[String]) -> Result<Args, String> {
@@ -184,6 +215,8 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         jit: false,
         initrd: None,
         disk: None,
+        net_mac: None,
+        net_backend: None,
         bootargs: None,
         gdb_port: None,
         snapshot_at: None,
@@ -233,6 +266,21 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                     i += 1;
                     let f = argv.get(i).ok_or("--disk needs a file")?;
                     args.disk = Some(f.clone());
+                }
+                "--net-mac" => {
+                    i += 1;
+                    let m = argv.get(i).ok_or("--net-mac needs a MAC address")?;
+                    args.net_mac = Some(
+                        parse_mac(m).ok_or(format!("--net-mac: '{m}' is not AA:BB:CC:DD:EE:FF"))?,
+                    );
+                }
+                "--net-backend" => {
+                    i += 1;
+                    let b = argv.get(i).ok_or("--net-backend needs a backend")?;
+                    args.net_backend = Some(
+                        rv_devices::NetBackend::parse(b)
+                            .ok_or(format!("--net-backend: '{b}' is not gateway or loopback"))?,
+                    );
                 }
                 "--bootargs" => {
                     i += 1;
@@ -392,6 +440,12 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     {
         return Err(
             "--snapshot-load restores a snapshot instead of booting: it does not take --system, --kernel, --initrd or --bootargs"
+                .to_string(),
+        );
+    }
+    if args.snapshot_load.is_some() && (args.net_mac.is_some() || args.net_backend.is_some()) {
+        return Err(
+            "--snapshot-load restores a snapshot instead of booting: it does not take --net-mac or --net-backend (the snapshot carries the MAC and backend)"
                 .to_string(),
         );
     }
@@ -808,6 +862,14 @@ fn run_system(args: &Args, bytes: &[u8]) -> ExitCode {
         }
         emu.set_disk_path(path.clone());
     }
+    // virtio-net (slot 3) is always present; these only change
+    // its MAC / backend, before the guest reads them.
+    if let Some(mac) = args.net_mac {
+        emu.set_net_mac(mac);
+    }
+    if let Some(backend) = args.net_backend {
+        emu.set_net_backend(backend);
+    }
     emu.set_stdin_receiver(spawn_stdin_channel());
     if args.system {
         if let Err(e) = emu.load_elf(bytes) {
@@ -989,6 +1051,47 @@ mod tests {
 
     fn parse(argv: &[&str]) -> Result<Args, String> {
         parse_args(&argv.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn net_options_parse() {
+        let args = parse(&[
+            "--kernel",
+            "--net-mac",
+            "52:54:00:aa:bb:cc",
+            "--net-backend",
+            "loopback",
+            "kernel",
+        ])
+        .unwrap();
+        assert_eq!(args.net_mac, Some([0x52, 0x54, 0x00, 0xaa, 0xbb, 0xcc]));
+        assert_eq!(args.net_backend, Some(rv_devices::NetBackend::Loopback));
+        // Defaults: neither flag set.
+        let args = parse(&["--kernel", "kernel"]).unwrap();
+        assert_eq!(args.net_mac, None);
+        assert_eq!(args.net_backend, None);
+        // MAC parsing: uppercase hex ok, short / long / bad hex rejected.
+        assert_eq!(
+            parse(&["--kernel", "--net-mac", "52:54:00:AA:BB:CC", "kernel"])
+                .unwrap()
+                .net_mac,
+            Some([0x52, 0x54, 0x00, 0xaa, 0xbb, 0xcc])
+        );
+        assert!(parse(&["--kernel", "--net-mac", "52:54:00:aa:bb", "kernel"]).is_err());
+        assert!(parse(&["--kernel", "--net-mac", "52:54:00:aa:bb:cc:dd", "kernel"]).is_err());
+        assert!(parse(&["--kernel", "--net-mac", "52:54:00:aa:bb:zz", "kernel"]).is_err());
+        // Backend parsing: gateway ok, anything else rejected.
+        assert_eq!(
+            parse(&["--kernel", "--net-backend", "gateway", "kernel"])
+                .unwrap()
+                .net_backend,
+            Some(rv_devices::NetBackend::Gateway)
+        );
+        assert!(parse(&["--kernel", "--net-backend", "tap", "kernel"]).is_err());
+        assert!(parse(&["--kernel", "--net-backend"]).is_err());
+        // Snapshot restore carries the MAC + backend already.
+        assert!(parse(&["--snapshot-load", "s", "--net-mac", "52:54:00:aa:bb:cc"]).is_err());
+        assert!(parse(&["--snapshot-load", "s", "--net-backend", "loopback"]).is_err());
     }
 
     #[test]

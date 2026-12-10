@@ -222,10 +222,12 @@ range when the run ends — the RISCOF/ACT signature dump.
   (known gap). See `ROUNDLOG.md` Stage 8.
 - Virtio-net + virtio-rng (Stage 5): virtio-net (device 1,
   slot 3, IRQ 4) with RX/TX queues, MAC 52:54:00:12:34:56,
-  link up, MTU 1500 — but only a loopback backend, so a
-  guest can send and receive frames to itself and nothing
-  else: no IP connectivity, no DHCP/DNS/NAT yet (that
-  backend is owed). virtio-rng (device 4, slot 4, IRQ 5)
+  link up, MTU 1500 — default backend is a slirp-style
+  gateway peer answering ARP / ICMP echo for 10.0.2.2
+  (`--net-backend gateway`, `--net-mac` to change the MAC);
+  `--net-backend loopback` echoes every frame back instead.
+  No IP connectivity beyond the gateway peer, no DHCP/DNS/NAT
+  to the outside. virtio-rng (device 4, slot 4, IRQ 5)
   fills guest buffers from host `/dev/urandom`. Both are
   in the DTB. See `ROUNDLOG.md` Stage 5.
 - GDB stub (Stage 7): target description split into
@@ -251,11 +253,12 @@ range when the run ends — the RISCOF/ACT signature dump.
   delivered via the PLIC INTx line and Linux will use INTx;
   real MSI delivery is owed pending an IMSIC/APLIC. The
   PLIC now models 96 sources (was 31) and snapshots are
-  format version 5 (v1-v4 files still decode). See
+  format version 6 (v1-v5 files still decode). See
   `ROUNDLOG.md` Stage 10.
 - Gaps vs the field: no snapshots of the GDB stub
   itself (it re-listens fresh on restore), no userspace-NAT
-  backend for virtio-net (loopback only), no Sv57, no Zkt
+  backend for virtio-net beyond the gateway peer (ARP /
+  ICMP echo for 10.0.2.2 only), no Sv57, no Zkt
   (a hardware timing property, not claimed), no Sstvala in
   the DTB yet (see Spec versions), no real MSI delivery
   (no IMSIC/APLIC — PCI interrupts go via the PLIC). The

@@ -9,12 +9,13 @@
 //! ```text
 //! offset  size  field
 //! 0       8     magic "RV64SNAP"
-//! 8       4     format version (u32 LE, currently 5; version 1
+//! 8       4     format version (u32 LE, currently 6; version 1
 //!               files still decode, with vector state zeroed;
 //!               version 3 files have 4 virtio slots, version 4
 //!               has 5 — net + rng — with the net pending-frame
 //!               list per slot; version 5 widens the PLIC to 96
-//!               sources and appends the PCI devices)
+//!               sources and appends the PCI devices; version 6
+//!               appends the virtio-net MAC + backend per slot)
 //! 12      4     hart count (u32 LE)
 //! 16      8     RAM size in bytes (u64 LE)
 //! 24      8     payload length in bytes (u64 LE)
@@ -38,8 +39,8 @@
 //! the UART (registers + input FIFO + output history), the
 //! framebuffer (registers + pixels), and every virtio-MMIO slot
 //! (transport registers, queues, blk/gpu/input device state,
-//! net pending RX frames; rng has no state to save — it fills
-//! from host entropy at drain time).
+//! net pending RX frames + the net MAC + backend; rng has no state
+//! to save — it fills from host entropy at drain time).
 //!
 //! What is NOT saved, by design:
 //!
@@ -72,14 +73,16 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 
 use crate::pci::{MsixEntry, PciDeviceSnapshot};
-use crate::virtio::{GpuResource, InputEvent, VirtQueue, VirtioDeviceKind};
+use crate::virtio::{
+    GpuResource, InputEvent, NetBackend, VirtQueue, VirtioDeviceKind, VIRTIO_NET_DEFAULT_MAC,
+};
 
 /// Snapshot file magic (8 bytes, no NUL).
 pub const SNAPSHOT_MAGIC: &[u8; 8] = b"RV64SNAP";
 /// Current snapshot format version. Bump on any payload layout
 /// change; the decoder stays able to read the previous version
 /// (see [`SNAPSHOT_FORMAT_VERSION_MIN`]).
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 5;
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 6;
 /// Oldest snapshot format version the decoder still reads.
 /// Version 1 snapshots decode with vector state zeroed (they
 /// predate RVV, so no guest state is lost by doing so) and
@@ -201,13 +204,21 @@ pub fn virtio_slot_snapshot(slot: &crate::virtio::VirtioMmio) -> VirtioSlotSnaps
             pending: i.pending.clone(),
         }),
         // Pending virtio-net RX frames are guest state
-        // (loopback echoes not yet delivered); the rng has no
-        // state to save.
+        // (backend replies not yet delivered); the rng has no
+        // state to save. The net MAC + backend are guest-visible
+        // config too, so a restore overrides any `--net-mac` /
+        // `--net-backend` given at restore time.
         net_pending: slot
             .net
             .as_ref()
             .map(|n| n.pending_rx.iter().cloned().collect())
             .unwrap_or_default(),
+        net_mac: slot
+            .net
+            .as_ref()
+            .map(|n| n.mac)
+            .unwrap_or(VIRTIO_NET_DEFAULT_MAC),
+        net_backend: slot.net.as_ref().map(|n| n.backend).unwrap_or_default(),
     }
 }
 
@@ -245,11 +256,14 @@ pub fn restore_virtio_slot(slot: &mut crate::virtio::VirtioMmio, saved: &VirtioS
         inp.subsel = s.subsel;
         inp.pending = s.pending.clone();
     }
-    // Pending net RX frames come back; a v3 file has none
-    // (empty list) and leaves the live queue empty, which is
-    // the same thing.
+    // Pending net RX frames come back, with the net MAC +
+    // backend; a v5 file has neither (default MAC, gateway
+    // backend) and leaves the live values alone only in the
+    // sense that the defaults are what a v5 run had.
     if let Some(n) = &mut slot.net {
         n.pending_rx = saved.net_pending.iter().cloned().collect();
+        n.mac = saved.net_mac;
+        n.backend = saved.net_backend;
     }
 }
 
@@ -275,11 +289,19 @@ pub struct VirtioSlotSnapshot {
     pub blk_capacity: Option<u64>,
     pub gpu: Option<GpuSnapshot>,
     pub input: Option<InputSnapshot>,
-    /// Frames queued for virtio-net RX delivery (loopback
-    /// echoes / host-injected frames not yet delivered).
+    /// Frames queued for virtio-net RX delivery (backend
+    /// replies / host-injected frames not yet delivered).
     /// Empty for every non-net slot. Format version 4 onwards;
     /// older files decode with this empty (see `decode`).
     pub net_pending: Vec<Vec<u8>>,
+    /// The virtio-net MAC for this slot. The default MAC for
+    /// every non-net slot. Format version 6 onwards; older
+    /// files decode with the default MAC (see `decode`).
+    pub net_mac: [u8; 6],
+    /// The virtio-net backend for this slot. Gateway for every
+    /// non-net slot. Format version 6 onwards; older files
+    /// decode with the gateway backend (see `decode`).
+    pub net_backend: NetBackend,
 }
 
 /// virtio-gpu device state.
@@ -636,6 +658,7 @@ fn expected_kind(slot: usize, n_slots: usize) -> VirtioDeviceKind {
 /// vector block / virt bool spliced out afterwards).
 fn encode_payload(s: &Snapshot, version: u32) -> Vec<u8> {
     let include_net_pending = version >= 4;
+    let include_net_identity = version >= 6;
     let mut w = Writer::new();
     w.u32(s.harts as u32);
     w.u64(s.ram_size);
@@ -748,7 +771,7 @@ fn encode_payload(s: &Snapshot, version: u32) -> Vec<u8> {
     w.bytes(&s.fb_pixels);
     w.u32(s.virtio.len() as u32);
     for slot in &s.virtio {
-        encode_virtio_slot(&mut w, slot, include_net_pending);
+        encode_virtio_slot(&mut w, slot, include_net_pending, include_net_identity);
     }
     // Format version 5: the PCI virtio devices, appended at
     // the end so older decoders never reach them (they stop
@@ -784,7 +807,7 @@ fn encode_payload(s: &Snapshot, version: u32) -> Vec<u8> {
             w.u16(*v);
         }
         w.u16(dev.config_vector);
-        encode_virtio_slot(&mut w, &dev.virtio, true);
+        encode_virtio_slot(&mut w, &dev.virtio, true, include_net_identity);
     }
     w.buf
 }
@@ -792,7 +815,12 @@ fn encode_payload(s: &Snapshot, version: u32) -> Vec<u8> {
 /// Write one virtio slot's state (MMIO or PCI-wrapped) to the
 /// payload writer. Shared by the MMIO slot loop and the PCI
 /// section above so the two encodings cannot drift apart.
-fn encode_virtio_slot(w: &mut Writer, slot: &VirtioSlotSnapshot, include_net_pending: bool) {
+fn encode_virtio_slot(
+    w: &mut Writer,
+    slot: &VirtioSlotSnapshot,
+    include_net_pending: bool,
+    include_net_identity: bool,
+) {
     w.u8(kind_to_u8(slot.kind));
     w.u32(slot.device_id);
     w.bool(slot.legacy);
@@ -866,6 +894,30 @@ fn encode_virtio_slot(w: &mut Writer, slot: &VirtioSlotSnapshot, include_net_pen
             w.bytes(frame);
         }
     }
+    // Format version 6: the virtio-net MAC + backend for this
+    // slot, appended after the pending frames. Older files
+    // have no such field; decode defaults them.
+    if include_net_identity {
+        for b in slot.net_mac {
+            w.u8(b);
+        }
+        w.u8(backend_to_u8(slot.net_backend));
+    }
+}
+
+fn backend_to_u8(backend: NetBackend) -> u8 {
+    match backend {
+        NetBackend::Gateway => 0,
+        NetBackend::Loopback => 1,
+    }
+}
+
+fn backend_from_u8(v: u8) -> Result<NetBackend, SnapshotError> {
+    match v {
+        0 => Ok(NetBackend::Gateway),
+        1 => Ok(NetBackend::Loopback),
+        _ => Err(SnapshotError::Corrupt(format!("bad net backend {v}"))),
+    }
 }
 
 fn corrupt(msg: &str) -> SnapshotError {
@@ -878,9 +930,13 @@ fn corrupt(msg: &str) -> SnapshotError {
 /// to an MMIO slot position. `include_net_pending` is true
 /// for format version >= 4 files (the per-slot net
 /// pending-frame list); older files have no such field.
+/// `include_net_identity` is true for format version >= 6
+/// files (the per-slot net MAC + backend); older files
+/// decode with the default MAC and the gateway backend.
 fn decode_virtio_slot(
     r: &mut Reader<'_>,
     include_net_pending: bool,
+    include_net_identity: bool,
     n_slots: usize,
     slot_idx: usize,
 ) -> Result<VirtioSlotSnapshot, SnapshotError> {
@@ -984,6 +1040,15 @@ fn decode_virtio_slot(
     } else {
         Vec::new()
     };
+    let (net_mac, net_backend) = if include_net_identity {
+        let mut mac = [0u8; 6];
+        for b in mac.iter_mut() {
+            *b = r.u8()?;
+        }
+        (mac, backend_from_u8(r.u8()?)?)
+    } else {
+        (VIRTIO_NET_DEFAULT_MAC, NetBackend::Gateway)
+    };
     Ok(VirtioSlotSnapshot {
         kind,
         device_id,
@@ -1003,6 +1068,8 @@ fn decode_virtio_slot(
         gpu,
         input,
         net_pending,
+        net_mac,
+        net_backend,
     })
 }
 
@@ -1228,6 +1295,7 @@ fn decode_payload(r: &mut Reader<'_>, header: SnapshotHeader) -> Result<Snapshot
         virtio.push(decode_virtio_slot(
             r,
             header.version >= 4,
+            header.version >= 6,
             n_slots,
             slot_idx,
         )?);
@@ -1277,7 +1345,7 @@ fn decode_payload(r: &mut Reader<'_>, header: SnapshotHeader) -> Result<Snapshot
                 queue_vectors.push(r.u16()?);
             }
             let config_vector = r.u16()?;
-            let virtio = decode_virtio_slot(r, true, 5, usize::MAX)?;
+            let virtio = decode_virtio_slot(r, true, header.version >= 6, 5, usize::MAX)?;
             pci.push(PciDeviceSnapshot {
                 slot,
                 device_id,
@@ -1401,6 +1469,8 @@ mod tests {
                 gpu,
                 input,
                 net_pending,
+                net_mac: VIRTIO_NET_DEFAULT_MAC,
+                net_backend: NetBackend::Gateway,
             });
         }
         Snapshot {
@@ -1499,6 +1569,8 @@ mod tests {
             back.virtio[3].net_pending,
             vec![vec![0xde, 0xad, 0xbe, 0xef]]
         );
+        assert_eq!(back.virtio[3].net_mac, VIRTIO_NET_DEFAULT_MAC);
+        assert_eq!(back.virtio[3].net_backend, NetBackend::Gateway);
         assert_eq!(back.virtio[4].kind, VirtioDeviceKind::Rng);
         assert_eq!(back.virtio[4].device_id, 4);
         assert!(back.virtio[4].net_pending.is_empty());
@@ -1506,6 +1578,52 @@ mod tests {
         assert_eq!(header.harts, 1);
         assert_eq!(header.ram_size, 16);
         assert_eq!(header.version, SNAPSHOT_FORMAT_VERSION);
+    }
+
+    #[test]
+    fn net_state_round_trip_with_mac_and_backend() {
+        // A net device mid-flight: custom MAC, loopback
+        // backend, pending frames — all three survive a
+        // save / restore round trip.
+        let mut snap = synthetic();
+        snap.virtio[3].net_mac = [0x52, 0x54, 0x00, 0xaa, 0xbb, 0xcc];
+        snap.virtio[3].net_backend = NetBackend::Loopback;
+        snap.virtio[3].net_pending = vec![vec![0xde, 0xad, 0xbe, 0xef], vec![1, 2, 3]];
+        let bytes = encode(&snap);
+        let back = decode(&bytes).expect("net snapshot decodes");
+        assert_eq!(back.virtio[3].net_mac, [0x52, 0x54, 0x00, 0xaa, 0xbb, 0xcc]);
+        assert_eq!(back.virtio[3].net_backend, NetBackend::Loopback);
+        assert_eq!(
+            back.virtio[3].net_pending,
+            vec![vec![0xde, 0xad, 0xbe, 0xef], vec![1, 2, 3]]
+        );
+    }
+
+    #[test]
+    fn version_5_file_decodes_with_default_net_identity() {
+        // A version 5 file has the per-slot net pending-frame
+        // list but no MAC / backend field: pending frames
+        // survive, the MAC decodes as the default and the
+        // backend as gateway.
+        let mut snap = synthetic();
+        snap.virtio[3].net_mac = [0x52, 0x54, 0x00, 0xaa, 0xbb, 0xcc];
+        snap.virtio[3].net_backend = NetBackend::Loopback;
+        let payload = encode_payload(&snap, 5);
+        let mut v5 = Vec::with_capacity(SNAPSHOT_HEADER_LEN + payload.len() + 8);
+        v5.extend_from_slice(SNAPSHOT_MAGIC);
+        v5.extend_from_slice(&5u32.to_le_bytes());
+        v5.extend_from_slice(&(snap.harts as u32).to_le_bytes());
+        v5.extend_from_slice(&snap.ram_size.to_le_bytes());
+        v5.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        v5.extend_from_slice(&payload);
+        v5.extend_from_slice(&fnv1a(&payload).to_le_bytes());
+        let back = decode(&v5).expect("version 5 snapshot decodes");
+        assert_eq!(
+            back.virtio[3].net_pending,
+            vec![vec![0xde, 0xad, 0xbe, 0xef]]
+        );
+        assert_eq!(back.virtio[3].net_mac, VIRTIO_NET_DEFAULT_MAC);
+        assert_eq!(back.virtio[3].net_backend, NetBackend::Gateway);
     }
 
     #[test]

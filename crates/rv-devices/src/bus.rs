@@ -50,7 +50,7 @@ use crate::plic::Plic;
 use crate::uart::{Uart, UART_RBR_THR};
 use crate::virtio::{
     process_blk_queue, process_gpu_queue, process_input_queue, process_net_queues,
-    process_rng_queue, InputEvent, VirtioDeviceKind, VirtioMmio,
+    process_rng_queue, InputEvent, NetBackend, VirtioDeviceKind, VirtioMmio,
 };
 use crate::{
     CLINT_BASE, FB_BASE, FB_PIXEL_BASE, FB_PIXEL_END, PLIC_BASE, RAM_BASE, UART_BASE, VIRTIO_BASE,
@@ -1063,6 +1063,40 @@ impl SharedBus {
         // (it has no disk otherwise); the same image backs both
         // transports, like a host with two controllers on one disk.
         d.pci.load_disk(image);
+    }
+
+    /// The virtio-net device MAC (slot 3).
+    pub fn net_mac(&self) -> [u8; 6] {
+        self.lock_devices().virtio[3]
+            .net
+            .as_ref()
+            .map(|n| n.mac)
+            .unwrap_or(crate::virtio::VIRTIO_NET_DEFAULT_MAC)
+    }
+
+    /// Set the virtio-net device MAC (slot 3), before the guest
+    /// reads it at bring-up (`--net-mac`).
+    pub fn set_net_mac(&self, mac: [u8; 6]) {
+        if let Some(net) = self.lock_devices().virtio[3].net.as_mut() {
+            net.set_mac(mac);
+        }
+    }
+
+    /// The virtio-net backend (slot 3).
+    pub fn net_backend(&self) -> NetBackend {
+        self.lock_devices().virtio[3]
+            .net
+            .as_ref()
+            .map(|n| n.backend)
+            .unwrap_or_default()
+    }
+
+    /// Set the virtio-net backend (slot 3), before the guest
+    /// runs (`--net-backend`).
+    pub fn set_net_backend(&self, backend: NetBackend) {
+        if let Some(net) = self.lock_devices().virtio[3].net.as_mut() {
+            net.backend = backend;
+        }
     }
 
     /// Feed a virtio-input event to the guest (keyboard / touch).
@@ -2193,7 +2227,10 @@ mod tests {
         // way, publish a TX frame, notify slot 3, and the
         // loopback echo must land in the RX buffer with PLIC
         // irq 4 raised. Then the same for rng slot 4 -> irq 5.
+        // Loopback is selected explicitly: the default gateway
+        // backend would drop this 4-byte frame (not ARP/ICMP).
         let mut b = bus();
+        b.set_net_backend(NetBackend::Loopback);
         let net_base = VIRTIO_BASE + 3 * VIRTIO_SLOT_SIZE;
         let w = |b: &mut SharedBus, base: u64, off: u64, v: u32| {
             assert_eq!(b.write_u32(base + off, v), Ok(()));

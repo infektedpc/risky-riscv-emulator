@@ -56,7 +56,10 @@ pub use system::{
     SystemRunResult,
 };
 pub use uart::Uart;
-pub use virtio::{InputEvent, VirtioDeviceKind, VirtioMmio};
+pub use virtio::{
+    InputEvent, NetBackend, VirtioDeviceKind, VirtioMmio, VirtioNetState, VIRTIO_NET_DEFAULT_MAC,
+    VIRTIO_NET_GATEWAY_IP, VIRTIO_NET_GATEWAY_MAC,
+};
 
 /// Guest RAM base address.
 pub const RAM_BASE: u64 = 0x8000_0000;
