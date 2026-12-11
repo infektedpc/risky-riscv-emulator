@@ -9,13 +9,15 @@
 //! ```text
 //! offset  size  field
 //! 0       8     magic "RV64SNAP"
-//! 8       4     format version (u32 LE, currently 6; version 1
+//! 8       4     format version (u32 LE, currently 7; version 1
 //!               files still decode, with vector state zeroed;
 //!               version 3 files have 4 virtio slots, version 4
 //!               has 5 — net + rng — with the net pending-frame
 //!               list per slot; version 5 widens the PLIC to 96
 //!               sources and appends the PCI devices; version 6
-//!               appends the virtio-net MAC + backend per slot)
+//!               appends the virtio-net MAC + backend per slot;
+//!               version 7 adds a 6th virtio slot (snd) and a
+//!               per-slot sound state block)
 //! 12      4     hart count (u32 LE)
 //! 16      8     RAM size in bytes (u64 LE)
 //! 24      8     payload length in bytes (u64 LE)
@@ -40,7 +42,9 @@
 //! framebuffer (registers + pixels), and every virtio-MMIO slot
 //! (transport registers, queues, blk/gpu/input device state,
 //! net pending RX frames + the net MAC + backend; rng has no state
-//! to save — it fills from host entropy at drain time).
+//! to save — it fills from host entropy at drain time; snd saves
+//! its backend + stream parameters/state/counters, format
+//! version 7 onwards).
 //!
 //! What is NOT saved, by design:
 //!
@@ -74,7 +78,8 @@ use std::fmt;
 
 use crate::pci::{MsixEntry, PciDeviceSnapshot};
 use crate::virtio::{
-    GpuResource, InputEvent, NetBackend, VirtQueue, VirtioDeviceKind, VIRTIO_NET_DEFAULT_MAC,
+    GpuResource, InputEvent, NetBackend, SndStreamState, SoundBackend, VirtQueue, VirtioDeviceKind,
+    VIRTIO_NET_DEFAULT_MAC,
 };
 
 /// Snapshot file magic (8 bytes, no NUL).
@@ -82,7 +87,7 @@ pub const SNAPSHOT_MAGIC: &[u8; 8] = b"RV64SNAP";
 /// Current snapshot format version. Bump on any payload layout
 /// change; the decoder stays able to read the previous version
 /// (see [`SNAPSHOT_FORMAT_VERSION_MIN`]).
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 6;
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 7;
 /// Oldest snapshot format version the decoder still reads.
 /// Version 1 snapshots decode with vector state zeroed (they
 /// predate RVV, so no guest state is lost by doing so) and
@@ -219,6 +224,36 @@ pub fn virtio_slot_snapshot(slot: &crate::virtio::VirtioMmio) -> VirtioSlotSnaps
             .map(|n| n.mac)
             .unwrap_or(VIRTIO_NET_DEFAULT_MAC),
         net_backend: slot.net.as_ref().map(|n| n.backend).unwrap_or_default(),
+        // Sound state is guest-visible config (stream
+        // parameters + lifecycle state) plus counters. The
+        // WAV samples themselves are NOT in the file — the
+        // backend records only the path, like the blk disk
+        // image (see the module docs); restore reopens the
+        // file for append.
+        sound: slot.snd.as_ref().map(|s| SoundSnapshot {
+            backend: s.backend.clone(),
+            streams: s
+                .streams
+                .iter()
+                .map(|st| SndStreamSnapshot {
+                    state: st.state,
+                    direction: st.direction,
+                    format: st.format,
+                    rate: st.rate,
+                    channels: st.channels,
+                    buffer_bytes: st.buffer_bytes,
+                    period_bytes: st.period_bytes,
+                    bytes_consumed: st.bytes_consumed,
+                    frames_consumed: st.frames_consumed,
+                    bytes_since_period_event: st.bytes_since_period_event,
+                })
+                .collect(),
+            tx_messages: s.tx_messages,
+            tx_bytes: s.tx_bytes,
+            tx_frames: s.tx_frames,
+            tx_dropped: s.tx_dropped,
+            events_sent: s.events_sent,
+        }),
     }
 }
 
@@ -265,6 +300,57 @@ pub fn restore_virtio_slot(slot: &mut crate::virtio::VirtioMmio, saved: &VirtioS
         n.mac = saved.net_mac;
         n.backend = saved.net_backend;
     }
+    // Sound state comes back (v7 files only): streams with
+    // their parameters and lifecycle state, counters, and the
+    // backend. A WAV backend reopens its file for append so
+    // post-restore TX data lands in the same file; a reopen
+    // failure degrades to the sink backend (the stream state
+    // still restores — the guest keeps playing, the samples
+    // just stop being recorded). Pending period events are
+    // not saved: the next event is at most one period late
+    // after a restore.
+    if let (Some(s), Some(saved_snd)) = (&mut slot.snd, &saved.sound) {
+        s.set_backend(saved_snd.backend.clone());
+        s.streams = saved_snd
+            .streams
+            .iter()
+            .map(|st| crate::virtio::SndStream {
+                state: st.state,
+                direction: st.direction,
+                format: st.format,
+                rate: st.rate,
+                channels: st.channels,
+                buffer_bytes: st.buffer_bytes,
+                period_bytes: st.period_bytes,
+                bytes_consumed: st.bytes_consumed,
+                frames_consumed: st.frames_consumed,
+                bytes_since_period_event: st.bytes_since_period_event,
+            })
+            .collect();
+        s.tx_messages = saved_snd.tx_messages;
+        s.tx_bytes = saved_snd.tx_bytes;
+        s.tx_frames = saved_snd.tx_frames;
+        s.tx_dropped = saved_snd.tx_dropped;
+        s.events_sent = saved_snd.events_sent;
+        s.pending_events.clear();
+        if let SoundBackend::Wav(path) = saved_snd.backend.clone() {
+            if let Some(st) = s.streams.iter().find(|st| st.state != SndStreamState::Idle) {
+                let bits = crate::virtio::snd_format_bits(st.format).unwrap_or(16);
+                let rate_hz = crate::virtio::snd_rate_hz(st.rate).unwrap_or(48000);
+                let tag = crate::virtio::snd_format_wav_tag(st.format);
+                match crate::virtio::WavWriter::reopen(
+                    &path,
+                    st.channels as u16,
+                    rate_hz,
+                    bits,
+                    tag,
+                ) {
+                    Ok(w) => s.wav = Some(w),
+                    Err(_) => s.backend = SoundBackend::Sink,
+                }
+            }
+        }
+    }
 }
 
 /// One virtio-MMIO slot's state. The blk disk image bytes are
@@ -302,6 +388,47 @@ pub struct VirtioSlotSnapshot {
     /// non-net slot. Format version 6 onwards; older files
     /// decode with the gateway backend (see `decode`).
     pub net_backend: NetBackend,
+    /// The virtio-snd state for this slot. `None` for every
+    /// non-snd slot. Format version 7 onwards; older files
+    /// decode with this `None` (the live sound slot keeps its
+    /// defaults on a restore — see `restore_virtio_slot`).
+    pub sound: Option<SoundSnapshot>,
+}
+
+/// virtio-snd device state (format version 7 onwards).
+#[derive(Debug, Clone)]
+pub struct SoundSnapshot {
+    /// The backend (`Sink`, or `Wav(path)` — the path only;
+    /// the samples stay in the file on disk).
+    pub backend: SoundBackend,
+    /// One entry per PCM stream, in stream-id order.
+    pub streams: Vec<SndStreamSnapshot>,
+    /// TX messages consumed (all time).
+    pub tx_messages: u64,
+    /// PCM bytes consumed (all time).
+    pub tx_bytes: u64,
+    /// Whole frames consumed (all time).
+    pub tx_frames: u64,
+    /// TX messages rejected because the stream was not
+    /// started (all time).
+    pub tx_dropped: u64,
+    /// Events delivered on the event queue (all time).
+    pub events_sent: u64,
+}
+
+/// One virtio-snd PCM stream's state.
+#[derive(Debug, Clone)]
+pub struct SndStreamSnapshot {
+    pub state: SndStreamState,
+    pub direction: u8,
+    pub format: u8,
+    pub rate: u8,
+    pub channels: u8,
+    pub buffer_bytes: u32,
+    pub period_bytes: u32,
+    pub bytes_consumed: u64,
+    pub frames_consumed: u64,
+    pub bytes_since_period_event: u64,
 }
 
 /// virtio-gpu device state.
@@ -378,8 +505,9 @@ pub struct Snapshot {
     pub fb_enabled: bool,
     pub fb_pixels: Vec<u8>,
     // virtio slots, in slot order (0 = blk, 1 = gpu, 2 = input,
-    // 3 = net, 4 = rng; format version 3 and older had 4 slots
-    // with slot 3 unused).
+    // 3 = net, 4 = rng, 5 = snd; format version 6 and older had
+    // 5 slots, format version 3 and older had 4 slots with
+    // slot 3 unused).
     pub virtio: Vec<VirtioSlotSnapshot>,
     /// PCI virtio devices (net, blk), in slot order.
     /// Format version 5 onwards; older files decode with this
@@ -619,6 +747,7 @@ fn kind_to_u8(kind: VirtioDeviceKind) -> u8 {
         VirtioDeviceKind::Input => 2,
         VirtioDeviceKind::Net => 4,
         VirtioDeviceKind::Rng => 5,
+        VirtioDeviceKind::Sound => 6,
         VirtioDeviceKind::Unused => 3,
     }
 }
@@ -631,34 +760,58 @@ fn kind_from_u8(v: u8) -> Result<VirtioDeviceKind, SnapshotError> {
         3 => Ok(VirtioDeviceKind::Unused),
         4 => Ok(VirtioDeviceKind::Net),
         5 => Ok(VirtioDeviceKind::Rng),
+        6 => Ok(VirtioDeviceKind::Sound),
         _ => Err(SnapshotError::Corrupt(format!("bad virtio kind {v}"))),
     }
 }
 
-/// The expected kind for a virtio slot index. Format version 4
-/// has 5 slots (0 = blk, 1 = gpu, 2 = input, 3 = net, 4 =
-/// rng); older files have 4 slots with slot 3 unused. Decode
+/// The expected kind for a virtio slot index. Format version 7
+/// has 6 slots (0 = blk, 1 = gpu, 2 = input, 3 = net, 4 =
+/// rng, 5 = snd); version 4-6 files have 5 slots (no snd);
+/// older files have 4 slots with slot 3 unused. Decode
 /// rejects a slot whose kind does not match its position.
 fn expected_kind(slot: usize, n_slots: usize) -> VirtioDeviceKind {
     match (slot, n_slots) {
         (0, _) => VirtioDeviceKind::Block,
         (1, _) => VirtioDeviceKind::Gpu,
         (2, _) => VirtioDeviceKind::Input,
-        (3, 5) => VirtioDeviceKind::Net,
-        (4, 5) => VirtioDeviceKind::Rng,
+        (3, 5) | (3, 6) => VirtioDeviceKind::Net,
+        (4, 5) | (4, 6) => VirtioDeviceKind::Rng,
+        (5, 6) => VirtioDeviceKind::Sound,
         _ => VirtioDeviceKind::Unused,
+    }
+}
+
+fn snd_state_to_u8(state: SndStreamState) -> u8 {
+    match state {
+        SndStreamState::Idle => 0,
+        SndStreamState::ParamsSet => 1,
+        SndStreamState::Prepared => 2,
+        SndStreamState::Started => 3,
+    }
+}
+
+fn snd_state_from_u8(v: u8) -> Result<SndStreamState, SnapshotError> {
+    match v {
+        0 => Ok(SndStreamState::Idle),
+        1 => Ok(SndStreamState::ParamsSet),
+        2 => Ok(SndStreamState::Prepared),
+        3 => Ok(SndStreamState::Started),
+        _ => Err(SnapshotError::Corrupt(format!("bad snd stream state {v}"))),
     }
 }
 
 /// Encode the payload in the layout of `version`: version >= 4
 /// adds the per-slot net pending-frame list, version >= 5
-/// widens the PLIC to 96 sources and appends the PCI devices.
-/// The compatibility tests build old-version payloads with
-/// this (a v1/v2 file is a v1/v2-layout payload with the
-/// vector block / virt bool spliced out afterwards).
+/// widens the PLIC to 96 sources and appends the PCI devices,
+/// version >= 6 adds the per-slot net MAC + backend, and version 7
+/// adds the per-slot sound state. The compatibility tests build
+/// old-version payloads with this (a v1/v2 file is a v1/v2-layout
+/// payload with the vector block / virt bool spliced out afterwards).
 fn encode_payload(s: &Snapshot, version: u32) -> Vec<u8> {
     let include_net_pending = version >= 4;
     let include_net_identity = version >= 6;
+    let include_sound = version >= 7;
     let mut w = Writer::new();
     w.u32(s.harts as u32);
     w.u64(s.ram_size);
@@ -771,7 +924,13 @@ fn encode_payload(s: &Snapshot, version: u32) -> Vec<u8> {
     w.bytes(&s.fb_pixels);
     w.u32(s.virtio.len() as u32);
     for slot in &s.virtio {
-        encode_virtio_slot(&mut w, slot, include_net_pending, include_net_identity);
+        encode_virtio_slot(
+            &mut w,
+            slot,
+            include_net_pending,
+            include_net_identity,
+            include_sound,
+        );
     }
     // Format version 5: the PCI virtio devices, appended at
     // the end so older decoders never reach them (they stop
@@ -807,7 +966,13 @@ fn encode_payload(s: &Snapshot, version: u32) -> Vec<u8> {
             w.u16(*v);
         }
         w.u16(dev.config_vector);
-        encode_virtio_slot(&mut w, &dev.virtio, true, include_net_identity);
+        encode_virtio_slot(
+            &mut w,
+            &dev.virtio,
+            true,
+            include_net_identity,
+            include_sound,
+        );
     }
     w.buf
 }
@@ -820,6 +985,7 @@ fn encode_virtio_slot(
     slot: &VirtioSlotSnapshot,
     include_net_pending: bool,
     include_net_identity: bool,
+    include_sound: bool,
 ) {
     w.u8(kind_to_u8(slot.kind));
     w.u32(slot.device_id);
@@ -903,6 +1069,43 @@ fn encode_virtio_slot(
         }
         w.u8(backend_to_u8(slot.net_backend));
     }
+    // Format version 7: the virtio-snd state for this slot
+    // (backend + streams + counters), appended last. Older
+    // files have no such field; decode leaves the live sound
+    // slot at its defaults. Non-snd slots write `false`.
+    if include_sound {
+        match &slot.sound {
+            Some(s) => {
+                w.bool(true);
+                match &s.backend {
+                    SoundBackend::Sink => w.u8(0),
+                    SoundBackend::Wav(path) => {
+                        w.u8(1);
+                        w.bytes(path.as_bytes());
+                    }
+                }
+                w.u32(s.streams.len() as u32);
+                for st in &s.streams {
+                    w.u8(snd_state_to_u8(st.state));
+                    w.u8(st.direction);
+                    w.u8(st.format);
+                    w.u8(st.rate);
+                    w.u8(st.channels);
+                    w.u32(st.buffer_bytes);
+                    w.u32(st.period_bytes);
+                    w.u64(st.bytes_consumed);
+                    w.u64(st.frames_consumed);
+                    w.u64(st.bytes_since_period_event);
+                }
+                w.u64(s.tx_messages);
+                w.u64(s.tx_bytes);
+                w.u64(s.tx_frames);
+                w.u64(s.tx_dropped);
+                w.u64(s.events_sent);
+            }
+            None => w.bool(false),
+        }
+    }
 }
 
 fn backend_to_u8(backend: NetBackend) -> u8 {
@@ -925,7 +1128,7 @@ fn corrupt(msg: &str) -> SnapshotError {
 }
 
 /// Decode one virtio slot's state. `slot_idx` is the MMIO
-/// slot index for kind checking (0..4); `usize::MAX` skips the
+/// slot index for kind checking (0..5); `usize::MAX` skips the
 /// kind check, for PCI-wrapped devices whose kind is not tied
 /// to an MMIO slot position. `include_net_pending` is true
 /// for format version >= 4 files (the per-slot net
@@ -933,10 +1136,14 @@ fn corrupt(msg: &str) -> SnapshotError {
 /// `include_net_identity` is true for format version >= 6
 /// files (the per-slot net MAC + backend); older files
 /// decode with the default MAC and the gateway backend.
+/// `include_sound` is true for format version >= 7 files
+/// (the per-slot sound state); older files decode with no
+/// sound state.
 fn decode_virtio_slot(
     r: &mut Reader<'_>,
     include_net_pending: bool,
     include_net_identity: bool,
+    include_sound: bool,
     n_slots: usize,
     slot_idx: usize,
 ) -> Result<VirtioSlotSnapshot, SnapshotError> {
@@ -954,8 +1161,10 @@ fn decode_virtio_slot(
     let driver_feature_sel = r.u32()?;
     let queue_sel = r.u32()?;
     let n_q = r.u32()? as usize;
-    if n_q != 2 {
-        return Err(corrupt("virtio queue count is not 2"));
+    // Two queues per slot, except the sound slot's four
+    // (control, event, tx, rx).
+    if n_q != 2 && n_q != 4 {
+        return Err(corrupt("virtio queue count is not 2 or 4"));
     }
     let mut queues = Vec::with_capacity(n_q);
     for _ in 0..n_q {
@@ -1049,6 +1258,50 @@ fn decode_virtio_slot(
     } else {
         (VIRTIO_NET_DEFAULT_MAC, NetBackend::Gateway)
     };
+    let sound = if include_sound {
+        if r.bool()? {
+            let backend = match r.u8()? {
+                0 => SoundBackend::Sink,
+                1 => SoundBackend::Wav(
+                    String::from_utf8(r.bytes()?)
+                        .map_err(|_| corrupt("sound wav path is not valid UTF-8"))?,
+                ),
+                v => return Err(SnapshotError::Corrupt(format!("bad sound backend {v}"))),
+            };
+            let n_st = r.u32()? as usize;
+            if n_st > 16 {
+                return Err(corrupt("sound stream count is not 0..=16"));
+            }
+            let mut streams = Vec::with_capacity(n_st);
+            for _ in 0..n_st {
+                streams.push(SndStreamSnapshot {
+                    state: snd_state_from_u8(r.u8()?)?,
+                    direction: r.u8()?,
+                    format: r.u8()?,
+                    rate: r.u8()?,
+                    channels: r.u8()?,
+                    buffer_bytes: r.u32()?,
+                    period_bytes: r.u32()?,
+                    bytes_consumed: r.u64()?,
+                    frames_consumed: r.u64()?,
+                    bytes_since_period_event: r.u64()?,
+                });
+            }
+            Some(SoundSnapshot {
+                backend,
+                streams,
+                tx_messages: r.u64()?,
+                tx_bytes: r.u64()?,
+                tx_frames: r.u64()?,
+                tx_dropped: r.u64()?,
+                events_sent: r.u64()?,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     Ok(VirtioSlotSnapshot {
         kind,
         device_id,
@@ -1070,6 +1323,7 @@ fn decode_virtio_slot(
         net_pending,
         net_mac,
         net_backend,
+        sound,
     })
 }
 
@@ -1284,11 +1538,12 @@ fn decode_payload(r: &mut Reader<'_>, header: SnapshotHeader) -> Result<Snapshot
         return Err(corrupt("framebuffer pixel length differs from dimensions"));
     }
     let n_slots = r.u32()? as usize;
-    // Format version 4 has 5 slots (net + rng); older files
+    // Format version 7 has 6 slots (snd is slot 5);
+    // version 4-6 files have 5 slots (net + rng); older files
     // have 4 (slot 3 unused). The net pending-frame field is
-    // present per slot only in 5-slot files.
-    if n_slots != 4 && n_slots != 5 {
-        return Err(corrupt("virtio slot count is not 4 or 5"));
+    // present per slot only in 5- and 6-slot files.
+    if n_slots != 4 && n_slots != 5 && n_slots != 6 {
+        return Err(corrupt("virtio slot count is not 4, 5 or 6"));
     }
     let mut virtio = Vec::with_capacity(n_slots);
     for slot_idx in 0..n_slots {
@@ -1296,6 +1551,7 @@ fn decode_payload(r: &mut Reader<'_>, header: SnapshotHeader) -> Result<Snapshot
             r,
             header.version >= 4,
             header.version >= 6,
+            header.version >= 7,
             n_slots,
             slot_idx,
         )?);
@@ -1345,7 +1601,14 @@ fn decode_payload(r: &mut Reader<'_>, header: SnapshotHeader) -> Result<Snapshot
                 queue_vectors.push(r.u16()?);
             }
             let config_vector = r.u16()?;
-            let virtio = decode_virtio_slot(r, true, header.version >= 6, 5, usize::MAX)?;
+            let virtio = decode_virtio_slot(
+                r,
+                true,
+                header.version >= 6,
+                header.version >= 7,
+                5,
+                usize::MAX,
+            )?;
             pci.push(PciDeviceSnapshot {
                 slot,
                 device_id,
@@ -1425,6 +1688,7 @@ mod tests {
             VirtioDeviceKind::Input,
             VirtioDeviceKind::Net,
             VirtioDeviceKind::Rng,
+            VirtioDeviceKind::Sound,
         ] {
             let mmio = VirtioMmio::new(kind);
             let gpu = mmio.gpu.as_ref().map(|g| GpuSnapshot {
@@ -1450,6 +1714,32 @@ mod tests {
             } else {
                 Vec::new()
             };
+            // A started sound stream with counters, so the
+            // round trip proves sound state survives.
+            let sound = if kind == VirtioDeviceKind::Sound {
+                Some(SoundSnapshot {
+                    backend: SoundBackend::Sink,
+                    streams: vec![SndStreamSnapshot {
+                        state: SndStreamState::Started,
+                        direction: crate::virtio::VIRTIO_SND_D_OUTPUT,
+                        format: crate::virtio::VIRTIO_SND_PCM_FMT_S16,
+                        rate: crate::virtio::VIRTIO_SND_PCM_RATE_48000,
+                        channels: 2,
+                        buffer_bytes: 4096,
+                        period_bytes: 1024,
+                        bytes_consumed: 2048,
+                        frames_consumed: 512,
+                        bytes_since_period_event: 512,
+                    }],
+                    tx_messages: 3,
+                    tx_bytes: 2048,
+                    tx_frames: 512,
+                    tx_dropped: 1,
+                    events_sent: 2,
+                })
+            } else {
+                None
+            };
             virtio.push(VirtioSlotSnapshot {
                 kind: mmio.kind,
                 device_id: mmio.device_id,
@@ -1471,6 +1761,7 @@ mod tests {
                 net_pending,
                 net_mac: VIRTIO_NET_DEFAULT_MAC,
                 net_backend: NetBackend::Gateway,
+                sound,
             });
         }
         Snapshot {
@@ -1559,7 +1850,7 @@ mod tests {
         assert_eq!(back.disk_path.as_deref(), Some("/tmp/disk.img"));
         assert_eq!(back.uart_input, b"hi");
         assert_eq!(back.plic_pending, 1 << 10);
-        assert_eq!(back.virtio.len(), 5);
+        assert_eq!(back.virtio.len(), 6);
         assert_eq!(back.virtio[0].blk_capacity, Some(0));
         assert!(back.virtio[1].gpu.is_some());
         assert!(back.virtio[2].input.is_some());
@@ -1574,6 +1865,29 @@ mod tests {
         assert_eq!(back.virtio[4].kind, VirtioDeviceKind::Rng);
         assert_eq!(back.virtio[4].device_id, 4);
         assert!(back.virtio[4].net_pending.is_empty());
+        assert_eq!(back.virtio[5].kind, VirtioDeviceKind::Sound);
+        assert_eq!(back.virtio[5].device_id, 25);
+        assert_eq!(back.virtio[5].queues.len(), 4);
+        let snd = back.virtio[5].sound.as_ref().expect("sound state");
+        assert_eq!(snd.backend, SoundBackend::Sink);
+        assert_eq!(snd.streams.len(), 1);
+        assert_eq!(snd.streams[0].state, SndStreamState::Started);
+        assert_eq!(snd.streams[0].format, crate::virtio::VIRTIO_SND_PCM_FMT_S16);
+        assert_eq!(
+            snd.streams[0].rate,
+            crate::virtio::VIRTIO_SND_PCM_RATE_48000
+        );
+        assert_eq!(snd.streams[0].channels, 2);
+        assert_eq!(snd.streams[0].buffer_bytes, 4096);
+        assert_eq!(snd.streams[0].period_bytes, 1024);
+        assert_eq!(snd.streams[0].bytes_consumed, 2048);
+        assert_eq!(snd.streams[0].frames_consumed, 512);
+        assert_eq!(snd.streams[0].bytes_since_period_event, 512);
+        assert_eq!(snd.tx_messages, 3);
+        assert_eq!(snd.tx_bytes, 2048);
+        assert_eq!(snd.tx_frames, 512);
+        assert_eq!(snd.tx_dropped, 1);
+        assert_eq!(snd.events_sent, 2);
         let header = peek_header(&bytes).expect("header peeks");
         assert_eq!(header.harts, 1);
         assert_eq!(header.ram_size, 16);
@@ -1597,6 +1911,84 @@ mod tests {
             back.virtio[3].net_pending,
             vec![vec![0xde, 0xad, 0xbe, 0xef], vec![1, 2, 3]]
         );
+    }
+
+    #[test]
+    fn version_6_file_decodes_without_sound_state() {
+        // A version 6 file has 5 virtio slots and no per-slot
+        // sound block: it decodes, and every slot's sound state
+        // is None (a restore leaves the live sound slot at its
+        // defaults — Idle, sink backend).
+        let mut snap = synthetic();
+        snap.virtio.truncate(5);
+        let payload = encode_payload(&snap, 6);
+        let mut v6 = Vec::with_capacity(SNAPSHOT_HEADER_LEN + payload.len() + 8);
+        v6.extend_from_slice(SNAPSHOT_MAGIC);
+        v6.extend_from_slice(&6u32.to_le_bytes());
+        v6.extend_from_slice(&(snap.harts as u32).to_le_bytes());
+        v6.extend_from_slice(&snap.ram_size.to_le_bytes());
+        v6.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        v6.extend_from_slice(&payload);
+        v6.extend_from_slice(&fnv1a(&payload).to_le_bytes());
+        let back = decode(&v6).expect("version 6 snapshot decodes");
+        assert_eq!(back.virtio.len(), 5);
+        assert!(back.virtio.iter().all(|s| s.sound.is_none()));
+        assert_eq!(back.cpus[0].pc, 0x8020_0000);
+    }
+
+    #[test]
+    fn sound_wav_backend_round_trip_reopens_the_file() {
+        // A WAV-backend sound device mid-stream: the snapshot
+        // carries the backend path + stream state + counters;
+        // restore reopens the file for append, so post-restore
+        // samples land in the same file with a valid header.
+        use crate::virtio::WavWriter;
+        use crate::virtio::{VIRTIO_SND_PCM_FMT_S16, VIRTIO_SND_PCM_RATE_48000};
+        let path =
+            std::env::temp_dir().join(format!("rv64emu-snd-snap-{}.wav", std::process::id()));
+        let path_str = path.to_string_lossy().into_owned();
+        let mut mmio = VirtioMmio::new(VirtioDeviceKind::Sound);
+        mmio.set_sound_backend(SoundBackend::Wav(path_str.clone()));
+        {
+            let snd = mmio.snd.as_mut().unwrap();
+            let st = &mut snd.streams[0];
+            st.state = SndStreamState::Started;
+            st.format = VIRTIO_SND_PCM_FMT_S16;
+            st.rate = VIRTIO_SND_PCM_RATE_48000;
+            st.channels = 2;
+            st.buffer_bytes = 4096;
+            st.period_bytes = 1024;
+            snd.wav = Some(WavWriter::create(&path_str, 2, 48000, 16, 1).unwrap());
+            snd.wav.as_mut().unwrap().append(&[0x11u8; 64]).unwrap();
+            snd.tx_messages = 1;
+            snd.tx_bytes = 64;
+            snd.tx_frames = 16;
+        }
+        let mut snap = synthetic();
+        snap.virtio[5].sound = virtio_slot_snapshot(&mmio).sound;
+        let bytes = encode(&snap);
+        let back = decode(&bytes).expect("sound snapshot decodes");
+        let mut restored = VirtioMmio::new(VirtioDeviceKind::Sound);
+        restore_virtio_slot(&mut restored, &back.virtio[5]);
+        let snd = restored.snd.as_ref().unwrap();
+        assert_eq!(snd.backend, SoundBackend::Wav(path_str.clone()));
+        assert!(snd.wav.is_some(), "wav file reopened on restore");
+        assert_eq!(snd.streams[0].state, SndStreamState::Started);
+        assert_eq!(snd.tx_bytes, 64);
+        assert_eq!(snd.tx_frames, 16);
+        // Append through the restored writer: the file grows
+        // from 44 + 64 to 44 + 128 with a valid header.
+        {
+            let snd = restored.snd.as_mut().unwrap();
+            snd.wav.as_mut().unwrap().append(&[0x22u8; 64]).unwrap();
+        }
+        let file = std::fs::read(&path).unwrap();
+        assert_eq!(file.len(), 44 + 128);
+        assert_eq!(&file[0..4], b"RIFF");
+        assert_eq!(u32::from_le_bytes(file[40..44].try_into().unwrap()), 128);
+        assert_eq!(&file[44..108], &[0x11u8; 64]);
+        assert_eq!(&file[108..172], &[0x22u8; 64]);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

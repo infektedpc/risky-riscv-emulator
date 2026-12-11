@@ -36,7 +36,7 @@
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use rv_devices::{InputEvent, SystemEmulator, SystemOutcome, SystemRunOptions};
+use rv_devices::{InputEvent, SystemEmulator, SystemOutcome, SystemRunOptions, RAM_SIZE_DEFAULT};
 use rv_linux_user::{RunOptions, RunOutcome, UserEmulator};
 
 /// Which kind of guest is loaded.
@@ -167,6 +167,14 @@ pub enum Command {
     Stop,
     /// Target instructions per second (0 = unpaced). Default 1M.
     SetSpeed(u64),
+    /// Guest RAM size in bytes. Default 128 MiB (the emulator's
+    /// long-standing fixed size). Applies at load time: a
+    /// system-mode program already loaded is reloaded with the
+    /// new size (a running guest restarts, like Reset); with
+    /// nothing loaded — or a user-mode program, which has no bus
+    /// — it is remembered for the next system-mode load. RAM is
+    /// never hot-swapped under a running guest.
+    SetRamSize(u64),
     /// Run one OS thread per hart instead of stepping round-robin
     /// on this thread. Off by default; applies at load time to
     /// system-mode guests (bare-metal ELF and Linux kernel). No UI
@@ -427,6 +435,8 @@ struct ThreadState {
     last_load: Option<LoadSpec>,
     running: bool,
     speed: u64,
+    /// Guest RAM in bytes for the next system-mode load.
+    ram_size: u64,
     parallel: bool,
     budget: Option<u64>,
     exit_code: Option<i64>,
@@ -442,6 +452,7 @@ impl ThreadState {
             last_load: None,
             running: false,
             speed: 1_000_000,
+            ram_size: RAM_SIZE_DEFAULT,
             parallel: false,
             budget: None,
             exit_code: None,
@@ -497,7 +508,7 @@ impl ThreadState {
                 }
             }
             LoadSpec::System { bytes, disk } => {
-                let mut emu = SystemEmulator::with_default_ram();
+                let mut emu = SystemEmulator::new(self.ram_size);
                 emu.set_parallel(self.parallel);
                 if let Some(image) = disk {
                     emu.load_disk(image.clone());
@@ -516,7 +527,7 @@ impl ThreadState {
                 bootargs,
                 disk,
             } => {
-                let mut emu = SystemEmulator::with_default_ram();
+                let mut emu = SystemEmulator::new(self.ram_size);
                 emu.set_parallel(self.parallel);
                 if let Some(image) = disk {
                     emu.load_disk(image.clone());
@@ -653,6 +664,20 @@ impl ThreadState {
             }
             Command::SetSpeed(v) => {
                 self.speed = v;
+            }
+            Command::SetRamSize(v) => {
+                self.ram_size = v;
+                // Applies at load time: a system-mode program
+                // already loaded is reloaded with the new size
+                // (a running guest restarts, like Reset). With
+                // nothing loaded — or a user-mode program, which
+                // has no bus — the size is remembered for the
+                // next system-mode load and nothing happens now.
+                if let Some(spec) = self.last_load.clone() {
+                    if matches!(spec.mode(), EmuMode::System | EmuMode::Kernel) {
+                        self.do_load(spec, tx);
+                    }
+                }
             }
             Command::SetParallel(v) => {
                 self.parallel = v;
@@ -1309,5 +1334,92 @@ mod tests {
         // the test harness; the Stopped reply was already asserted
         // at the spawn level above.
         let _ = rx.try_recv();
+    }
+
+    /// RAM size of the loaded system-mode guest, if any.
+    fn loaded_ram_size(state: &ThreadState) -> Option<u64> {
+        match state.loaded.as_ref() {
+            Some(Loaded::System(emu)) => Some(emu.ram_size),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn set_ram_size_applies_at_next_load() {
+        // Thread level, via `handle` directly: the size is
+        // remembered and the next system-mode load builds its
+        // machine with it — the DTB and the top-of-RAM SP follow
+        // from `ram_size`, so the guest sees the new size.
+        let (tx, _rx) = mpsc::channel::<Event>();
+        let mut state = ThreadState::new();
+        assert_eq!(state.ram_size, RAM_SIZE_DEFAULT, "default is 128 MiB");
+        state.handle(Command::SetRamSize(512 * 1024 * 1024), &tx);
+        assert_eq!(state.ram_size, 512 * 1024 * 1024);
+        state.do_load(
+            LoadSpec::System {
+                bytes: demo_hello_bytes(),
+                disk: None,
+            },
+            &tx,
+        );
+        assert_eq!(loaded_ram_size(&state), Some(512 * 1024 * 1024));
+    }
+
+    #[test]
+    fn set_ram_size_reloads_loaded_system_program() {
+        // A loaded system-mode guest is reloaded with the new
+        // size (a running guest restarts, like Reset): the thread
+        // reports a fresh Loaded event and the new guest has the
+        // new RAM size.
+        let (tx, rx) = mpsc::channel::<Event>();
+        let mut state = ThreadState::new();
+        state.do_load(
+            LoadSpec::System {
+                bytes: demo_hello_bytes(),
+                disk: None,
+            },
+            &tx,
+        );
+        assert_eq!(loaded_ram_size(&state), Some(128 * 1024 * 1024));
+        // Drain the first load's events so only the reload's
+        // Loaded event is visible below.
+        while rx.try_recv().is_ok() {}
+        state.handle(Command::SetRamSize(512 * 1024 * 1024), &tx);
+        let mut reloaded = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(
+                ev,
+                Event::Loaded {
+                    mode: EmuMode::System,
+                    ..
+                }
+            ) {
+                reloaded = true;
+            }
+        }
+        assert!(reloaded, "SetRamSize must reload the loaded program");
+        assert_eq!(loaded_ram_size(&state), Some(512 * 1024 * 1024));
+    }
+
+    #[test]
+    fn set_ram_size_without_load_does_not_reload() {
+        // Nothing loaded: the size is remembered for the next
+        // load and no reload happens now.
+        let (tx, rx) = mpsc::channel::<Event>();
+        let mut state = ThreadState::new();
+        state.handle(Command::SetRamSize(1024 * 1024 * 1024), &tx);
+        assert_eq!(state.ram_size, 1024 * 1024 * 1024);
+        assert!(
+            !matches!(rx.try_recv(), Ok(Event::Loaded { .. })),
+            "no load must happen with nothing loaded"
+        );
+        state.do_load(
+            LoadSpec::System {
+                bytes: demo_hello_bytes(),
+                disk: None,
+            },
+            &tx,
+        );
+        assert_eq!(loaded_ram_size(&state), Some(1024 * 1024 * 1024));
     }
 }

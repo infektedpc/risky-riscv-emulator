@@ -1,9 +1,9 @@
 # risky-riscv-emulator
 
 A RISC-V 64 emulator entirely in Rust, for Linux. RV64GC + M/S/U
-privilege modes + Sv39 + SBI + virtio (block / GPU / input), UART,
-CLINT, PLIC. Boots Linux 7.4.0-rc6 and RustOS. CLI + libcosmic GUI
-(Wayland only).
+privilege modes + Sv39 + SBI + virtio (block / GPU / input / net /
+rng / sound), UART, CLINT, PLIC. Boots Linux 7.4.0-rc6 and RustOS.
+CLI + libcosmic GUI (Wayland only).
 
 One repo, one workspace — this replaces the old four-repo split
 (`rv-core`, `rv-devices`, `rv64-emu`, `rv64-emu-gui`). The old
@@ -84,11 +84,13 @@ restoring with `--gdb-port` re-listens fresh, detached.
 ```
 
 Snapshots are local test artifacts (never pushed). Format:
-`RV64SNAP` magic + version 4 header, payload, FNV-1a
+`RV64SNAP` magic + version 7 header, payload, FNV-1a
 checksum; a version mismatch or corrupt file fails loudly
-instead of misloading. Version 1–3 files still decode
+instead of misloading. Version 1–6 files still decode
 (v4 adds the net/rng virtio slots and the net pending-RX
-list). See `crates/rv-devices/src/snapshot.rs`.
+list, v5 widens the PLIC and appends PCI, v6 adds the
+net MAC + backend per slot, v7 adds the snd slot and the
+sound state per slot). See `crates/rv-devices/src/snapshot.rs`.
 
 GDB remote stub (Stage 1, plus Stage 3 `X` binary writes,
 plus Stage 7 FP/CSR XML and watchpoints):
@@ -230,6 +232,30 @@ range when the run ends — the RISCOF/ACT signature dump.
   to the outside. virtio-rng (device 4, slot 4, IRQ 5)
   fills guest buffers from host `/dev/urandom`. Both are
   in the DTB. See `ROUNDLOG.md` Stage 5.
+- Virtio-snd (Stage 4): virtio-sound (device 25, slot 5,
+  IRQ 6) with control / event / TX / RX queues, 1 jack
+  (output, connected), 1 PCM output stream (1-2 channels,
+  S8/U8/S16/U16/S24_3/U24_3/S32/U32/FLOAT, 8 kHz-192 kHz),
+  1 channel map (FL/FR). Default backend is a sink
+  (guest PCM is counted and dropped); `--sound-backend
+  wav:<path>` writes guest PCM to a .wav file instead.
+  No capture backend exists (no input stream is
+  advertised, the RX queue is never completed) and no
+  real audio hardware is ever touched. How a real
+  PipeWire/PulseAudio backend would attach: the host
+  backend is the single seam — `VirtioSndState.backend`
+  in `crates/rv-devices/src/virtio.rs`, next to the sink
+  and WAV backends. A real backend would be a third
+  `SoundBackend` variant holding a PipeWire (or PulseAudio)
+  stream opened at stream START, fed from the TX drain
+  (same place the WAV backend appends), and closed at
+  stream RELEASE; the device side (queues, control
+  requests, stream lifecycle, snapshot) would not change.
+  It needs a host audio server at runtime, so it belongs
+  on Joel's box, not in this sandbox — and it must never
+  be a default: the sink stays the default so a guest
+  that plays audio without a server still boots and runs.
+  See `ROUNDLOG.md` Stage 4.
 - GDB stub (Stage 7): target description split into
   `target.xml` + `riscv-64bit-cpu.xml` / `-fpu.xml` /
   `-csr.xml` (34 CSRs as registers 66..99), `Z2` hardware
@@ -253,7 +279,7 @@ range when the run ends — the RISCOF/ACT signature dump.
   delivered via the PLIC INTx line and Linux will use INTx;
   real MSI delivery is owed pending an IMSIC/APLIC. The
   PLIC now models 96 sources (was 31) and snapshots are
-  format version 6 (v1-v5 files still decode). See
+  format version 7 (v1-v6 files still decode). See
   `ROUNDLOG.md` Stage 10.
 - Gaps vs the field: no snapshots of the GDB stub
   itself (it re-listens fresh on restore), no userspace-NAT

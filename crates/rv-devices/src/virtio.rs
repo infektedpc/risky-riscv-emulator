@@ -1,7 +1,7 @@
-//! Virtio-MMIO transport + devices (blk, gpu 2D, input, net, rng).
+//! Virtio-MMIO transport + devices (blk, gpu 2D, input, net, rng, snd).
 //!
 //! Ported from the proven core's `devices.rs`: split virtqueue
-//! (descriptor table, avail ring, used ring) shared by all five
+//! (descriptor table, avail ring, used ring) shared by all six
 //! devices. The transport is dual-mode, like QEMU's virtio-mmio:
 //! legacy (version 1) by default — queues programmed with
 //! QueueNum/QueueAlign/QueuePFN, one contiguous block per queue —
@@ -10,7 +10,8 @@
 //! offered. Slots at 0x1000_1000 + slot*0x1000: slot 0 =
 //! virtio-blk (device 2), slot 1 = virtio-gpu (device 16),
 //! slot 2 = virtio-input (device 18), slot 3 = virtio-net
-//! (device 1), slot 4 = virtio-rng (device 4).
+//! (device 1), slot 4 = virtio-rng (device 4), slot 5 =
+//! virtio-snd (device 25).
 //!
 //! Virtio-net (Stage 5) has two queues: RX (queue 0) and TX
 //! (queue 1). Its default backend is a slirp-style gateway
@@ -35,6 +36,24 @@
 //! are always host entropy; a test-only seed
 //! (`VirtioMmio::set_rng_test_seed`) makes fills deterministic
 //! for unit tests only.
+//
+//! Virtio-snd (Stage 4, device 25) has four queues — control
+//! (0), event (1), tx (2, PCM out), rx (3, PCM in) — and
+//! advertises 1 jack (output, connected), 1 PCM stream
+//! (output, 1-2 channels), 1 channel map (output, FL/FR).
+//! The control requests R_JACK_INFO / R_PCM_INFO /
+//! R_PCM_SET_PARAMS / R_PCM_PREPARE / R_PCM_START / R_PCM_STOP
+//! / R_PCM_RELEASE / R_CHMAP_INFO are implemented; R_JACK_REMAP
+//! and the R_CTL_* control-element requests are stubbed with
+//! VIRTIO_SND_S_NOT_SUPP (fixed jack, no VIRTIO_SND_F_CTLS).
+//! TX data from a started stream goes to the selected backend:
+//! `Sink` (counts frames/bytes, the default) or `Wav` (writes
+//! guest PCM to a .wav file, `--sound-backend wav:<path>`).
+//! There is no capture backend and no input stream is
+//! advertised, so the RX queue is never completed. No real
+//! audio hardware is ever touched — how a PipeWire/PulseAudio
+//! backend would attach on Joel's box is documented in the
+//! README, not coded here.
 //
 //! The register map is QEMU's (spec §4.2.2): Magic 0x000, Version
 //! 0x004, DeviceID 0x008, VendorID 0x00c, DeviceFeatures 0x010,
@@ -233,6 +252,59 @@ pub const VIRTIO_NET_HDR_MODERN: usize = 12;
 /// Largest queue size the device offers (QueueNumMax).
 pub const VIRTIO_QUEUE_NUM_MAX: u16 = 256;
 
+// ---------------------------------------------------------------------------
+// Virtio-snd (device 25, Stage 4) — wire constants from
+// include/uapi/linux/virtio_snd.h (QEMU's standard-headers copy).
+// ---------------------------------------------------------------------------
+
+/// virtio-snd virtqueue indexes (spec §5.14.2).
+pub const VIRTIO_SND_VQ_CONTROL: usize = 0;
+pub const VIRTIO_SND_VQ_EVENT: usize = 1;
+pub const VIRTIO_SND_VQ_TX: usize = 2;
+pub const VIRTIO_SND_VQ_RX: usize = 3;
+/// virtio-snd control request codes.
+pub const VIRTIO_SND_R_JACK_INFO: u32 = 0x0001;
+pub const VIRTIO_SND_R_JACK_REMAP: u32 = 0x0002;
+pub const VIRTIO_SND_R_PCM_INFO: u32 = 0x0100;
+pub const VIRTIO_SND_R_PCM_SET_PARAMS: u32 = 0x0101;
+pub const VIRTIO_SND_R_PCM_PREPARE: u32 = 0x0102;
+pub const VIRTIO_SND_R_PCM_RELEASE: u32 = 0x0103;
+pub const VIRTIO_SND_R_PCM_START: u32 = 0x0104;
+pub const VIRTIO_SND_R_PCM_STOP: u32 = 0x0105;
+pub const VIRTIO_SND_R_CHMAP_INFO: u32 = 0x0200;
+pub const VIRTIO_SND_R_CTL_INFO: u32 = 0x0300;
+/// virtio-snd event codes (event queue).
+pub const VIRTIO_SND_EVT_JACK_CONNECTED: u32 = 0x1000;
+pub const VIRTIO_SND_EVT_JACK_DISCONNECTED: u32 = 0x1001;
+pub const VIRTIO_SND_EVT_PCM_PERIOD_ELAPSED: u32 = 0x1100;
+pub const VIRTIO_SND_EVT_PCM_XRUN: u32 = 0x1101;
+/// virtio-snd status codes (control responses / TX status).
+pub const VIRTIO_SND_S_OK: u32 = 0x8000;
+pub const VIRTIO_SND_S_BAD_MSG: u32 = 0x8001;
+pub const VIRTIO_SND_S_NOT_SUPP: u32 = 0x8002;
+pub const VIRTIO_SND_S_IO_ERR: u32 = 0x8003;
+/// virtio-snd dataflow directions.
+pub const VIRTIO_SND_D_OUTPUT: u8 = 0;
+pub const VIRTIO_SND_D_INPUT: u8 = 1;
+/// virtio-snd PCM sample formats (current header enum).
+pub const VIRTIO_SND_PCM_FMT_S8: u8 = 3;
+pub const VIRTIO_SND_PCM_FMT_U8: u8 = 4;
+pub const VIRTIO_SND_PCM_FMT_S16: u8 = 5;
+pub const VIRTIO_SND_PCM_FMT_U16: u8 = 6;
+pub const VIRTIO_SND_PCM_FMT_S24_3: u8 = 11;
+pub const VIRTIO_SND_PCM_FMT_U24_3: u8 = 12;
+pub const VIRTIO_SND_PCM_FMT_S32: u8 = 17;
+pub const VIRTIO_SND_PCM_FMT_U32: u8 = 18;
+pub const VIRTIO_SND_PCM_FMT_FLOAT: u8 = 19;
+/// virtio-snd PCM frame rates (current header enum).
+pub const VIRTIO_SND_PCM_RATE_8000: u8 = 1;
+pub const VIRTIO_SND_PCM_RATE_44100: u8 = 6;
+pub const VIRTIO_SND_PCM_RATE_48000: u8 = 7;
+/// virtio-snd channel positions.
+pub const VIRTIO_SND_CHMAP_NA: u8 = 1;
+pub const VIRTIO_SND_CHMAP_FL: u8 = 3;
+pub const VIRTIO_SND_CHMAP_FR: u8 = 4;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VirtioDeviceKind {
     Block,
@@ -240,6 +312,7 @@ pub enum VirtioDeviceKind {
     Input,
     Net,
     Rng,
+    Sound,
     Unused,
 }
 
@@ -278,6 +351,7 @@ pub struct VirtioMmio {
     pub input: Option<VirtioInputState>,
     pub net: Option<VirtioNetState>,
     pub rng: Option<VirtioRngState>,
+    pub snd: Option<VirtioSndState>,
 }
 
 impl VirtioMmio {
@@ -322,6 +396,11 @@ impl VirtioMmio {
                 },
             ),
             VirtioDeviceKind::Rng => (4, if legacy { 0 } else { VIRTIO_F_VERSION_1 }),
+            // Sound offers no device-specific features (no
+            // VIRTIO_SND_F_CTLS): VERSION_1 only in modern mode.
+            // It has four queues (control, event, tx, rx), not
+            // the usual two — see the queues built below.
+            VirtioDeviceKind::Sound => (25, if legacy { 0 } else { VIRTIO_F_VERSION_1 }),
             VirtioDeviceKind::Unused => (0, 0),
         };
         Self {
@@ -335,7 +414,16 @@ impl VirtioMmio {
             feature_sel: 0,
             driver_feature_sel: 0,
             queue_sel: 0,
-            queues: vec![VirtQueue::new(), VirtQueue::new()],
+            queues: if kind == VirtioDeviceKind::Sound {
+                vec![
+                    VirtQueue::new(),
+                    VirtQueue::new(),
+                    VirtQueue::new(),
+                    VirtQueue::new(),
+                ]
+            } else {
+                vec![VirtQueue::new(), VirtQueue::new()]
+            },
             status: 0,
             interrupt_status: 0,
             config_gen: 0,
@@ -364,6 +452,11 @@ impl VirtioMmio {
             } else {
                 None
             },
+            snd: if kind == VirtioDeviceKind::Sound {
+                Some(VirtioSndState::default())
+            } else {
+                None
+            },
         }
     }
 
@@ -387,6 +480,24 @@ impl VirtioMmio {
         if let Some(r) = &mut self.rng {
             r.test_seed = Some(seed);
         }
+    }
+
+    /// Set the virtio-snd backend (slot 5), before the guest
+    /// runs (`--sound-backend`). A snapshot restore overrides
+    /// it with the snapshot's backend. Switching away from a
+    /// WAV backend finalizes (flushes) the open file first.
+    pub fn set_sound_backend(&mut self, backend: SoundBackend) {
+        if let Some(s) = &mut self.snd {
+            s.set_backend(backend);
+        }
+    }
+
+    /// The virtio-snd backend (slot 5).
+    pub fn sound_backend(&self) -> SoundBackend {
+        self.snd
+            .as_ref()
+            .map(|s| s.backend.clone())
+            .unwrap_or_default()
     }
 
     /// Host-side injection of a frame into the virtio-net RX
@@ -422,6 +533,18 @@ impl VirtioMmio {
         // reply queued while the guest was resetting is still a
         // frame the guest is owed.
         let net = self.net.take();
+        // The sound device keeps its backend across a reset
+        // (the WAV file path and writer, if any) but drops the
+        // guest-negotiated stream state: a reset returns every
+        // stream to Idle, so the driver must SET_PARAMS again.
+        // The cumulative counters survive (statistics, like the
+        // net counters), and any period events still queued are
+        // dropped — the guest re-posts event buffers at
+        // bring-up.
+        let snd = self.snd.take().map(|mut s| {
+            s.reset_streams();
+            s
+        });
         // The guest page shift/size are TRANSPORT state, not
         // device state: QEMU's soft reset (the Status=0 path,
         // `virtio_mmio_soft_reset`) leaves them alone — only a
@@ -441,6 +564,9 @@ impl VirtioMmio {
         }
         if let Some(net) = net {
             self.net = Some(net);
+        }
+        if let Some(snd) = snd {
+            self.snd = Some(snd);
         }
     }
 
@@ -631,6 +757,13 @@ impl VirtioMmio {
             }
             // virtio-rng has no config space.
             VirtioDeviceKind::Rng => 0,
+            VirtioDeviceKind::Sound => {
+                if let Some(s) = &self.snd {
+                    s.read_config(offset)
+                } else {
+                    0
+                }
+            }
             VirtioDeviceKind::Unused => 0,
         }
     }
@@ -1142,6 +1275,970 @@ fn xorshift_fill(seed: &mut u64, buf: &mut [u8]) {
         let v = x.wrapping_mul(0x2545_f491_4f6c_dd1d);
         let n = chunk.len();
         chunk.copy_from_slice(&v.to_le_bytes()[..n]);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Virtio-snd (device 25, Stage 4)
+// ---------------------------------------------------------------------------
+
+/// What the sound backend does with PCM data from a started
+/// output stream.
+///
+/// * `Sink` (default) — the data is counted (frames/bytes)
+///   and dropped. The queue-level test path: it proves
+///   control, TX, used-ring and interrupt behaviour without
+///   needing any host audio.
+/// * `Wav(path)` — the data is appended to a .wav file at
+///   `path` (created lazily at the first TX data, header
+///   patched after every append so the file is always valid,
+///   finalized on stream release). The file is host-side
+///   output, like the blk disk image is host-side input:
+///   snapshots record the path, not the samples.
+///
+/// Neither backend touches host audio hardware: there is no
+/// PipeWire / PulseAudio / ALSA connection here. See the
+/// README for how a real audio backend would attach.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum SoundBackend {
+    #[default]
+    Sink,
+    Wav(String),
+}
+
+impl SoundBackend {
+    /// Parse a `--sound-backend` value: `sink`, or
+    /// `wav:<path>`.
+    pub fn parse(s: &str) -> Option<Self> {
+        if s == "sink" {
+            Some(SoundBackend::Sink)
+        } else if let Some(path) = s.strip_prefix("wav:") {
+            if path.is_empty() {
+                None
+            } else {
+                Some(SoundBackend::Wav(path.to_string()))
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Lifecycle of one PCM stream (spec §5.14.6.2): the guest
+/// drives SET_PARAMS -> PREPARE -> START -> STOP -> RELEASE,
+/// and START again from Prepared after a STOP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SndStreamState {
+    /// No parameters: SET_PARAMS (or a device reset) lands here.
+    #[default]
+    Idle,
+    /// SET_PARAMS accepted, not yet prepared.
+    ParamsSet,
+    /// PREPARE accepted, ready to start.
+    Prepared,
+    /// START accepted: TX data is consumed by the backend.
+    Started,
+}
+
+/// One PCM stream's negotiated parameters + counters. This
+/// device has exactly one stream (id 0, output); the struct
+/// is per-stream so a second stream is a data change, not a
+/// redesign.
+#[derive(Debug, Clone)]
+pub struct SndStream {
+    pub state: SndStreamState,
+    pub direction: u8,
+    pub format: u8,
+    pub rate: u8,
+    pub channels: u8,
+    pub buffer_bytes: u32,
+    pub period_bytes: u32,
+    /// Bytes consumed since the stream was (re-)prepared.
+    pub bytes_consumed: u64,
+    /// Whole frames consumed since the stream was prepared.
+    pub frames_consumed: u64,
+    /// Bytes consumed since the last period-elapsed event.
+    pub bytes_since_period_event: u64,
+}
+
+impl Default for SndStream {
+    fn default() -> Self {
+        Self {
+            state: SndStreamState::Idle,
+            direction: VIRTIO_SND_D_OUTPUT,
+            format: VIRTIO_SND_PCM_FMT_S16,
+            rate: VIRTIO_SND_PCM_RATE_48000,
+            channels: 2,
+            buffer_bytes: 0,
+            period_bytes: 0,
+            bytes_consumed: 0,
+            frames_consumed: 0,
+            bytes_since_period_event: 0,
+        }
+    }
+}
+
+/// Bytes per sample for a virtio-snd PCM format, or `None`
+/// when the format is not one this device accepts.
+pub fn snd_format_bytes(format: u8) -> Option<usize> {
+    match format {
+        VIRTIO_SND_PCM_FMT_S8 | VIRTIO_SND_PCM_FMT_U8 => Some(1),
+        VIRTIO_SND_PCM_FMT_S16 | VIRTIO_SND_PCM_FMT_U16 => Some(2),
+        VIRTIO_SND_PCM_FMT_S24_3 | VIRTIO_SND_PCM_FMT_U24_3 => Some(3),
+        VIRTIO_SND_PCM_FMT_S32 | VIRTIO_SND_PCM_FMT_U32 | VIRTIO_SND_PCM_FMT_FLOAT => Some(4),
+        _ => None,
+    }
+}
+
+/// Bits per sample for a virtio-snd PCM format (the WAV
+/// header field), or `None` when the format is not accepted.
+pub fn snd_format_bits(format: u8) -> Option<u16> {
+    snd_format_bytes(format).map(|b| (b * 8) as u16)
+}
+
+/// WAV format tag for a virtio-snd PCM format: 1 (PCM) for
+/// integer formats, 3 (IEEE float) for FLOAT.
+pub fn snd_format_wav_tag(format: u8) -> u16 {
+    if format == VIRTIO_SND_PCM_FMT_FLOAT {
+        3
+    } else {
+        1
+    }
+}
+
+/// Sample rate in Hz for a virtio-snd rate code, or `None`
+/// when the rate is not one this device accepts (8 kHz ..
+/// 192 kHz, the standard ALSA range).
+pub fn snd_rate_hz(rate: u8) -> Option<u32> {
+    match rate {
+        0 => Some(5512),
+        1 => Some(8000),
+        2 => Some(11025),
+        3 => Some(16000),
+        4 => Some(22050),
+        5 => Some(32000),
+        6 => Some(44100),
+        7 => Some(48000),
+        8 => Some(64000),
+        9 => Some(88200),
+        10 => Some(96000),
+        11 => Some(176400),
+        12 => Some(192000),
+        13 => Some(384000),
+        _ => None,
+    }
+}
+
+/// A minimal 44-byte WAV (RIFF) header for PCM/float data.
+fn wav_header(channels: u16, rate_hz: u32, bits: u16, format_tag: u16, data_len: u64) -> [u8; 44] {
+    let mut h = [0u8; 44];
+    let block_align = channels * (bits / 8);
+    let byte_rate = rate_hz * block_align as u32;
+    h[0..4].copy_from_slice(b"RIFF");
+    h[4..8].copy_from_slice(&(36u32.wrapping_add(data_len as u32)).to_le_bytes());
+    h[8..12].copy_from_slice(b"WAVE");
+    h[12..16].copy_from_slice(b"fmt ");
+    h[16..20].copy_from_slice(&16u32.to_le_bytes());
+    h[20..22].copy_from_slice(&format_tag.to_le_bytes());
+    h[22..24].copy_from_slice(&channels.to_le_bytes());
+    h[24..28].copy_from_slice(&rate_hz.to_le_bytes());
+    h[28..32].copy_from_slice(&byte_rate.to_le_bytes());
+    h[32..34].copy_from_slice(&block_align.to_le_bytes());
+    h[34..36].copy_from_slice(&bits.to_le_bytes());
+    h[36..40].copy_from_slice(b"data");
+    h[40..44].copy_from_slice(&(data_len as u32).to_le_bytes());
+    h
+}
+
+/// The WAV backend's open file: the header is rewritten
+/// after every append (sizes patched), so the file on disk
+/// is a valid .wav at any moment — even if the guest never
+/// releases the stream or the emulator is killed mid-run.
+/// A 32-bit RIFF size field caps a single file at ~4 GiB;
+/// past that the sizes wrap (documented, not checked — a
+/// guest would have to stream for hours at 192 kHz).
+pub struct WavWriter {
+    file: std::fs::File,
+    data_len: u64,
+    channels: u16,
+    rate_hz: u32,
+    bits: u16,
+    format_tag: u16,
+}
+
+impl WavWriter {
+    /// Create (truncate) the file and write a zero-length header.
+    pub fn create(
+        path: &str,
+        channels: u16,
+        rate_hz: u32,
+        bits: u16,
+        format_tag: u16,
+    ) -> std::io::Result<Self> {
+        use std::io::Write;
+        let mut file = std::fs::File::create(path)?;
+        file.write_all(&wav_header(channels, rate_hz, bits, format_tag, 0))?;
+        Ok(Self {
+            file,
+            data_len: 0,
+            channels,
+            rate_hz,
+            bits,
+            format_tag,
+        })
+    }
+
+    /// Reopen an existing file for append (snapshot restore):
+    /// if it already holds a header for the same parameters,
+    /// resume after its data; otherwise start a fresh header
+    /// (truncate — the parameters changed across the snapshot,
+    /// so the old samples no longer match the stream).
+    pub fn reopen(
+        path: &str,
+        channels: u16,
+        rate_hz: u32,
+        bits: u16,
+        format_tag: u16,
+    ) -> std::io::Result<Self> {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        let len = file.metadata()?.len();
+        if len >= 44 {
+            let mut hdr = [0u8; 44];
+            file.seek(SeekFrom::Start(0))?;
+            file.read_exact(&mut hdr)?;
+            let same = &hdr[0..4] == b"RIFF"
+                && &hdr[8..12] == b"WAVE"
+                && u16::from_le_bytes([hdr[20], hdr[21]]) == format_tag
+                && u16::from_le_bytes([hdr[22], hdr[23]]) == channels
+                && u32::from_le_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]) == rate_hz
+                && u16::from_le_bytes([hdr[34], hdr[35]]) == bits;
+            if same {
+                let data_len = len - 44;
+                file.seek(SeekFrom::Start(len))?;
+                return Ok(Self {
+                    file,
+                    data_len,
+                    channels,
+                    rate_hz,
+                    bits,
+                    format_tag,
+                });
+            }
+        }
+        file.set_len(0)?;
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(&wav_header(channels, rate_hz, bits, format_tag, 0))?;
+        Ok(Self {
+            file,
+            data_len: 0,
+            channels,
+            rate_hz,
+            bits,
+            format_tag,
+        })
+    }
+
+    /// True when this writer's parameters match the stream's
+    /// (so TX data can keep appending to the same file).
+    pub fn matches_params(&self, channels: u16, rate_hz: u32, bits: u16, format_tag: u16) -> bool {
+        self.channels == channels
+            && self.rate_hz == rate_hz
+            && self.bits == bits
+            && self.format_tag == format_tag
+    }
+
+    /// Append samples and patch the header sizes. A write
+    /// failure returns the error; the caller counts the
+    /// message as dropped.
+    pub fn append(&mut self, data: &[u8]) -> std::io::Result<()> {
+        use std::io::{Seek, SeekFrom, Write};
+        self.file.seek(SeekFrom::Start(44 + self.data_len))?;
+        self.file.write_all(data)?;
+        self.data_len += data.len() as u64;
+        self.patch_header()
+    }
+
+    /// Rewrite the header with the current data length and
+    /// leave the cursor at the end of the data.
+    pub fn patch_header(&mut self) -> std::io::Result<()> {
+        use std::io::{Seek, SeekFrom, Write};
+        self.file.seek(SeekFrom::Start(0))?;
+        self.file.write_all(&wav_header(
+            self.channels,
+            self.rate_hz,
+            self.bits,
+            self.format_tag,
+            self.data_len,
+        ))?;
+        self.file.seek(SeekFrom::Start(44 + self.data_len))?;
+        Ok(())
+    }
+
+    /// Finalize the file (patch sizes, flush). Best-effort:
+    /// errors are ignored — the file is already valid from
+    /// the last append's patch.
+    pub fn finalize(&mut self) {
+        use std::io::Write;
+        let _ = self.patch_header();
+        let _ = self.file.flush();
+    }
+}
+
+/// Host-side state of the virtio-snd device.
+///
+/// Topology (fixed): 1 jack (output, connected), 1 PCM
+/// stream (id 0, output), 1 channel map (output, FL/FR).
+/// The stream advertises 1-2 channels, the integer/float
+/// formats in [`snd_format_bytes`] and rates 8 kHz .. 192 kHz;
+/// no device feature bits are offered (no VIRTIO_SND_F_CTLS,
+/// so `controls` in config is 0).
+///
+/// Queues: control 0, event 1, tx 2, rx 3. RX is never
+/// completed: no input stream exists, so a guest never has
+/// capture buffers to fill — a capture backend is owed, not
+/// stubbed silently.
+///
+/// `wav` is the open WAV file when the backend is
+/// `Wav(path)` and at least one TX buffer has been consumed
+/// (created lazily, so probing the device creates no file).
+/// The backend, the writer and the counters survive a device
+/// reset (host-side config, like the net MAC/backend); the
+/// streams do not (see `reset_streams`).
+pub struct VirtioSndState {
+    pub backend: SoundBackend,
+    pub wav: Option<WavWriter>,
+    pub streams: Vec<SndStream>,
+    /// Pending events (code, data) for the event queue, in
+    /// order: period-elapsed notifications from TX drains.
+    pub pending_events: VecDeque<(u32, u32)>,
+    /// TX messages consumed (all time).
+    pub tx_messages: u64,
+    /// PCM bytes consumed (all time).
+    pub tx_bytes: u64,
+    /// Whole frames consumed (all time).
+    pub tx_frames: u64,
+    /// TX messages rejected because the stream was not
+    /// started (completed with S_IO_ERR, not consumed).
+    pub tx_dropped: u64,
+    /// Events delivered on the event queue (all time).
+    pub events_sent: u64,
+}
+
+impl Default for VirtioSndState {
+    fn default() -> Self {
+        Self {
+            backend: SoundBackend::Sink,
+            wav: None,
+            streams: vec![SndStream::default()],
+            pending_events: VecDeque::new(),
+            tx_messages: 0,
+            tx_bytes: 0,
+            tx_frames: 0,
+            tx_dropped: 0,
+            events_sent: 0,
+        }
+    }
+}
+
+impl VirtioSndState {
+    /// `virtio_snd_config` (16 bytes, current QEMU layout):
+    /// jacks u32 at 0, streams u32 at 4, chmaps u32 at 8,
+    /// controls u32 at 12 (0: no VIRTIO_SND_F_CTLS).
+    pub fn read_config(&self, offset: u64) -> u32 {
+        let mut cfg = [0u8; 16];
+        cfg[0..4].copy_from_slice(&1u32.to_le_bytes()); // 1 jack
+        cfg[4..8].copy_from_slice(&(self.streams.len() as u32).to_le_bytes());
+        cfg[8..12].copy_from_slice(&1u32.to_le_bytes()); // 1 chmap
+        cfg[12..16].copy_from_slice(&0u32.to_le_bytes()); // 0 controls
+        let off = offset as usize;
+        if off >= cfg.len() {
+            return 0;
+        }
+        let mut word = [0u8; 4];
+        let n = (cfg.len() - off).min(4);
+        word[..n].copy_from_slice(&cfg[off..off + n]);
+        u32::from_le_bytes(word)
+    }
+
+    /// Switch the backend. Leaving a WAV backend finalizes
+    /// (flushes) the open file; the counters keep counting.
+    pub fn set_backend(&mut self, backend: SoundBackend) {
+        if self.backend != backend {
+            if let Some(w) = &mut self.wav {
+                w.finalize();
+            }
+            self.wav = None;
+            self.backend = backend;
+        }
+    }
+
+    /// Device-reset stream handling: every stream returns to
+    /// Idle with its parameters cleared (the driver must
+    /// SET_PARAMS again), pending events are dropped, and an
+    /// open WAV file is finalized (its header is already
+    /// valid from the last append). Backend, writer and
+    /// counters survive.
+    pub fn reset_streams(&mut self) {
+        if let Some(w) = &mut self.wav {
+            w.finalize();
+        }
+        for s in &mut self.streams {
+            *s = SndStream::default();
+        }
+        self.pending_events.clear();
+    }
+
+    /// Release stream `id`: finalize the WAV file (if open)
+    /// and return the stream to Idle. Called by R_PCM_RELEASE.
+    fn release_stream(&mut self, id: usize) {
+        if let Some(w) = &mut self.wav {
+            w.finalize();
+        }
+        if let Some(s) = self.streams.get_mut(id) {
+            *s = SndStream::default();
+        }
+    }
+}
+
+/// Drain the virtio-snd queues: control (0), then TX (2),
+/// then event (1) — period events are generated by the TX
+/// drain, so the event queue is drained after it. RX (3) is
+/// never drained: no input stream is advertised, so a guest
+/// never posts capture buffers. The split borrows below are
+/// disjoint fields of one `VirtioMmio` (queues / snd /
+/// interrupt_status), so no take-out dance is needed.
+pub fn process_snd_queues(ram: &Ram, mmio: &mut VirtioMmio) {
+    if mmio.snd.is_none() {
+        return;
+    }
+    let queues = &mut mmio.queues;
+    let snd = mmio.snd.as_mut().unwrap();
+    let interrupt_status = &mut mmio.interrupt_status;
+    process_snd_control_queue(ram, queues, snd, interrupt_status);
+    process_snd_tx_queue(ram, queues, snd, interrupt_status);
+    process_snd_event_queue(ram, queues, snd, interrupt_status);
+}
+
+fn snd_queue_ready(queues: &[VirtQueue], q: usize) -> bool {
+    queues.len() > q
+        && queues[q].ready
+        && queues[q].desc_addr != 0
+        && queues[q].avail_addr != 0
+        && queues[q].used_addr != 0
+}
+
+/// Concatenate one side of a descriptor chain (readable or
+/// writable buffers, in chain order) into guest-RAM bytes.
+fn snd_chain_bytes(ram: &Ram, chain: &[(u64, u32, bool)], writable: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (addr, len, w) in chain {
+        if *w != writable {
+            continue;
+        }
+        if let Some(b) = ram.read_slice(*addr, *len as usize) {
+            out.extend_from_slice(&b);
+        }
+    }
+    out
+}
+
+/// Write `data` into the writable buffers of a chain, in
+/// order. Returns the bytes actually written.
+fn snd_write_chain(ram: &Ram, chain: &[(u64, u32, bool)], data: &[u8]) -> usize {
+    let mut pos = 0;
+    for (addr, len, w) in chain {
+        if !*w || pos >= data.len() {
+            continue;
+        }
+        let n = (*len as usize).min(data.len() - pos);
+        if !ram.write_slice(*addr, &data[pos..pos + n]) {
+            break;
+        }
+        pos += n;
+    }
+    pos
+}
+
+/// Process the virtio-snd control queue (queue 0): one
+/// request per chain — a readable request buffer and a
+/// writable response buffer. The response is the 4-byte
+/// status header (`VIRTIO_SND_S_*`) plus the request's
+/// payload. A response that does not fit the guest's buffer
+/// degrades to the status header alone with S_IO_ERR; a
+/// request too short to hold a code completes with used
+/// length 0.
+fn process_snd_control_queue(
+    ram: &Ram,
+    queues: &mut [VirtQueue],
+    snd: &mut VirtioSndState,
+    interrupt_status: &mut u32,
+) {
+    let q = VIRTIO_SND_VQ_CONTROL;
+    if !snd_queue_ready(queues, q) {
+        return;
+    }
+    let avail_idx = match queues[q].avail_idx(ram) {
+        Some(i) => i,
+        None => return,
+    };
+    while queues[q].last_avail_idx != avail_idx {
+        let head = match queues[q].avail_head(ram, queues[q].last_avail_idx) {
+            Some(h) => h,
+            None => break,
+        };
+        let chain = match read_chain(ram, queues[q].desc_addr, head) {
+            Some(c) => c,
+            None => break,
+        };
+        let req = snd_chain_bytes(ram, &chain, false);
+        let mut used = 0u32;
+        if req.len() >= 4 {
+            let (status, payload) = handle_snd_control(snd, &req);
+            let mut resp = status.to_le_bytes().to_vec();
+            resp.extend_from_slice(&payload);
+            let capacity: u32 = chain
+                .iter()
+                .filter(|(_, _, w)| *w)
+                .map(|(_, l, _)| *l)
+                .sum();
+            if resp.len() as u32 <= capacity {
+                used = snd_write_chain(ram, &chain, &resp) as u32;
+            } else if capacity >= 4 {
+                used = snd_write_chain(ram, &chain, &VIRTIO_SND_S_IO_ERR.to_le_bytes()) as u32;
+            }
+        }
+        queues[q].push_used(ram, head as u32, used);
+        queues[q].last_avail_idx = queues[q].last_avail_idx.wrapping_add(1);
+        *interrupt_status |= 1;
+        let avail_idx = match queues[q].avail_idx(ram) {
+            Some(i) => i,
+            None => break,
+        };
+        if queues[q].last_avail_idx == avail_idx {
+            break;
+        }
+    }
+}
+
+/// One virtio-snd jack info item (24 bytes): hda_fn_nid,
+/// features, hda_reg_defconf, hda_reg_caps, connected,
+/// padding. The single jack is output, connected, with no
+/// remap feature.
+fn snd_jack_info_bytes() -> [u8; 24] {
+    let mut b = [0u8; 24];
+    b[4..8].copy_from_slice(&0u32.to_le_bytes()); // features: none
+    b[8..12].copy_from_slice(&0u32.to_le_bytes()); // hda_reg_defconf
+    b[12..16].copy_from_slice(&0u32.to_le_bytes()); // hda_reg_caps
+    b[16] = 1; // connected
+    b
+}
+
+/// One virtio-snd PCM info item (32 bytes) for stream 0:
+/// hda_fn_nid, features (0), formats bitmap, rates bitmap,
+/// direction OUTPUT, channels 1..=2, padding.
+fn snd_pcm_info_bytes() -> [u8; 32] {
+    let mut b = [0u8; 32];
+    b[4..8].copy_from_slice(&0u32.to_le_bytes()); // features: none
+    let formats: u64 = (1u64 << VIRTIO_SND_PCM_FMT_S8)
+        | (1u64 << VIRTIO_SND_PCM_FMT_U8)
+        | (1u64 << VIRTIO_SND_PCM_FMT_S16)
+        | (1u64 << VIRTIO_SND_PCM_FMT_U16)
+        | (1u64 << VIRTIO_SND_PCM_FMT_S24_3)
+        | (1u64 << VIRTIO_SND_PCM_FMT_U24_3)
+        | (1u64 << VIRTIO_SND_PCM_FMT_S32)
+        | (1u64 << VIRTIO_SND_PCM_FMT_U32)
+        | (1u64 << VIRTIO_SND_PCM_FMT_FLOAT);
+    b[8..16].copy_from_slice(&formats.to_le_bytes());
+    let rates: u64 = 0x1ffe; // 8000 ..= 192000 (rate codes 1..=12)
+    b[16..24].copy_from_slice(&rates.to_le_bytes());
+    b[24] = VIRTIO_SND_D_OUTPUT;
+    b[25] = 1; // channels_min
+    b[26] = 2; // channels_max
+    b
+}
+
+/// One virtio-snd channel-map info item (24 bytes): hda_fn_nid,
+/// direction OUTPUT, channels 2, positions FL/FR then NA.
+fn snd_chmap_info_bytes() -> [u8; 24] {
+    let mut b = [0u8; 24];
+    b[4] = VIRTIO_SND_D_OUTPUT;
+    b[5] = 2; // channels
+    b[6] = VIRTIO_SND_CHMAP_FL;
+    b[7] = VIRTIO_SND_CHMAP_FR;
+    for p in b[8..24].iter_mut() {
+        *p = VIRTIO_SND_CHMAP_NA;
+    }
+    b
+}
+
+fn snd_le32(req: &[u8], off: usize) -> Option<u32> {
+    req.get(off..off + 4)
+        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+}
+
+/// Handle one control request. Returns (status, payload)
+/// — the payload without the 4-byte status header the
+/// caller prepends. The request layouts follow
+/// virtio_snd.h: `virtio_snd_hdr` is just `code` u32; info
+/// queries are `virtio_snd_query_info` (code, start_id,
+/// count, size); PCM commands are `virtio_snd_pcm_hdr`
+/// (code, stream_id); SET_PARAMS adds buffer/period bytes,
+/// features, then channels/format/rate as u8.
+fn handle_snd_control(snd: &mut VirtioSndState, req: &[u8]) -> (u32, Vec<u8>) {
+    let code = snd_le32(req, 0).unwrap_or(0);
+    match code {
+        VIRTIO_SND_R_JACK_INFO => {
+            if req.len() < 16 {
+                return (VIRTIO_SND_S_BAD_MSG, Vec::new());
+            }
+            let start_id = snd_le32(req, 4).unwrap();
+            let count = snd_le32(req, 8).unwrap();
+            let size = snd_le32(req, 12).unwrap();
+            if size < 24 || start_id >= 1 {
+                return (VIRTIO_SND_S_BAD_MSG, Vec::new());
+            }
+            let n = (count as usize).min(1 - start_id as usize);
+            let mut payload = Vec::with_capacity(n * 24);
+            for _ in 0..n {
+                payload.extend_from_slice(&snd_jack_info_bytes());
+            }
+            (VIRTIO_SND_S_OK, payload)
+        }
+        VIRTIO_SND_R_JACK_REMAP => {
+            // The jack is fixed (no VIRTIO_SND_JACK_F_REMAP in
+            // its features): there is nothing to remap.
+            if req.len() < 16 {
+                return (VIRTIO_SND_S_BAD_MSG, Vec::new());
+            }
+            if snd_le32(req, 4).unwrap() >= 1 {
+                return (VIRTIO_SND_S_BAD_MSG, Vec::new());
+            }
+            (VIRTIO_SND_S_NOT_SUPP, Vec::new())
+        }
+        VIRTIO_SND_R_PCM_INFO => {
+            if req.len() < 16 {
+                return (VIRTIO_SND_S_BAD_MSG, Vec::new());
+            }
+            let start_id = snd_le32(req, 4).unwrap() as usize;
+            let count = snd_le32(req, 8).unwrap() as usize;
+            let size = snd_le32(req, 12).unwrap();
+            if size < 32 || start_id >= snd.streams.len() {
+                return (VIRTIO_SND_S_BAD_MSG, Vec::new());
+            }
+            let n = count.min(snd.streams.len() - start_id);
+            let mut payload = Vec::with_capacity(n * 32);
+            for _ in 0..n {
+                payload.extend_from_slice(&snd_pcm_info_bytes());
+            }
+            (VIRTIO_SND_S_OK, payload)
+        }
+        VIRTIO_SND_R_PCM_SET_PARAMS => {
+            if req.len() < 24 {
+                return (VIRTIO_SND_S_BAD_MSG, Vec::new());
+            }
+            let stream_id = snd_le32(req, 4).unwrap() as usize;
+            if stream_id >= snd.streams.len() {
+                return (VIRTIO_SND_S_BAD_MSG, Vec::new());
+            }
+            let buffer_bytes = snd_le32(req, 8).unwrap();
+            let period_bytes = snd_le32(req, 12).unwrap();
+            // features at 16: accepted and ignored — this
+            // device offers no feature bits, and an old guest
+            // may still set the INTERLEAVED bit.
+            let channels = req[20];
+            let format = req[21];
+            let rate = req[22];
+            if buffer_bytes == 0 || period_bytes == 0 || period_bytes > buffer_bytes {
+                return (VIRTIO_SND_S_BAD_MSG, Vec::new());
+            }
+            if snd_format_bytes(format).is_none() || snd_rate_hz(rate).is_none() {
+                return (VIRTIO_SND_S_NOT_SUPP, Vec::new());
+            }
+            if channels == 0 || channels > 2 {
+                return (VIRTIO_SND_S_NOT_SUPP, Vec::new());
+            }
+            let stream = &mut snd.streams[stream_id];
+            if stream.state == SndStreamState::Started {
+                // Re-parameterising a running stream would
+                // change the frame size under live TX data.
+                return (VIRTIO_SND_S_BAD_MSG, Vec::new());
+            }
+            stream.format = format;
+            stream.rate = rate;
+            stream.channels = channels;
+            stream.buffer_bytes = buffer_bytes;
+            stream.period_bytes = period_bytes;
+            stream.bytes_consumed = 0;
+            stream.frames_consumed = 0;
+            stream.bytes_since_period_event = 0;
+            stream.state = SndStreamState::ParamsSet;
+            (VIRTIO_SND_S_OK, Vec::new())
+        }
+        VIRTIO_SND_R_PCM_PREPARE => {
+            if req.len() < 8 {
+                return (VIRTIO_SND_S_BAD_MSG, Vec::new());
+            }
+            let stream_id = snd_le32(req, 4).unwrap() as usize;
+            if stream_id >= snd.streams.len() {
+                return (VIRTIO_SND_S_BAD_MSG, Vec::new());
+            }
+            let stream = &mut snd.streams[stream_id];
+            match stream.state {
+                SndStreamState::ParamsSet | SndStreamState::Prepared => {
+                    stream.bytes_consumed = 0;
+                    stream.frames_consumed = 0;
+                    stream.bytes_since_period_event = 0;
+                    stream.state = SndStreamState::Prepared;
+                    (VIRTIO_SND_S_OK, Vec::new())
+                }
+                _ => (VIRTIO_SND_S_BAD_MSG, Vec::new()),
+            }
+        }
+        VIRTIO_SND_R_PCM_RELEASE => {
+            if req.len() < 8 {
+                return (VIRTIO_SND_S_BAD_MSG, Vec::new());
+            }
+            let stream_id = snd_le32(req, 4).unwrap() as usize;
+            if stream_id >= snd.streams.len() {
+                return (VIRTIO_SND_S_BAD_MSG, Vec::new());
+            }
+            snd.release_stream(stream_id);
+            (VIRTIO_SND_S_OK, Vec::new())
+        }
+        VIRTIO_SND_R_PCM_START => {
+            if req.len() < 8 {
+                return (VIRTIO_SND_S_BAD_MSG, Vec::new());
+            }
+            let stream_id = snd_le32(req, 4).unwrap() as usize;
+            if stream_id >= snd.streams.len() {
+                return (VIRTIO_SND_S_BAD_MSG, Vec::new());
+            }
+            let stream = &mut snd.streams[stream_id];
+            if stream.state == SndStreamState::Prepared {
+                stream.state = SndStreamState::Started;
+                (VIRTIO_SND_S_OK, Vec::new())
+            } else {
+                (VIRTIO_SND_S_BAD_MSG, Vec::new())
+            }
+        }
+        VIRTIO_SND_R_PCM_STOP => {
+            if req.len() < 8 {
+                return (VIRTIO_SND_S_BAD_MSG, Vec::new());
+            }
+            let stream_id = snd_le32(req, 4).unwrap() as usize;
+            if stream_id >= snd.streams.len() {
+                return (VIRTIO_SND_S_BAD_MSG, Vec::new());
+            }
+            let stream = &mut snd.streams[stream_id];
+            if stream.state == SndStreamState::Started {
+                stream.state = SndStreamState::Prepared;
+                (VIRTIO_SND_S_OK, Vec::new())
+            } else {
+                (VIRTIO_SND_S_BAD_MSG, Vec::new())
+            }
+        }
+        VIRTIO_SND_R_CHMAP_INFO => {
+            if req.len() < 16 {
+                return (VIRTIO_SND_S_BAD_MSG, Vec::new());
+            }
+            let start_id = snd_le32(req, 4).unwrap();
+            let count = snd_le32(req, 8).unwrap();
+            let size = snd_le32(req, 12).unwrap();
+            if size < 24 || start_id >= 1 {
+                return (VIRTIO_SND_S_BAD_MSG, Vec::new());
+            }
+            let n = (count as usize).min(1 - start_id as usize);
+            let mut payload = Vec::with_capacity(n * 24);
+            for _ in 0..n {
+                payload.extend_from_slice(&snd_chmap_info_bytes());
+            }
+            (VIRTIO_SND_S_OK, payload)
+        }
+        // Control elements (0x0300+): not offered
+        // (VIRTIO_SND_F_CTLS is clear, controls = 0).
+        // Anything else: unknown request.
+        _ => (VIRTIO_SND_S_NOT_SUPP, Vec::new()),
+    }
+}
+
+/// Process the virtio-snd TX queue (queue 2, PCM out): each
+/// chain is a `virtio_snd_pcm_xfer` (stream_id u32) followed
+/// by readable PCM data buffers and one writable
+/// `virtio_snd_pcm_status` buffer. Only a Started stream
+/// consumes data — anything else completes with S_IO_ERR
+/// and is counted in `tx_dropped`. Consumed data is whole
+/// frames only (a trailing partial frame is dropped with
+/// the message, not carried over); it goes to the backend
+/// (Sink counts it, Wav appends it). The used length is 8
+/// (the status bytes written). Each period boundary crossed
+/// enqueues a PERIOD_ELAPSED event for the event queue.
+fn process_snd_tx_queue(
+    ram: &Ram,
+    queues: &mut [VirtQueue],
+    snd: &mut VirtioSndState,
+    interrupt_status: &mut u32,
+) {
+    let q = VIRTIO_SND_VQ_TX;
+    if !snd_queue_ready(queues, q) {
+        return;
+    }
+    let avail_idx = match queues[q].avail_idx(ram) {
+        Some(i) => i,
+        None => return,
+    };
+    while queues[q].last_avail_idx != avail_idx {
+        let head = match queues[q].avail_head(ram, queues[q].last_avail_idx) {
+            Some(h) => h,
+            None => break,
+        };
+        let chain = match read_chain(ram, queues[q].desc_addr, head) {
+            Some(c) => c,
+            None => break,
+        };
+        let bytes = snd_chain_bytes(ram, &chain, false);
+        let mut status = VIRTIO_SND_S_IO_ERR;
+        let mut used = 0u32;
+        if bytes.len() >= 4 {
+            let stream_id = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+            let data = &bytes[4..];
+            let sid = stream_id as usize;
+            if sid >= snd.streams.len() {
+                status = VIRTIO_SND_S_BAD_MSG;
+                snd.tx_dropped += 1;
+            } else if snd.streams[sid].state != SndStreamState::Started {
+                status = VIRTIO_SND_S_IO_ERR;
+                snd.tx_dropped += 1;
+            } else {
+                let (channels, format, rate, period_bytes) = {
+                    let s = &snd.streams[sid];
+                    (s.channels, s.format, s.rate, s.period_bytes)
+                };
+                let frame_bytes = channels as usize * snd_format_bytes(format).unwrap_or(2);
+                let whole = data.len() / frame_bytes * frame_bytes;
+                let frames = whole / frame_bytes;
+                let backend = snd.backend.clone();
+                let mut ok = true;
+                if let SoundBackend::Wav(path) = backend {
+                    let bits = snd_format_bits(format).unwrap_or(16);
+                    let rate_hz = snd_rate_hz(rate).unwrap_or(48000);
+                    let tag = snd_format_wav_tag(format);
+                    let need_new = match &snd.wav {
+                        None => true,
+                        Some(w) => !w.matches_params(channels as u16, rate_hz, bits, tag),
+                    };
+                    if need_new {
+                        match WavWriter::create(&path, channels as u16, rate_hz, bits, tag) {
+                            Ok(w) => snd.wav = Some(w),
+                            Err(_) => ok = false,
+                        }
+                    }
+                    if ok {
+                        if let Some(w) = &mut snd.wav {
+                            if w.append(&data[..whole]).is_err() {
+                                ok = false;
+                            }
+                        }
+                    }
+                }
+                if ok {
+                    let stream = &mut snd.streams[sid];
+                    stream.bytes_consumed += whole as u64;
+                    stream.frames_consumed += frames as u64;
+                    stream.bytes_since_period_event += whole as u64;
+                    snd.tx_messages += 1;
+                    snd.tx_bytes += whole as u64;
+                    snd.tx_frames += frames as u64;
+                    while period_bytes > 0 && stream.bytes_since_period_event >= period_bytes as u64
+                    {
+                        stream.bytes_since_period_event -= period_bytes as u64;
+                        snd.pending_events
+                            .push_back((VIRTIO_SND_EVT_PCM_PERIOD_ELAPSED, stream_id));
+                    }
+                    status = VIRTIO_SND_S_OK;
+                } else {
+                    snd.tx_dropped += 1;
+                }
+            }
+        }
+        // Write the status into the first writable buffer
+        // that fits it (8 bytes: status + latency 0). The
+        // guest always posts one; if it did not, the used
+        // length stays 0 and the message is still consumed.
+        if let Some((addr, _, _)) = chain.iter().find(|(_, l, w)| *w && *l >= 8).copied() {
+            let mut st = [0u8; 8];
+            st[0..4].copy_from_slice(&status.to_le_bytes());
+            if ram.write_slice(addr, &st) {
+                used = 8;
+            }
+        }
+        queues[q].push_used(ram, head as u32, used);
+        queues[q].last_avail_idx = queues[q].last_avail_idx.wrapping_add(1);
+        *interrupt_status |= 1;
+        let avail_idx = match queues[q].avail_idx(ram) {
+            Some(i) => i,
+            None => break,
+        };
+        if queues[q].last_avail_idx == avail_idx {
+            break;
+        }
+    }
+}
+
+/// Process the virtio-snd event queue (queue 1): deliver
+/// each pending event (`virtio_snd_event`: code u32, data
+/// u32, 8 bytes) into a posted writable buffer. Events are
+/// only generated by TX period crossings (the jack never
+/// changes state), so this usually finds nothing to do.
+fn process_snd_event_queue(
+    ram: &Ram,
+    queues: &mut [VirtQueue],
+    snd: &mut VirtioSndState,
+    interrupt_status: &mut u32,
+) {
+    let q = VIRTIO_SND_VQ_EVENT;
+    if !snd_queue_ready(queues, q) {
+        return;
+    }
+    let avail_idx = match queues[q].avail_idx(ram) {
+        Some(i) => i,
+        None => return,
+    };
+    while queues[q].last_avail_idx != avail_idx && !snd.pending_events.is_empty() {
+        let head = match queues[q].avail_head(ram, queues[q].last_avail_idx) {
+            Some(h) => h,
+            None => break,
+        };
+        let chain = match read_chain(ram, queues[q].desc_addr, head) {
+            Some(c) => c,
+            None => break,
+        };
+        let Some((addr, _, _)) = chain.iter().find(|(_, l, w)| *w && *l >= 8).copied() else {
+            break;
+        };
+        let (code, data) = snd.pending_events.pop_front().unwrap();
+        let mut ev = [0u8; 8];
+        ev[0..4].copy_from_slice(&code.to_le_bytes());
+        ev[4..8].copy_from_slice(&data.to_le_bytes());
+        if !ram.write_slice(addr, &ev) {
+            break;
+        }
+        snd.events_sent += 1;
+        queues[q].push_used(ram, head as u32, 8);
+        queues[q].last_avail_idx = queues[q].last_avail_idx.wrapping_add(1);
+        *interrupt_status |= 1;
+        let avail_idx = match queues[q].avail_idx(ram) {
+            Some(i) => i,
+            None => break,
+        };
+        if queues[q].last_avail_idx == avail_idx {
+            break;
+        }
     }
 }
 
@@ -2764,5 +3861,491 @@ mod tests {
         process_rng_queue(&h.ram, &mut h.mmio);
         assert_eq!(h.used_entry(0), (0, 32));
         assert_ne!(h.mmio.interrupt_status & 1, 0);
+    }
+
+    // -- virtio-snd (Stage 4) --------------------
+
+    /// Sound harness queue rings, kept clear of the queue-0
+    /// rings and the BUF buffers (RAM is 64 KiB here).
+    const SND_EV_DESC: u64 = crate::RAM_BASE + 0xa000;
+    const SND_EV_AVAIL: u64 = crate::RAM_BASE + 0xb000;
+    const SND_EV_USED: u64 = crate::RAM_BASE + 0xc000;
+    const SND_TX_DESC: u64 = crate::RAM_BASE + 0xd000;
+    const SND_TX_AVAIL: u64 = crate::RAM_BASE + 0xe000;
+    const SND_TX_USED: u64 = crate::RAM_BASE + 0xf000;
+
+    /// Build a `virtio_snd_query_info` request (code,
+    /// start_id, count, size).
+    fn snd_query(code: u32, start_id: u32, count: u32, size: u32) -> Vec<u8> {
+        let mut b = Vec::with_capacity(16);
+        b.extend_from_slice(&code.to_le_bytes());
+        b.extend_from_slice(&start_id.to_le_bytes());
+        b.extend_from_slice(&count.to_le_bytes());
+        b.extend_from_slice(&size.to_le_bytes());
+        b
+    }
+
+    /// Build a `virtio_snd_pcm_hdr` request (code, stream_id).
+    fn snd_pcm_cmd(code: u32, stream_id: u32) -> Vec<u8> {
+        let mut b = Vec::with_capacity(8);
+        b.extend_from_slice(&code.to_le_bytes());
+        b.extend_from_slice(&stream_id.to_le_bytes());
+        b
+    }
+
+    /// Build a `virtio_snd_pcm_set_params` request (24 bytes).
+    fn snd_set_params(
+        stream_id: u32,
+        buffer_bytes: u32,
+        period_bytes: u32,
+        channels: u8,
+        format: u8,
+        rate: u8,
+    ) -> Vec<u8> {
+        let mut b = snd_pcm_cmd(VIRTIO_SND_R_PCM_SET_PARAMS, stream_id);
+        b.extend_from_slice(&buffer_bytes.to_le_bytes());
+        b.extend_from_slice(&period_bytes.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes()); // features
+        b.push(channels);
+        b.push(format);
+        b.push(rate);
+        b.push(0); // padding
+        b
+    }
+
+    /// Submit a control request on queue 0 (desc 0 = request,
+    /// desc 1 = response) and drain the sound queues.
+    /// Returns (response address, used-ring slot).
+    fn snd_ctrl(h: &mut QueueHarness, req: &[u8], resp_len: u32) -> (u64, usize) {
+        let slot = h.avail_next as usize;
+        let req_addr = BUF;
+        let resp_addr = BUF + 0x1000;
+        h.poke(req_addr, req);
+        h.set_desc(0, req_addr, req.len() as u32, VIRTQ_DESC_F_NEXT, 1);
+        h.set_desc(1, resp_addr, resp_len, VIRTQ_DESC_F_WRITE, 0);
+        h.submit(0);
+        process_snd_queues(&h.ram, &mut h.mmio);
+        (resp_addr, slot)
+    }
+
+    /// The status code of a control response.
+    fn snd_status(h: &QueueHarness, resp: u64) -> u32 {
+        u32::from_le_bytes(h.peek(resp, 4).try_into().unwrap())
+    }
+
+    /// Drive stream 0 to Started (S16, 48 kHz, stereo,
+    /// buffer 4096, period 1024), asserting S_OK at each step.
+    fn snd_start_stream(h: &mut QueueHarness) {
+        let (resp, _) = snd_ctrl(
+            h,
+            &snd_set_params(0, 4096, 1024, 2, VIRTIO_SND_PCM_FMT_S16, 7),
+            4,
+        );
+        assert_eq!(snd_status(h, resp), VIRTIO_SND_S_OK);
+        let (resp, _) = snd_ctrl(h, &snd_pcm_cmd(VIRTIO_SND_R_PCM_PREPARE, 0), 4);
+        assert_eq!(snd_status(h, resp), VIRTIO_SND_S_OK);
+        let (resp, _) = snd_ctrl(h, &snd_pcm_cmd(VIRTIO_SND_R_PCM_START, 0), 4);
+        assert_eq!(snd_status(h, resp), VIRTIO_SND_S_OK);
+        assert_eq!(
+            h.mmio.snd.as_ref().unwrap().streams[0].state,
+            SndStreamState::Started
+        );
+    }
+
+    #[test]
+    fn snd_device_identifies_and_reports_config() {
+        let mut snd = VirtioMmio::new(VirtioDeviceKind::Sound);
+        assert_eq!(snd.read(0x008), 25);
+        // Legacy: no device features.
+        snd.write(0x014, 0);
+        assert_eq!(snd.read(0x010), 0);
+        // Modern: VERSION_1 in the high bank.
+        let mut modern = VirtioMmio::new_modern(VirtioDeviceKind::Sound);
+        assert_eq!(modern.read(0x004), VIRTIO_VERSION_MODERN);
+        modern.write(0x014, 1);
+        assert_eq!(modern.read(0x010), 1);
+        modern.write(0x014, 0);
+        assert_eq!(modern.read(0x010), 0);
+        // Four queues, not two.
+        assert_eq!(modern.queues.len(), 4);
+        // Config: 1 jack, 1 stream, 1 chmap, 0 controls.
+        assert_eq!(snd.read(0x100), 1);
+        assert_eq!(snd.read(0x104), 1);
+        assert_eq!(snd.read(0x108), 1);
+        assert_eq!(snd.read(0x10c), 0);
+        // Config is read-only.
+        snd.write(0x100, 0xdead_beef);
+        assert_eq!(snd.read(0x100), 1);
+    }
+
+    #[test]
+    fn snd_control_info_queries() {
+        let mut h = QueueHarness::new(VirtioDeviceKind::Sound);
+        // JACK_INFO: 4-byte status + one 24-byte item.
+        let (resp, slot) = snd_ctrl(&mut h, &snd_query(VIRTIO_SND_R_JACK_INFO, 0, 1, 24), 4 + 24);
+        assert_eq!(snd_status(&h, resp), VIRTIO_SND_S_OK);
+        assert_eq!(h.used_entry(slot), (0, 4 + 24));
+        let item = h.peek(resp + 4, 24);
+        assert_eq!(u32::from_le_bytes(item[0..4].try_into().unwrap()), 0); // hda_fn_nid
+        assert_eq!(u32::from_le_bytes(item[4..8].try_into().unwrap()), 0); // features
+        assert_eq!(item[16], 1); // connected
+                                 // PCM_INFO: 4-byte status + one 32-byte item.
+        let (resp, slot) = snd_ctrl(&mut h, &snd_query(VIRTIO_SND_R_PCM_INFO, 0, 1, 32), 4 + 32);
+        assert_eq!(snd_status(&h, resp), VIRTIO_SND_S_OK);
+        assert_eq!(h.used_entry(slot), (0, 4 + 32));
+        let item = h.peek(resp + 4, 32);
+        let formats = u64::from_le_bytes(item[8..16].try_into().unwrap());
+        assert_ne!(formats & (1 << VIRTIO_SND_PCM_FMT_S16), 0);
+        assert_ne!(formats & (1 << VIRTIO_SND_PCM_FMT_FLOAT), 0);
+        let rates = u64::from_le_bytes(item[16..24].try_into().unwrap());
+        assert_ne!(rates & (1 << 7), 0); // 48000
+        assert_eq!(item[24], VIRTIO_SND_D_OUTPUT);
+        assert_eq!(item[25], 1); // channels_min
+        assert_eq!(item[26], 2); // channels_max
+                                 // CHMAP_INFO: 4-byte status + one 24-byte item.
+        let (resp, slot) = snd_ctrl(
+            &mut h,
+            &snd_query(VIRTIO_SND_R_CHMAP_INFO, 0, 1, 24),
+            4 + 24,
+        );
+        assert_eq!(snd_status(&h, resp), VIRTIO_SND_S_OK);
+        assert_eq!(h.used_entry(slot), (0, 4 + 24));
+        let item = h.peek(resp + 4, 24);
+        assert_eq!(item[4], VIRTIO_SND_D_OUTPUT);
+        assert_eq!(item[5], 2); // channels
+        assert_eq!(item[6], VIRTIO_SND_CHMAP_FL);
+        assert_eq!(item[7], VIRTIO_SND_CHMAP_FR);
+        assert_eq!(item[8], VIRTIO_SND_CHMAP_NA);
+        // A start_id past the end is a bad message.
+        let (resp, _) = snd_ctrl(&mut h, &snd_query(VIRTIO_SND_R_PCM_INFO, 1, 1, 32), 4);
+        assert_eq!(snd_status(&h, resp), VIRTIO_SND_S_BAD_MSG);
+        // An undersized item size is a bad message.
+        let (resp, _) = snd_ctrl(&mut h, &snd_query(VIRTIO_SND_R_PCM_INFO, 0, 1, 16), 4);
+        assert_eq!(snd_status(&h, resp), VIRTIO_SND_S_BAD_MSG);
+        // JACK_REMAP is stubbed: the jack is fixed.
+        let mut remap = snd_pcm_cmd(VIRTIO_SND_R_JACK_REMAP, 0);
+        remap.extend_from_slice(&0u32.to_le_bytes());
+        remap.extend_from_slice(&0u32.to_le_bytes());
+        let (resp, _) = snd_ctrl(&mut h, &remap, 4);
+        assert_eq!(snd_status(&h, resp), VIRTIO_SND_S_NOT_SUPP);
+        // Control elements are not offered (controls = 0).
+        let (resp, _) = snd_ctrl(&mut h, &snd_query(VIRTIO_SND_R_CTL_INFO, 0, 1, 32), 4);
+        assert_eq!(snd_status(&h, resp), VIRTIO_SND_S_NOT_SUPP);
+        // An unknown code is not supported, not a bad message.
+        let (resp, _) = snd_ctrl(&mut h, &snd_query(0x9999, 0, 0, 0), 4);
+        assert_eq!(snd_status(&h, resp), VIRTIO_SND_S_NOT_SUPP);
+        assert_ne!(h.mmio.interrupt_status & 1, 0);
+    }
+
+    #[test]
+    fn snd_pcm_lifecycle_set_params_prepare_start_stop_release() {
+        let mut h = QueueHarness::new(VirtioDeviceKind::Sound);
+        // START before PREPARE is a bad message.
+        let (resp, _) = snd_ctrl(&mut h, &snd_pcm_cmd(VIRTIO_SND_R_PCM_START, 0), 4);
+        assert_eq!(snd_status(&h, resp), VIRTIO_SND_S_BAD_MSG);
+        // PREPARE before SET_PARAMS is a bad message.
+        let (resp, _) = snd_ctrl(&mut h, &snd_pcm_cmd(VIRTIO_SND_R_PCM_PREPARE, 0), 4);
+        assert_eq!(snd_status(&h, resp), VIRTIO_SND_S_BAD_MSG);
+        // Unsupported format / rate are NOT_SUPP, not BAD_MSG.
+        let (resp, _) = snd_ctrl(&mut h, &snd_set_params(0, 4096, 1024, 2, 0x7f, 7), 4);
+        assert_eq!(snd_status(&h, resp), VIRTIO_SND_S_NOT_SUPP);
+        let (resp, _) = snd_ctrl(
+            &mut h,
+            &snd_set_params(0, 4096, 1024, 2, VIRTIO_SND_PCM_FMT_S16, 0x7f),
+            4,
+        );
+        assert_eq!(snd_status(&h, resp), VIRTIO_SND_S_NOT_SUPP);
+        // 3 channels are not supported (max 2).
+        let (resp, _) = snd_ctrl(
+            &mut h,
+            &snd_set_params(0, 4096, 1024, 3, VIRTIO_SND_PCM_FMT_S16, 7),
+            4,
+        );
+        assert_eq!(snd_status(&h, resp), VIRTIO_SND_S_NOT_SUPP);
+        // period > buffer is a bad message.
+        let (resp, _) = snd_ctrl(
+            &mut h,
+            &snd_set_params(0, 1024, 4096, 2, VIRTIO_SND_PCM_FMT_S16, 7),
+            4,
+        );
+        assert_eq!(snd_status(&h, resp), VIRTIO_SND_S_BAD_MSG);
+        // Unknown stream id is a bad message.
+        let (resp, _) = snd_ctrl(
+            &mut h,
+            &snd_set_params(7, 4096, 1024, 2, VIRTIO_SND_PCM_FMT_S16, 7),
+            4,
+        );
+        assert_eq!(snd_status(&h, resp), VIRTIO_SND_S_BAD_MSG);
+        // The happy path: SET_PARAMS -> PREPARE -> START ->
+        // STOP -> START -> RELEASE.
+        let (resp, _) = snd_ctrl(
+            &mut h,
+            &snd_set_params(0, 4096, 1024, 2, VIRTIO_SND_PCM_FMT_S16, 7),
+            4,
+        );
+        assert_eq!(snd_status(&h, resp), VIRTIO_SND_S_OK);
+        let stream = &h.mmio.snd.as_ref().unwrap().streams[0];
+        assert_eq!(stream.state, SndStreamState::ParamsSet);
+        assert_eq!(stream.buffer_bytes, 4096);
+        assert_eq!(stream.period_bytes, 1024);
+        let (resp, _) = snd_ctrl(&mut h, &snd_pcm_cmd(VIRTIO_SND_R_PCM_PREPARE, 0), 4);
+        assert_eq!(snd_status(&h, resp), VIRTIO_SND_S_OK);
+        assert_eq!(
+            h.mmio.snd.as_ref().unwrap().streams[0].state,
+            SndStreamState::Prepared
+        );
+        let (resp, _) = snd_ctrl(&mut h, &snd_pcm_cmd(VIRTIO_SND_R_PCM_START, 0), 4);
+        assert_eq!(snd_status(&h, resp), VIRTIO_SND_S_OK);
+        assert_eq!(
+            h.mmio.snd.as_ref().unwrap().streams[0].state,
+            SndStreamState::Started
+        );
+        // SET_PARAMS on a running stream is a bad message.
+        let (resp, _) = snd_ctrl(
+            &mut h,
+            &snd_set_params(0, 4096, 1024, 2, VIRTIO_SND_PCM_FMT_S16, 7),
+            4,
+        );
+        assert_eq!(snd_status(&h, resp), VIRTIO_SND_S_BAD_MSG);
+        let (resp, _) = snd_ctrl(&mut h, &snd_pcm_cmd(VIRTIO_SND_R_PCM_STOP, 0), 4);
+        assert_eq!(snd_status(&h, resp), VIRTIO_SND_S_OK);
+        assert_eq!(
+            h.mmio.snd.as_ref().unwrap().streams[0].state,
+            SndStreamState::Prepared
+        );
+        // Restart from Prepared without a second PREPARE.
+        let (resp, _) = snd_ctrl(&mut h, &snd_pcm_cmd(VIRTIO_SND_R_PCM_START, 0), 4);
+        assert_eq!(snd_status(&h, resp), VIRTIO_SND_S_OK);
+        let (resp, _) = snd_ctrl(&mut h, &snd_pcm_cmd(VIRTIO_SND_R_PCM_RELEASE, 0), 4);
+        assert_eq!(snd_status(&h, resp), VIRTIO_SND_S_OK);
+        let stream = &h.mmio.snd.as_ref().unwrap().streams[0];
+        assert_eq!(stream.state, SndStreamState::Idle);
+        assert_eq!(stream.buffer_bytes, 0);
+        // START after RELEASE is a bad message again.
+        let (resp, _) = snd_ctrl(&mut h, &snd_pcm_cmd(VIRTIO_SND_R_PCM_START, 0), 4);
+        assert_eq!(snd_status(&h, resp), VIRTIO_SND_S_BAD_MSG);
+    }
+
+    /// Submit one TX message on queue 2 (desc `head`): xfer
+    /// (stream 0) + `data` bytes + an 8-byte status buffer.
+    /// Returns the status buffer address.
+    fn snd_tx_submit(h: &mut QueueHarness, tx_slot: u16, head: u16, data: &[u8]) -> u64 {
+        let xfer = BUF + 0x3000 + tx_slot as u64 * 0x100;
+        let data_buf = BUF + 0x3100 + tx_slot as u64 * 0x100;
+        let status = BUF + 0x3500 + tx_slot as u64 * 0x100;
+        h.poke(xfer, &0u32.to_le_bytes());
+        h.poke(data_buf, data);
+        h.set_desc_q(SND_TX_DESC, head, xfer, 4, VIRTQ_DESC_F_NEXT, head + 1);
+        h.set_desc_q(
+            SND_TX_DESC,
+            head + 1,
+            data_buf,
+            data.len() as u32,
+            VIRTQ_DESC_F_NEXT,
+            head + 2,
+        );
+        h.set_desc_q(SND_TX_DESC, head + 2, status, 8, VIRTQ_DESC_F_WRITE, 0);
+        h.set_avail_q(SND_TX_AVAIL, tx_slot, head);
+        status
+    }
+
+    #[test]
+    fn snd_tx_consumes_buffers_and_signals_interrupt() {
+        let mut h = QueueHarness::new(VirtioDeviceKind::Sound);
+        h.setup_q(2, SND_TX_DESC, SND_TX_AVAIL, SND_TX_USED);
+        snd_start_stream(&mut h);
+        // 1024 bytes = 256 stereo S16 frames, one period.
+        let data: Vec<u8> = (0..1024).map(|i| (i & 0xff) as u8).collect();
+        let status = snd_tx_submit(&mut h, 0, 0, &data);
+        process_snd_queues(&h.ram, &mut h.mmio);
+        let snd = h.mmio.snd.as_ref().unwrap();
+        assert_eq!(snd.tx_messages, 1);
+        assert_eq!(snd.tx_bytes, 1024);
+        assert_eq!(snd.tx_frames, 256);
+        assert_eq!(snd.streams[0].bytes_consumed, 1024);
+        assert_eq!(snd.streams[0].frames_consumed, 256);
+        // One period boundary crossed -> one pending event.
+        assert_eq!(snd.pending_events.len(), 1);
+        assert_eq!(
+            snd.pending_events[0],
+            (VIRTIO_SND_EVT_PCM_PERIOD_ELAPSED, 0)
+        );
+        // Status OK in the guest's status buffer, used length 8.
+        assert_eq!(
+            u32::from_le_bytes(h.peek(status, 4).try_into().unwrap()),
+            VIRTIO_SND_S_OK
+        );
+        assert_eq!(h.used_entry_q(SND_TX_USED, 0), (0, 8));
+        assert_eq!(h.used_idx_q(SND_TX_USED), 1);
+        assert_ne!(h.mmio.interrupt_status & 1, 0);
+        // A second message keeps counting (whole frames only:
+        // 1023 bytes = 255 frames, 3 trailing bytes dropped).
+        let data2 = vec![0xabu8; 1023];
+        let status2 = snd_tx_submit(&mut h, 1, 3, &data2);
+        process_snd_queues(&h.ram, &mut h.mmio);
+        let snd = h.mmio.snd.as_ref().unwrap();
+        assert_eq!(snd.tx_messages, 2);
+        assert_eq!(snd.tx_bytes, 1024 + 1020);
+        assert_eq!(snd.tx_frames, 256 + 255);
+        assert_eq!(
+            u32::from_le_bytes(h.peek(status2, 4).try_into().unwrap()),
+            VIRTIO_SND_S_OK
+        );
+        assert_eq!(h.used_entry_q(SND_TX_USED, 1), (3, 8));
+    }
+
+    #[test]
+    fn snd_tx_to_unstarted_stream_errors() {
+        let mut h = QueueHarness::new(VirtioDeviceKind::Sound);
+        h.setup_q(2, SND_TX_DESC, SND_TX_AVAIL, SND_TX_USED);
+        // No lifecycle: the stream is Idle.
+        let data = vec![0u8; 64];
+        let status = snd_tx_submit(&mut h, 0, 0, &data);
+        process_snd_queues(&h.ram, &mut h.mmio);
+        let snd = h.mmio.snd.as_ref().unwrap();
+        assert_eq!(snd.tx_messages, 0);
+        assert_eq!(snd.tx_dropped, 1);
+        assert_eq!(
+            u32::from_le_bytes(h.peek(status, 4).try_into().unwrap()),
+            VIRTIO_SND_S_IO_ERR
+        );
+        assert_eq!(h.used_entry_q(SND_TX_USED, 0), (0, 8));
+        // Unknown stream id: BAD_MSG, also dropped.
+        let mut h = QueueHarness::new(VirtioDeviceKind::Sound);
+        h.setup_q(2, SND_TX_DESC, SND_TX_AVAIL, SND_TX_USED);
+        snd_start_stream(&mut h);
+        let xfer = BUF + 0x3000;
+        let data_buf = BUF + 0x3100;
+        let status = BUF + 0x3500;
+        h.poke(xfer, &7u32.to_le_bytes());
+        h.poke(data_buf, &[0u8; 16]);
+        h.set_desc_q(SND_TX_DESC, 0, xfer, 4, VIRTQ_DESC_F_NEXT, 1);
+        h.set_desc_q(SND_TX_DESC, 1, data_buf, 16, VIRTQ_DESC_F_NEXT, 2);
+        h.set_desc_q(SND_TX_DESC, 2, status, 8, VIRTQ_DESC_F_WRITE, 0);
+        h.set_avail_q(SND_TX_AVAIL, 0, 0);
+        process_snd_queues(&h.ram, &mut h.mmio);
+        let snd = h.mmio.snd.as_ref().unwrap();
+        assert_eq!(snd.tx_dropped, 1);
+        assert_eq!(
+            u32::from_le_bytes(h.peek(status, 4).try_into().unwrap()),
+            VIRTIO_SND_S_BAD_MSG
+        );
+    }
+
+    #[test]
+    fn snd_period_elapsed_event_reaches_event_queue() {
+        let mut h = QueueHarness::new(VirtioDeviceKind::Sound);
+        h.setup_q(1, SND_EV_DESC, SND_EV_AVAIL, SND_EV_USED);
+        h.setup_q(2, SND_TX_DESC, SND_TX_AVAIL, SND_TX_USED);
+        // Post one event buffer (queue 1, desc 0, 8 bytes).
+        let ev_buf = BUF + 0x2000;
+        h.set_desc_q(SND_EV_DESC, 0, ev_buf, 8, VIRTQ_DESC_F_WRITE, 0);
+        h.set_avail_q(SND_EV_AVAIL, 0, 0);
+        snd_start_stream(&mut h);
+        // 2048 bytes = two periods -> two events, but only one
+        // event buffer is posted.
+        let data = vec![0u8; 2048];
+        snd_tx_submit(&mut h, 0, 0, &data);
+        process_snd_queues(&h.ram, &mut h.mmio);
+        let snd = h.mmio.snd.as_ref().unwrap();
+        assert_eq!(snd.events_sent, 1);
+        assert_eq!(snd.pending_events.len(), 1);
+        let ev = h.peek(ev_buf, 8);
+        assert_eq!(
+            u32::from_le_bytes(ev[0..4].try_into().unwrap()),
+            VIRTIO_SND_EVT_PCM_PERIOD_ELAPSED
+        );
+        assert_eq!(u32::from_le_bytes(ev[4..8].try_into().unwrap()), 0); // stream 0
+        assert_eq!(h.used_entry_q(SND_EV_USED, 0), (0, 8));
+        assert_eq!(h.used_idx_q(SND_EV_USED), 1);
+        // Post a second buffer: the queued event is delivered.
+        let ev_buf2 = BUF + 0x2100;
+        h.set_desc_q(SND_EV_DESC, 1, ev_buf2, 8, VIRTQ_DESC_F_WRITE, 0);
+        h.set_avail_q(SND_EV_AVAIL, 1, 1);
+        process_snd_queues(&h.ram, &mut h.mmio);
+        let snd = h.mmio.snd.as_ref().unwrap();
+        assert_eq!(snd.events_sent, 2);
+        assert!(snd.pending_events.is_empty());
+        assert_eq!(h.used_idx_q(SND_EV_USED), 2);
+    }
+
+    #[test]
+    fn snd_wav_backend_writes_valid_wav() {
+        let path = std::env::temp_dir().join(format!("rv64emu-snd-wav-{}.wav", std::process::id()));
+        let path_str = path.to_string_lossy().into_owned();
+        let mut h = QueueHarness::new(VirtioDeviceKind::Sound);
+        h.mmio
+            .set_sound_backend(SoundBackend::Wav(path_str.clone()));
+        h.setup_q(2, SND_TX_DESC, SND_TX_AVAIL, SND_TX_USED);
+        snd_start_stream(&mut h);
+        // No file exists until the first TX data arrives.
+        assert!(!path.exists());
+        let data1 = vec![0x11u8; 512];
+        snd_tx_submit(&mut h, 0, 0, &data1);
+        process_snd_queues(&h.ram, &mut h.mmio);
+        assert!(path.exists());
+        let data2 = vec![0x22u8; 512];
+        snd_tx_submit(&mut h, 1, 3, &data2);
+        process_snd_queues(&h.ram, &mut h.mmio);
+        // RELEASE finalizes the file (header already valid
+        // from the per-append patches).
+        let (resp, _) = snd_ctrl(&mut h, &snd_pcm_cmd(VIRTIO_SND_R_PCM_RELEASE, 0), 4);
+        assert_eq!(snd_status(&h, resp), VIRTIO_SND_S_OK);
+        let file = std::fs::read(&path).unwrap();
+        assert_eq!(file.len(), 44 + 1024);
+        assert_eq!(&file[0..4], b"RIFF");
+        assert_eq!(
+            u32::from_le_bytes(file[4..8].try_into().unwrap()),
+            36 + 1024
+        );
+        assert_eq!(&file[8..12], b"WAVE");
+        assert_eq!(&file[12..16], b"fmt ");
+        assert_eq!(u32::from_le_bytes(file[16..20].try_into().unwrap()), 16);
+        assert_eq!(u16::from_le_bytes(file[20..22].try_into().unwrap()), 1); // PCM
+        assert_eq!(u16::from_le_bytes(file[22..24].try_into().unwrap()), 2); // stereo
+        assert_eq!(u32::from_le_bytes(file[24..28].try_into().unwrap()), 48000);
+        assert_eq!(u32::from_le_bytes(file[28..32].try_into().unwrap()), 192000); // byte rate
+        assert_eq!(u16::from_le_bytes(file[32..34].try_into().unwrap()), 4); // block align
+        assert_eq!(u16::from_le_bytes(file[34..36].try_into().unwrap()), 16); // bits
+        assert_eq!(&file[36..40], b"data");
+        assert_eq!(u32::from_le_bytes(file[40..44].try_into().unwrap()), 1024);
+        assert_eq!(&file[44..556], &[0x11u8; 512]);
+        assert_eq!(&file[556..1068], &[0x22u8; 512]);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn snd_reset_keeps_backend_drops_streams() {
+        let mut h = QueueHarness::new(VirtioDeviceKind::Sound);
+        h.mmio
+            .set_sound_backend(SoundBackend::Wav("/tmp/rv64emu-snd-reset-test.wav".into()));
+        snd_start_stream(&mut h);
+        assert_eq!(
+            h.mmio.snd.as_ref().unwrap().streams[0].state,
+            SndStreamState::Started
+        );
+        h.mmio.write(0x070, 0); // Status = 0: reset
+        assert_eq!(h.mmio.status, 0);
+        assert_eq!(
+            h.mmio.sound_backend(),
+            SoundBackend::Wav("/tmp/rv64emu-snd-reset-test.wav".into())
+        );
+        assert_eq!(
+            h.mmio.snd.as_ref().unwrap().streams[0].state,
+            SndStreamState::Idle
+        );
+        assert_eq!(h.mmio.snd.as_ref().unwrap().streams[0].buffer_bytes, 0);
+    }
+
+    #[test]
+    fn snd_backend_parse() {
+        assert_eq!(SoundBackend::parse("sink"), Some(SoundBackend::Sink));
+        assert_eq!(
+            SoundBackend::parse("wav:/tmp/out.wav"),
+            Some(SoundBackend::Wav("/tmp/out.wav".to_string()))
+        );
+        assert_eq!(SoundBackend::parse("wav:"), None);
+        assert_eq!(SoundBackend::parse("alsa"), None);
+        assert_eq!(SoundBackend::parse(""), None);
     }
 }

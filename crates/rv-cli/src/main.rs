@@ -38,7 +38,7 @@
 
 use std::process::ExitCode;
 
-use rv_devices::{SystemEmulator, SystemOutcome, SystemRunOptions};
+use rv_devices::{SystemEmulator, SystemOutcome, SystemRunOptions, RAM_SIZE_DEFAULT};
 use rv_linux_user::{RunOptions, RunOutcome, UserEmulator};
 
 const USAGE: &str = "rv64-emu — RISC-V (RV64) emulator for Linux
@@ -70,6 +70,13 @@ options:
                          round-robin, one step per hart per round;
                          the DTB lists all N harts and secondaries
                          start via SBI HSM hart-start.
+  --ram-mb MB            system mode: guest RAM in MiB (default 128,
+                         16..65536). The DTB memory node, the DTB
+                         placement (1 MiB below the top of RAM) and
+                         the initial stack all follow the chosen
+                         size; a snapshot restore must match the
+                         size the snapshot was taken with, and
+                         defaults to it when the flag is absent.
   --jit                system mode: run pure-integer blocks as
                          native x86-64 code (Stage 9 JIT, optional
                          backend; off by default, interpreter stays
@@ -99,6 +106,16 @@ options:
                          echoed back). A snapshot restore
                          overrides it with the snapshot's
                          backend.
+  --sound-backend BACKEND
+                         virtio-snd backend in --system /
+                         --kernel runs: sink (default — guest
+                         PCM is counted and dropped) or
+                         wav:<path> (guest PCM is written to
+                         a .wav file at <path>). The sound
+                         device (slot 5, virtio@10006000,
+                         irq 6) is always present. A snapshot
+                         restore overrides it with the
+                         snapshot's backend.
   --bootargs ARGS        kernel command line for --kernel
                          (default: console=ttyS0)
   --gdb-port PORT        system mode only: listen on
@@ -164,12 +181,15 @@ struct Args {
     system: bool,
     kernel: bool,
     smp: usize,
+    ram_mb: Option<u64>,
+    ram_mb_explicit: bool,
     parallel: bool,
     jit: bool,
     initrd: Option<String>,
     disk: Option<String>,
     net_mac: Option<[u8; 6]>,
     net_backend: Option<rv_devices::NetBackend>,
+    sound_backend: Option<rv_devices::SoundBackend>,
     bootargs: Option<String>,
     gdb_port: Option<u16>,
     snapshot_at: Option<u64>,
@@ -211,12 +231,15 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         system: false,
         kernel: false,
         smp: 1,
+        ram_mb: None,
+        ram_mb_explicit: false,
         parallel: false,
         jit: false,
         initrd: None,
         disk: None,
         net_mac: None,
         net_backend: None,
+        sound_backend: None,
         bootargs: None,
         gdb_port: None,
         snapshot_at: None,
@@ -257,6 +280,18 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                     args.smp = n;
                     args.smp_explicit = true;
                 }
+                "--ram-mb" => {
+                    i += 1;
+                    let n = argv.get(i).ok_or("--ram-mb needs a size in MiB")?;
+                    let n = n
+                        .parse::<u64>()
+                        .map_err(|_| format!("--ram-mb: '{n}' is not a number"))?;
+                    if !(16..=65536).contains(&n) {
+                        return Err("--ram-mb: size must be 16..=65536 MiB".to_string());
+                    }
+                    args.ram_mb = Some(n);
+                    args.ram_mb_explicit = true;
+                }
                 "--initrd" => {
                     i += 1;
                     let f = argv.get(i).ok_or("--initrd needs a file")?;
@@ -280,6 +315,14 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                     args.net_backend = Some(
                         rv_devices::NetBackend::parse(b)
                             .ok_or(format!("--net-backend: '{b}' is not gateway or loopback"))?,
+                    );
+                }
+                "--sound-backend" => {
+                    i += 1;
+                    let b = argv.get(i).ok_or("--sound-backend needs a backend")?;
+                    args.sound_backend = Some(
+                        rv_devices::SoundBackend::parse(b)
+                            .ok_or(format!("--sound-backend: '{b}' is not sink or wav:<path>"))?,
                     );
                 }
                 "--bootargs" => {
@@ -446,6 +489,12 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     if args.snapshot_load.is_some() && (args.net_mac.is_some() || args.net_backend.is_some()) {
         return Err(
             "--snapshot-load restores a snapshot instead of booting: it does not take --net-mac or --net-backend (the snapshot carries the MAC and backend)"
+                .to_string(),
+        );
+    }
+    if args.snapshot_load.is_some() && args.sound_backend.is_some() {
+        return Err(
+            "--snapshot-load restores a snapshot instead of booting: it does not take --sound-backend (the snapshot carries the backend)"
                 .to_string(),
         );
     }
@@ -776,9 +825,10 @@ fn finish_system_run(
 
 /// System mode, restore path (`--snapshot-load`): rebuild the
 /// machine from a snapshot file instead of booting a kernel.
-/// The snapshot's hart count sizes the emulator (`--smp` must
-/// agree when given explicitly); the disk image the snapshot
-/// was taken with must be loaded first with `--disk`.
+/// The snapshot's hart count and RAM size size the emulator
+/// (`--smp` / `--ram-mb` must agree when given explicitly);
+/// the disk image the snapshot was taken with must be loaded
+/// first with `--disk`.
 fn run_system_restore(args: &Args, path: &str) -> ExitCode {
     let snap_bytes = match std::fs::read(path) {
         Ok(b) => b,
@@ -801,7 +851,25 @@ fn run_system_restore(args: &Args, path: &str) -> ExitCode {
         );
         return ExitCode::from(2);
     }
-    let mut emu = SystemEmulator::with_default_ram_harts(header.harts);
+    // The snapshot's RAM size sizes the emulator, unless
+    // --ram-mb was given explicitly (then it must agree, like
+    // --smp); a size mismatch fails at restore, so sizing here
+    // is what makes restores at non-default sizes work.
+    let ram_bytes = match args.ram_mb {
+        Some(mb) if args.ram_mb_explicit => {
+            let bytes = mb * 1024 * 1024;
+            if bytes != header.ram_size {
+                eprintln!(
+                    "rv64-emu: --ram-mb {mb} does not match the snapshot's {} MiB of RAM",
+                    header.ram_size / (1024 * 1024)
+                );
+                return ExitCode::from(2);
+            }
+            bytes
+        }
+        _ => header.ram_size,
+    };
+    let mut emu = SystemEmulator::with_harts(ram_bytes, header.harts);
     if let Some(disk) = &args.disk {
         match read_disk(disk) {
             Ok(image) => emu.load_disk(image),
@@ -853,7 +921,10 @@ fn run_system(args: &Args, bytes: &[u8]) -> ExitCode {
     if let Some(path) = &args.snapshot_load {
         return run_system_restore(args, path);
     }
-    let mut emu = SystemEmulator::with_default_ram_harts(args.smp);
+    let mut emu = SystemEmulator::with_harts(
+        args.ram_mb.unwrap_or(RAM_SIZE_DEFAULT / (1024 * 1024)) * 1024 * 1024,
+        args.smp,
+    );
     // Disk image for virtio-blk (slot 0), if one was given.
     if let Some(path) = &args.disk {
         match read_disk(path) {
@@ -869,6 +940,11 @@ fn run_system(args: &Args, bytes: &[u8]) -> ExitCode {
     }
     if let Some(backend) = args.net_backend {
         emu.set_net_backend(backend);
+    }
+    // virtio-snd (slot 5) is always present; this only changes
+    // its backend, before the guest runs.
+    if let Some(ref backend) = args.sound_backend {
+        emu.set_sound_backend(backend.clone());
     }
     emu.set_stdin_receiver(spawn_stdin_channel());
     if args.system {
@@ -1291,5 +1367,38 @@ mod tests {
         assert!(parse(&["--smp"]).is_err());
         // 16 is the max.
         assert_eq!(parse(&["--smp", "16", "kernel"]).unwrap().smp, 16);
+    }
+
+    #[test]
+    fn ram_mb_option_parses() {
+        let args = parse(&["--kernel", "--ram-mb", "512", "kernel"]).unwrap();
+        assert_eq!(args.ram_mb, Some(512));
+        assert!(args.ram_mb_explicit);
+        assert_eq!(args.program, "kernel");
+        // Default is unset (128 MiB at the run site — every
+        // existing behaviour unchanged).
+        let args = parse(&["kernel"]).unwrap();
+        assert_eq!(args.ram_mb, None);
+        assert!(!args.ram_mb_explicit);
+        // Below the 16 MiB floor, above the 64 GiB ceiling, and
+        // non-numeric are usage errors.
+        assert!(parse(&["--kernel", "--ram-mb", "0", "kernel"]).is_err());
+        assert!(parse(&["--kernel", "--ram-mb", "15", "kernel"]).is_err());
+        assert!(parse(&["--kernel", "--ram-mb", "65537", "kernel"]).is_err());
+        assert!(parse(&["--kernel", "--ram-mb", "lots", "kernel"]).is_err());
+        assert!(parse(&["--kernel", "--ram-mb"]).is_err());
+        // The bounds themselves are accepted.
+        assert_eq!(
+            parse(&["--kernel", "--ram-mb", "16", "kernel"])
+                .unwrap()
+                .ram_mb,
+            Some(16)
+        );
+        assert_eq!(
+            parse(&["--kernel", "--ram-mb", "65536", "kernel"])
+                .unwrap()
+                .ram_mb,
+            Some(65536)
+        );
     }
 }

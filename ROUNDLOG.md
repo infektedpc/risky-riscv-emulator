@@ -4039,3 +4039,121 @@ this sandbox, so no end-to-end gdb-multiarch check
 here — the unit test drives the same framing/ack
 exchange over a real TCP socket. Nothing pushed or
 committed; local only, HEAD still 950a87e.
+
+## Stage 4 — virtio-snd (MMIO) (2026-12-10)
+
+Virtio-sound (device 25) on the existing MMIO virtio
+framework, with a sink backend and a WAV-dump backend.
+Nothing in this stage changes the ISA, the privileged
+spec, or the SBI subset (`versions.rs` untouched). No
+guest driver exists (RustOS has none) — this round is
+the device + backends + gates only.
+
+**Machine model.** One new slot: sound is slot 5
+(0x1000_6000, PLIC irq 6); the slot count is now 6
+(`VIRTIO_SLOT_COUNT` in `lib.rs`; the bus, DTB, and
+snapshot code all derive from it). It is in the DTB
+as a `virtio,mmio` node. Slot 4 is virtio-rng, not
+free — the brief's slot-4 assignment was corrected
+against `bus.rs`/`dtb.rs` before building. Four
+queues: control (0), event (1), TX/PCM-out (2),
+RX/PCM-in (3); `VirtioMmio::new_mode` builds 4
+queues for Sound and 2 for everything else. Config
+is 16 bytes (jacks 1, streams 1, chmaps 1, controls
+0), matching current QEMU.
+
+**Device.** Fixed topology: 1 output jack (connected),
+1 output PCM stream (id 0, 1–2 channels, formats
+S8/U8/S16/U16/S24_3/U24_3/S32/U32/FLOAT, rates
+8 kHz–192 kHz), 1 output chmap (FL/FR). Implemented
+control requests: R_JACK_INFO, R_PCM_INFO,
+R_PCM_SET_PARAMS, R_PCM_PREPARE, R_PCM_START,
+R_PCM_STOP, R_PCM_RELEASE, R_CHMAP_INFO. Stubbed
+with S_NOT_SUPP (documented in the code): R_JACK_REMAP
+(the jack is fixed) and R_CTL_* (no VIRTIO_SND_F_CTLS,
+controls = 0); unknown codes also get S_NOT_SUPP.
+Stream lifecycle: Idle →(SET_PARAMS)→ ParamsSet
+→(PREPARE)→ Prepared →(START)→ Started →(STOP)→
+Prepared; RELEASE from any state → Idle (params
+cleared, WAV finalised). SET_PARAMS on a Started
+stream is S_BAD_MSG; unsupported format/rate/channels
+is S_NOT_SUPP; period > buffer or zero sizes is
+S_BAD_MSG. TX only consumes on a Started stream
+(otherwise S_IO_ERR, counted in `tx_dropped`); whole
+frames only, trailing partial frame dropped. Used
+length is 8 (`virtio_snd_pcm_status`: status +
+latency 0). Each period boundary crossed enqueues
+VIRTIO_SND_EVT_PCM_PERIOD_ELAPSED (data = stream id)
+on the event queue. Completions raise PLIC irq 6
+through the same path as the other virtio devices.
+The RX queue is never completed: no input stream is
+advertised, so no capture buffers are ever posted.
+
+**Backends.** `SoundBackend::Sink` (default) counts
+frames/bytes and drops the data; `SoundBackend::Wav(path)`
+writes guest PCM to a .wav file, created lazily at the
+first TX data, with a 44-byte RIFF header patched after
+every append so the file is always valid, finalised on
+RELEASE, and re-created/truncated if the stream params
+change. CLI: `--sound-backend sink | wav:<path>`
+(rejected at parse time otherwise; conflicts with
+`--snapshot-load`). Reset keeps the backend, the WAV
+writer, and the counters (host-side config, like the
+net MAC/backend) and drops the streams. A real
+PipeWire/PulseAudio backend would be a third
+`SoundBackend` variant holding a stream opened at
+START, fed from the TX drain where the WAV backend
+appends, and closed at RELEASE; the device side is
+unchanged. That belongs on Joel's box, not the
+sandbox; sink stays the default. See README.md.
+
+**Snapshots.** Format bumped v6 → v7: `decode_virtio_slot`
+rejects any slot whose queue count is not exactly 2,
+and virtio-snd has 4 queues, so the version had to
+move. v1–v6 files still decode (a v6 file restored
+here leaves the sound slot at live defaults: Idle,
+sink). Per-slot sound state is saved: backend + WAV
+path, stream params/state/counters. WAV samples are
+NOT in the file (path only, like the blk disk image);
+restore reopens the file in append mode and resumes
+from its size, truncating + writing a fresh header if
+the stored header params mismatch, and degrades to
+Sink on reopen failure. Pending period events are not
+snapshotted (at most one period late after restore).
+
+**Verification.** `cargo test --workspace`: **557
+passed, 0 failed** (rv-cli 10, differential 7,
+hello 7, system 5, rv-core 278, rv-devices 156,
+rv-linux-user 23, corpus 14, fuzz 1, gui 56). The
+brief's baseline was 529; this diff adds 12 tests
+(all in rv-devices: 9 virtio-snd, 1 bus PLIC irq 6,
+2 snapshot), and the remaining +16 is in crates this
+stage did not touch — the baseline count was taken
+on a different test-binary set, not a code change.
+`cargo clippy --workspace --all-targets` exits 0
+with 8 warnings, all pre-existing and none in new
+code: doc list item `mmu.rs:980`, collapsible-if
+`bus.rs:1606`, Clint Default `clint.rs:41`,
+collapsible-into-match `pci.rs:810`, large enum
+variant `emu_thread.rs:260`, unused `off`
+`system.rs:3388`, unused `mut` `system.rs:3614`,
+`manual_is_multiple_of` `host_ram.rs:71` (in
+untouched code; not in the brief's list of 7).
+`cargo fmt --check` clean except the one
+pre-existing diff (`system.rs:2789` double blank
+line). RustOS round-11 gate kernel boots to the
+`rustos> ` prompt with the new device present
+(`~/workspace/boot-rustos-stage4.log`): ping
+10.0.2.2 in 4 ms, `init: supervising 4 services`,
+zero FAULT lines; the first 62 log lines are
+byte-identical to the rebase-gate boot. Exit 124 is
+the documented step-budget-exhausted code
+(`main.rs`: 124 on an exhausted step budget).
+
+**Not done / still owed.** No guest driver (none
+exists for RustOS); no capture backend (no input
+stream advertised); no real audio backend in the
+sandbox (PipeWire/PulseAudio attach is documented
+only); no on-box proof that a guest driver sees the
+device — that needs a driver first. Nothing pushed;
+local only.

@@ -50,7 +50,8 @@ use crate::plic::Plic;
 use crate::uart::{Uart, UART_RBR_THR};
 use crate::virtio::{
     process_blk_queue, process_gpu_queue, process_input_queue, process_net_queues,
-    process_rng_queue, InputEvent, NetBackend, VirtioDeviceKind, VirtioMmio,
+    process_rng_queue, process_snd_queues, InputEvent, NetBackend, SoundBackend, VirtioDeviceKind,
+    VirtioMmio,
 };
 use crate::{
     CLINT_BASE, FB_BASE, FB_PIXEL_BASE, FB_PIXEL_END, PLIC_BASE, RAM_BASE, UART_BASE, VIRTIO_BASE,
@@ -323,7 +324,7 @@ pub struct Devices {
     pub plic: Plic,
     pub fb: Framebuffer,
     /// Virtio-MMIO slots: 0 = blk, 1 = gpu, 2 = input, 3 = net,
-    /// 4 = rng.
+    /// 4 = rng, 5 = snd.
     pub virtio: Vec<VirtioMmio>,
     /// PCI host bridge: virtio-pci net (bus 0 dev 1, PLIC IRQ 32)
     /// and virtio-pci blk (bus 0 dev 2, PLIC IRQ 33). The MMIO
@@ -343,6 +344,7 @@ impl Devices {
                 VirtioMmio::new(VirtioDeviceKind::Input),
                 VirtioMmio::new(VirtioDeviceKind::Net),
                 VirtioMmio::new(VirtioDeviceKind::Rng),
+                VirtioMmio::new(VirtioDeviceKind::Sound),
             ],
             pci: PciHost::new(),
         }
@@ -1099,6 +1101,23 @@ impl SharedBus {
         }
     }
 
+    /// The virtio-snd backend (slot 5).
+    pub fn sound_backend(&self) -> SoundBackend {
+        self.lock_devices().virtio[5]
+            .snd
+            .as_ref()
+            .map(|s| s.backend.clone())
+            .unwrap_or_default()
+    }
+
+    /// Set the virtio-snd backend (slot 5), before the guest
+    /// runs (`--sound-backend`).
+    pub fn set_sound_backend(&self, backend: SoundBackend) {
+        if let Some(snd) = self.lock_devices().virtio[5].snd.as_mut() {
+            snd.set_backend(backend);
+        }
+    }
+
     /// Feed a virtio-input event to the guest (keyboard / touch).
     /// The event is queued and the input queue is drained
     /// immediately, so a keypress reaches the guest even when no
@@ -1147,6 +1166,11 @@ impl SharedBus {
         self.process_virtio(4);
     }
 
+    /// Drain the virtio-snd queues (slot 5) without a guest notify.
+    pub fn pump_snd(&self) {
+        self.process_virtio(5);
+    }
+
     /// Drain a virtio slot's queues after a queue_notify. The
     /// caller must hold the device lock.
     fn process_virtio_locked(&self, devices: &mut Devices, slot: usize) {
@@ -1175,10 +1199,14 @@ impl SharedBus {
                 let (ram, virtio) = (&self.0.ram, &mut devices.virtio[slot]);
                 process_rng_queue(ram, virtio);
             }
+            VirtioDeviceKind::Sound => {
+                let (ram, virtio) = (&self.0.ram, &mut devices.virtio[slot]);
+                process_snd_queues(ram, virtio);
+            }
             VirtioDeviceKind::Unused => {}
         }
         // A completed queue raises the slot's PLIC line (blk = irq 1,
-        // gpu = 2, input = 3, net = 4, rng = 5, per the DTB) while
+        // gpu = 2, input = 3, net = 4, rng = 5, snd = 6, per the DTB) while
         // the device's InterruptStatus is set — level-triggered,
         // like QEMU's virtio-mmio IRQ line. Without it the guest
         // never runs its virtio interrupt handler and a completion
@@ -2172,6 +2200,8 @@ mod tests {
         assert_eq!(b.read_u32(VIRTIO_BASE + 0x2000 + 0x008), Ok(18)); // input id
         assert_eq!(b.read_u32(VIRTIO_BASE + 0x3000 + 0x008), Ok(1)); // net id
         assert_eq!(b.read_u32(VIRTIO_BASE + 0x4000 + 0x008), Ok(4)); // rng id
+        assert_eq!(b.read_u32(VIRTIO_BASE + 0x5000 + 0x008), Ok(25)); // snd id
+        assert_eq!(b.read_u32(VIRTIO_BASE + 0x5000 + 0x100), Ok(1)); // snd jacks
     }
 
     #[test]
@@ -2290,6 +2320,51 @@ mod tests {
         // and PLIC irq 5 is raised.
         assert_eq!(b.read_u16(RAM_BASE + 0x5002), Ok(1));
         assert_ne!(b.plic_pending_bits() & (1 << 5), 0);
+    }
+
+    #[test]
+    fn virtio_snd_notify_raises_plic_irq_6() {
+        // End-to-end through the bus's MMIO path: program the
+        // sound control queue (queue 0) the legacy way, submit
+        // a PCM_INFO query, notify slot 5, and the response
+        // must land with PLIC irq 6 raised.
+        let mut b = bus();
+        let snd_base = VIRTIO_BASE + 5 * VIRTIO_SLOT_SIZE;
+        let w = |b: &mut SharedBus, base: u64, off: u64, v: u32| {
+            assert_eq!(b.write_u32(base + off, v), Ok(()));
+        };
+        let desc = |addr: u64, len: u32, flags: u16, next: u16| -> [u8; 16] {
+            let mut d = [0u8; 16];
+            d[0..8].copy_from_slice(&addr.to_le_bytes());
+            d[8..12].copy_from_slice(&len.to_le_bytes());
+            d[12..14].copy_from_slice(&flags.to_le_bytes());
+            d[14..16].copy_from_slice(&next.to_le_bytes());
+            d
+        };
+        // Control queue 0: block at RAM+0x4000, 16 entries.
+        w(&mut b, snd_base, 0x030, 0);
+        w(&mut b, snd_base, 0x038, 16);
+        w(&mut b, snd_base, 0x03c, 4096);
+        w(&mut b, snd_base, 0x028, 4096);
+        w(&mut b, snd_base, 0x040, ((RAM_BASE + 0x4000) >> 12) as u32);
+        // Request: R_PCM_INFO query (16 bytes) at RAM+0xc000;
+        // response buffer (writable, 36 bytes) at RAM+0xc100.
+        let req_addr = RAM_BASE + 0xc000;
+        let resp_addr = RAM_BASE + 0xc100;
+        let mut req = [0u8; 16];
+        req[0..4].copy_from_slice(&0x0100u32.to_le_bytes()); // R_PCM_INFO
+        req[8..12].copy_from_slice(&1u32.to_le_bytes()); // count 1
+        req[12..16].copy_from_slice(&32u32.to_le_bytes()); // size 32
+        assert!(b.write_ram(req_addr, &req));
+        assert!(b.write_ram(RAM_BASE + 0x4000, &desc(req_addr, 16, 1, 1)));
+        assert!(b.write_ram(RAM_BASE + 0x4010, &desc(resp_addr, 36, 2, 0)));
+        assert_eq!(b.write_u16(RAM_BASE + 0x4102, 1), Ok(()));
+        assert_eq!(b.write_u16(RAM_BASE + 0x4104, 0), Ok(()));
+        // QueueNotify, control queue. Response status S_OK (0x8000), used idx 1, PLIC irq 6.
+        w(&mut b, snd_base, 0x050, 0);
+        assert_eq!(b.read_u32(resp_addr), Ok(0x8000));
+        assert_eq!(b.read_u16(RAM_BASE + 0x5002), Ok(1));
+        assert_ne!(b.plic_pending_bits() & (1 << 6), 0);
     }
 
     #[test]

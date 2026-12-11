@@ -1089,6 +1089,13 @@ impl SystemEmulator {
         self.shared.bus.set_net_backend(backend);
     }
 
+    /// Set the virtio-snd backend (slot 5), before the guest
+    /// runs (`--sound-backend`). A snapshot restore overrides
+    /// this with the snapshot's backend.
+    pub fn set_sound_backend(&mut self, backend: crate::virtio::SoundBackend) {
+        self.shared.bus.set_sound_backend(backend);
+    }
+
     /// Load a Linux kernel plus an optional initrd, build a DTB, and
     /// set up the boot registers (a0 = hartid 0, a1 = DTB address).
     /// `bootargs` is the kernel command line.
@@ -2792,6 +2799,27 @@ mod tests {
         assert_eq!(info.segments[0].paddr, 0x8020_0000);
         assert_eq!(ram(&emu, RAM_BASE + 0x200000, 0x80), vec![0x11; 0x80]);
         assert!(ram(&emu, RAM_BASE + 0x200080, 0x80).iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn load_linux_kernel_places_dtb_below_top_of_chosen_ram() {
+        // The DTB sits 1 MiB below the top of RAM — at 512 MiB
+        // that is 0x9ff00000, not the 128 MiB address 0x87f00000.
+        // A guest that trusts the DTB for its RAM size (RustV's
+        // M7 faulted on a store to 0x88000000, one past 128 MiB)
+        // must be handed the size the machine actually has.
+        let elf = make_test_elf(
+            0x8020_0000,
+            &[(0x8020_0000, 0x8020_0000, &[0x11; 0x80], 0x100)],
+        );
+        let mut emu = SystemEmulator::new(512 * 1024 * 1024);
+        emu.load_linux_kernel(&elf, None, "").expect("ELF loads");
+        assert_eq!(
+            emu.dtb_addr,
+            Some(RAM_BASE + 512 * 1024 * 1024 - DTB_OFFSET_FROM_TOP)
+        );
+        assert_eq!(emu.cpu.regs[11], emu.dtb_addr.unwrap(), "a1 = DTB address");
+        assert_eq!(emu.ram_size, 512 * 1024 * 1024);
     }
 
     #[test]

@@ -46,6 +46,7 @@ use cosmic::widget::{self, Id as WidgetId};
 use cosmic::{Application, Element};
 
 use crate::emu_thread::{spawn_emulator, Command, EmuMode, Event, Frame, StatusSnapshot};
+use crate::host_ram;
 
 /// Which kind of program the path fields load.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,6 +111,15 @@ pub enum Message {
     SpeedChanged(String),
     BudgetChanged(String),
     ApplySpeedBudget,
+    /// The RAM slider moved to step `i` (index into `ram_steps`).
+    /// Updates the selection only; the size is applied on release,
+    /// so dragging does not reload the guest on every tick.
+    RamSliderChanged(u32),
+    /// The RAM slider was released: apply the selected size at
+    /// load time — reloads a loaded system-mode program (like the
+    /// disk picker; a running guest restarts), otherwise it waits
+    /// for the next load. Never hot-swapped under a running guest.
+    RamSliderReleased,
     TerminalInputChanged(String),
     TerminalSubmit,
     /// Send one terminal byte (on-screen Enter / Esc / Tab).
@@ -215,6 +225,13 @@ pub struct App {
     bootargs: String,
     speed_text: String,
     budget_text: String,
+    /// Selected guest RAM step (index into `ram_steps`).
+    ram_index: u32,
+    /// Guest RAM steps the slider offers, in MiB, capped by the
+    /// host (see `host_ram`).
+    ram_steps: Vec<u64>,
+    /// Host total RAM in MiB, if it could be read.
+    host_ram_mb: Option<u64>,
     display_pressed: bool,
     last_display_point: Option<Point>,
     display_keyboard_armed: bool,
@@ -434,9 +451,9 @@ impl App {
     /// `Command::Stop`): the loaded program is forgotten, the
     /// terminal and display are wiped, and every program path
     /// field is emptied — including the disk field, so no stale
-    /// disk attaches to the next load. Speed / budget are settings,
-    /// not program state, and the load-kind selection is left
-    /// alone, so both survive a Stop.
+    /// disk attaches to the next load. Speed / budget / RAM size
+    /// are settings, not program state, and the load-kind
+    /// selection is left alone, so all survive a Stop.
     fn stop_cleanup(&mut self) {
         self.loaded_mode = None;
         self.status = StatusSnapshot::unloaded();
@@ -604,6 +621,11 @@ impl Application for App {
         core.window.show_headerbar = true;
         core.window.header_title = "RV64 Emulator".to_string();
         let (cmd_tx, evt_rx) = spawn_emulator();
+        // Guest RAM steps are capped by the host's RAM, leaving a
+        // reserve for the host OS (see `host_ram`); the default
+        // step is the long-standing 128 MiB.
+        let host_ram_mb = host_ram::host_total_mb();
+        let ram_steps = host_ram::steps_for_host(host_ram_mb);
         // The display opens in its own window at startup, like
         // QEMU's separate display window. The id is known as soon
         // as `window::open` returns, so it is stored right away;
@@ -630,6 +652,9 @@ impl Application for App {
                 bootargs: "console=ttyS0".to_string(),
                 speed_text: "1000000".to_string(),
                 budget_text: String::new(),
+                ram_index: 0,
+                ram_steps,
+                host_ram_mb,
                 display_pressed: false,
                 last_display_point: None,
                 display_keyboard_armed: false,
@@ -903,6 +928,31 @@ impl Application for App {
                 }
                 Task::none()
             }
+            Message::RamSliderChanged(idx) => {
+                // Dragging only moves the selection; the size is
+                // applied on release, so a drag does not reload
+                // the guest once per tick.
+                let max = self.ram_steps.len().saturating_sub(1) as u32;
+                self.ram_index = idx.min(max);
+                Task::none()
+            }
+            Message::RamSliderReleased => {
+                let Some(&mb) = self.ram_steps.get(self.ram_index as usize) else {
+                    return Task::none();
+                };
+                self.send(Command::SetRamSize(mb * 1024 * 1024));
+                self.note = match self.loaded_mode {
+                    Some(EmuMode::System) | Some(EmuMode::Kernel) => format!(
+                        "RAM size set to {} — reloading program with the new RAM size.",
+                        host_ram::ram_label(mb)
+                    ),
+                    _ => format!(
+                        "RAM size set to {} — applies when the program is loaded (boot-time only).",
+                        host_ram::ram_label(mb)
+                    ),
+                };
+                Task::none()
+            }
             Message::TerminalInputChanged(v) => {
                 self.terminal_input = v;
                 Task::none()
@@ -1141,6 +1191,40 @@ impl Application for App {
                 .spacing(8)
                 .into(),
             );
+            // RAM row (system-mode guests only — user mode has no
+            // bus, so the size is meaningless there). A slider over
+            // the host-capped steps; the size applies at load time
+            // and a loaded program is reloaded on release, like
+            // the disk picker. The host line states the cap's
+            // basis so the limit is never a mystery number.
+            let max_idx = self.ram_steps.len().saturating_sub(1) as u32;
+            let selected_mb = self
+                .ram_steps
+                .get(self.ram_index as usize)
+                .copied()
+                .unwrap_or(host_ram::RAM_DEFAULT_MB);
+            let host_note = match self.host_ram_mb {
+                Some(total) => format!(
+                    "host {} · max guest {}",
+                    host_ram::ram_label(total),
+                    host_ram::ram_label(host_ram::max_guest_mb(total))
+                ),
+                None => "host RAM unknown — capped at 4 GiB".to_string(),
+            };
+            load_column.push(
+                widget::row(vec![
+                    widget::text("RAM:").into(),
+                    widget::slider(0..=max_idx, self.ram_index, Message::RamSliderChanged)
+                        .step(1u32)
+                        .on_release(Message::RamSliderReleased)
+                        .width(Length::Fixed(200.0))
+                        .into(),
+                    widget::text(host_ram::ram_label(selected_mb)).into(),
+                    widget::text(format!("({host_note})")).into(),
+                ])
+                .spacing(8)
+                .into(),
+            );
         }
         load_column.push(
             widget::row(vec![
@@ -1318,6 +1402,11 @@ mod tests {
             bootargs: "console=ttyS0".to_string(),
             speed_text: "1000000".to_string(),
             budget_text: String::new(),
+            // Deterministic steps for tests: the full list, as if
+            // on a 16 GiB host; `init` computes the real ones.
+            ram_index: 0,
+            ram_steps: vec![128, 256, 512, 1024, 2048, 4096],
+            host_ram_mb: Some(16384),
             display_pressed: false,
             last_display_point: None,
             display_keyboard_armed: false,
@@ -1662,6 +1751,7 @@ mod tests {
         app.bootargs = "custom args".to_string();
         app.display_keyboard_armed = true;
         app.display_pressed = true;
+        app.ram_index = 2;
         app.note = "running".to_string();
         app
     }
@@ -1697,6 +1787,9 @@ mod tests {
         );
         // Speed / budget are settings, not program state: untouched.
         assert_eq!(app.speed_text, "1000000");
+        // RAM size is a setting too: untouched by Stop.
+        assert_eq!(app.ram_index, 2, "RAM size must survive Stop");
+        assert_eq!(app.ram_steps, vec![128, 256, 512, 1024, 2048, 4096]);
     }
 
     #[test]
@@ -1786,6 +1879,115 @@ mod tests {
             app.note, "Stopped. Emulator cleared — load another program.",
             "note was: {}",
             app.note
+        );
+    }
+
+    #[test]
+    fn ram_slider_defaults_to_128_mib() {
+        let app = test_app();
+        assert_eq!(app.ram_index, 0);
+        assert_eq!(app.ram_steps[0], 128);
+        assert_eq!(app.host_ram_mb, Some(16384));
+    }
+
+    #[test]
+    fn ram_slider_change_moves_selection_only() {
+        // Dragging updates the selection but sends nothing: the
+        // size is applied on release, so a drag cannot reload the
+        // guest once per tick.
+        let mut app = test_app();
+        let _ = app.update(Message::RamSliderChanged(2));
+        assert_eq!(app.ram_index, 2);
+        assert_eq!(app.ram_steps[app.ram_index as usize], 512);
+        assert!(
+            wait_for_loaded(&app, std::time::Duration::from_millis(300)).is_none(),
+            "moving the slider must not load or reload anything"
+        );
+        // Out-of-range indices clamp to the last step.
+        let _ = app.update(Message::RamSliderChanged(99));
+        assert_eq!(app.ram_index, 5);
+    }
+
+    #[test]
+    fn ram_slider_release_with_nothing_loaded_applies_for_next_load() {
+        let mut app = test_app();
+        let _ = app.update(Message::RamSliderChanged(3));
+        let _ = app.update(Message::RamSliderReleased);
+        assert_eq!(app.ram_index, 3);
+        assert!(
+            app.note.contains("1 GiB"),
+            "note must name the selected size, note was: {}",
+            app.note
+        );
+        assert!(
+            app.note.contains("applies when the program is loaded"),
+            "note was: {}",
+            app.note
+        );
+        assert!(
+            wait_for_loaded(&app, std::time::Duration::from_millis(300)).is_none(),
+            "release with nothing loaded must not load anything"
+        );
+    }
+
+    #[test]
+    fn ram_slider_release_reloads_loaded_system_program() {
+        // Same reload semantics as the disk picker (round 9): a
+        // loaded system-mode program is reloaded with the new RAM
+        // size when the slider is released.
+        let mut app = test_app();
+        let elf_path =
+            std::env::temp_dir().join(format!("rv64-emu-gui-ram-elf-{}.elf", std::process::id()));
+        std::fs::write(&elf_path, demo_hello().expect("demo hello must decode")).unwrap();
+        app.load_kind = LoadKind::System;
+        app.elf_path = elf_path.to_string_lossy().into_owned();
+        app.loaded_mode = Some(EmuMode::System);
+        // First a real load through the thread, so it has a
+        // last-load spec to reload from; then move the slider
+        // and release it.
+        let _ = app.update(Message::Load);
+        let first = wait_for_loaded(&app, std::time::Duration::from_secs(5));
+        assert!(
+            matches!(first, Some((EmuMode::System, _))),
+            "setup load must land first, got: {first:?}"
+        );
+        let _ = app.update(Message::RamSliderChanged(2));
+        let _ = app.update(Message::RamSliderReleased);
+        assert!(
+            app.note.contains("512 MiB"),
+            "note must name the selected size, note was: {}",
+            app.note
+        );
+        assert!(
+            app.note.contains("reloading program with the new RAM size"),
+            "note must say the program is reloading, note was: {}",
+            app.note
+        );
+        let loaded = wait_for_loaded(&app, std::time::Duration::from_secs(5));
+        assert!(
+            matches!(loaded, Some((EmuMode::System, _))),
+            "thread must report a fresh System load after the RAM change, got: {loaded:?}"
+        );
+        std::fs::remove_file(&elf_path).unwrap();
+    }
+
+    #[test]
+    fn ram_slider_release_with_user_program_loaded_applies_only() {
+        // User mode has no bus, so there is nothing to reload: the
+        // release still applies the size for the next system-mode
+        // load, but no reload happens now.
+        let mut app = test_app();
+        app.loaded_mode = Some(EmuMode::User);
+        let _ = app.update(Message::RamSliderChanged(1));
+        let _ = app.update(Message::RamSliderReleased);
+        assert!(
+            app.note.contains("applies when the program is loaded"),
+            "note was: {}",
+            app.note
+        );
+        assert!(
+            wait_for_loaded(&app, std::time::Duration::from_millis(300)).is_none(),
+            "no reload must happen for a user-mode program"
         );
     }
 

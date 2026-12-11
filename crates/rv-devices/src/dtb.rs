@@ -7,7 +7,8 @@
 //! Sv48 opt-in), and `soc` with uart@10000000, virtio@10001000
 //! (blk), virtio@10002000 (gpu), virtio@10003000 (input),
 //! virtio@10004000 (net, device 1, gateway backend by default),
-//! virtio@10005000 (rng, device 4), clint@2000000,
+//! virtio@10005000 (rng, device 4), virtio@10006000 (snd,
+//! device 25, sink backend by default), clint@2000000,
 //! plic@c000000 (96 sources), and pci@30000000 (ECAM host
 //! bridge, virtio-pci net dev 1 / PLIC IRQ 32 and virtio-pci
 //! blk dev 2 / PLIC IRQ 33, INTx only — no `msi-parent`, see
@@ -334,6 +335,16 @@ pub fn build_dtb_multi(
     b.prop_u32("interrupts", &[5]);
     b.prop_u32("interrupt-parent", &[2]);
     b.end_node();
+    // virtio snd (device 25, Stage 4): 1 jack, 1 output PCM
+    // stream, 1 channel map; sink backend by default (PCM is
+    // counted and dropped), `--sound-backend wav:<path>`
+    // writes it to a .wav file instead.
+    b.begin_node("virtio@10006000");
+    b.prop_str("compatible", "virtio,mmio");
+    b.prop_u64("reg", &[0x1000_6000, 0x1000]);
+    b.prop_u32("interrupts", &[6]);
+    b.prop_u32("interrupt-parent", &[2]);
+    b.end_node();
     // clint: one (phandle, irq) pair per hart for MSI (3) and MTI (7).
     b.begin_node("clint@2000000");
     b.prop_str("compatible", "riscv,clint0");
@@ -451,6 +462,26 @@ mod tests {
     }
 
     #[test]
+    fn dtb_memory_node_reports_chosen_ram_size() {
+        // The memory node's reg is [base, size] as two big-endian
+        // u64s; the size must be the RAM size the DTB was built
+        // for — a 512 MiB guest must advertise 512 MiB, not the
+        // old fixed 128 MiB.
+        fn mem_reg(ram_size: u64) -> [u8; 16] {
+            let mut pat = [0u8; 16];
+            pat[0..8].copy_from_slice(&0x8000_0000u64.to_be_bytes());
+            pat[8..16].copy_from_slice(&ram_size.to_be_bytes());
+            pat
+        }
+        let dtb512 = build_dtb(512 * 1024 * 1024, "console=ttyS0", None);
+        assert_eq!(count(&dtb512, &mem_reg(512 * 1024 * 1024)), 1);
+        assert_eq!(count(&dtb512, &mem_reg(128 * 1024 * 1024)), 0);
+        let dtb128 = build_dtb(128 * 1024 * 1024, "console=ttyS0", None);
+        assert_eq!(count(&dtb128, &mem_reg(128 * 1024 * 1024)), 1);
+        assert_eq!(count(&dtb128, &mem_reg(512 * 1024 * 1024)), 0);
+    }
+
+    #[test]
     fn dtb_advertises_pci_host_bridge() {
         let dtb = build_dtb(128 * 1024 * 1024, "console=ttyS0", None);
         // The ECAM host bridge node, its compatible string, and
@@ -537,10 +568,12 @@ mod tests {
         // entry in the list (see above).
         assert_eq!(count(&dtb, b"v\0zvl128b\0"), 1);
         assert_eq!(count(&dtb, b"\0h\0"), 0);
-        // virtio-net (slot 3) and virtio-rng (slot 4) nodes.
+        // virtio-net (slot 3), virtio-rng (slot 4) and
+        // virtio-snd (slot 5) nodes; no slot 6 exists.
         assert_eq!(count(&dtb, b"virtio@10004000\0"), 1);
         assert_eq!(count(&dtb, b"virtio@10005000\0"), 1);
-        assert_eq!(count(&dtb, b"virtio@10006000\0"), 0);
+        assert_eq!(count(&dtb, b"virtio@10006000\0"), 1);
+        assert_eq!(count(&dtb, b"virtio@10007000\0"), 0);
         // CBO block sizes are advertised (64 bytes).
         assert_eq!(count(&dtb, b"riscv,cbom-block-size\0"), 1);
         assert_eq!(count(&dtb, b"riscv,cboz-block-size\0"), 1);
