@@ -16,9 +16,9 @@
 //!   `+ New machine`. One machine instance runs at a time;
 //!   switching is refused while a guest is loaded (Stop first)
 //!   so a running guest is never silently killed.
-//! * Main area: the Hardware settings form (Snapshots and
-//!   Performance tabs append in stages 5–6) sharing the panel
-//!   area with the title-bar panes.
+//! * Main area: the Hardware device tree (stage 3; Snapshots
+//!   and Performance tabs append in stages 5–6) sharing the
+//!   panel area with the title-bar panes.
 //! * Status bar: state, real MIPS from instret deltas, hart /
 //!   mode / satp, device indicators showing real attached
 //!   state, and the note line.
@@ -821,6 +821,7 @@ impl App {
         self.persist();
         self.serial.clear();
         self.display.clear();
+        self.hardware.reset_transient();
         self.status = StatusSnapshot::unloaded();
         self.loaded_mode = None;
         self.mips.reset();
@@ -849,6 +850,7 @@ impl App {
         } else {
             self.active = index;
             self.persist();
+            self.hardware.reset_transient();
             self.view = PaneId::Hardware;
             self.note_info(format!("Created {name} — set it up in Hardware, then Run."));
         }
@@ -874,6 +876,7 @@ impl App {
         self.persist();
         self.serial.clear();
         self.display.clear();
+        self.hardware.reset_transient();
         self.status = StatusSnapshot::unloaded();
         self.loaded_mode = None;
         self.mips.reset();
@@ -1796,6 +1799,10 @@ impl App {
     fn hardware_message(&mut self, msg: crate::panes::hardware::Message) -> Task<Message> {
         use crate::panes::hardware::Message as Hw;
         match msg {
+            Hw::NodeSelected(node) => {
+                self.hardware.select_node(node);
+                Task::none()
+            }
             Hw::KindSelected(kind) => {
                 self.machines[self.active].config.kind = kind;
                 self.persist();
@@ -1915,8 +1922,13 @@ impl App {
                 Task::none()
             }
             Hw::NetMacChanged(v) => {
-                self.machines[self.active].config.net_mac = v;
-                self.persist();
+                // The pane validates: an invalid MAC stays a
+                // draft with a visible error and is never
+                // stored; the config keeps the last valid one.
+                if let Some(mac) = self.hardware.mac_edit(v) {
+                    self.machines[self.active].config.net_mac = mac;
+                    self.persist();
+                }
                 Task::none()
             }
             Hw::SoundBackendSelected(index) => {
@@ -2023,6 +2035,7 @@ impl App {
                     state: self.active_state(),
                     ram_steps: &self.ram_steps,
                     host_ram_mb: self.host_ram_mb,
+                    status: &self.status,
                 })
                 .map(Message::Hardware),
         }
@@ -2190,7 +2203,7 @@ impl App {
 mod tests {
     use super::*;
     use crate::emu_thread::{DeviceState, Frame};
-    use crate::panes::hardware::Message as Hw;
+    use crate::panes::hardware::{HwNode, Message as Hw};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -2612,6 +2625,147 @@ mod tests {
         let _ = app.update(Message::Hardware(Hw::RamSliderReleased));
         assert_eq!(app.active_config().ram_mb, 256);
         assert!(app.note.contains("applies when"), "{}", app.note);
+    }
+
+    #[test]
+    fn hardware_tree_selection_routes_and_every_editor_builds() {
+        let mut app = test_app();
+        // Every node selects through the shell message, and
+        // every editor builds headless for every load kind
+        // (system nodes show kept values in user mode).
+        for kind in [LoadKind::Kernel, LoadKind::System, LoadKind::User] {
+            app.machines[0].config.kind = kind;
+            for &node in HwNode::ALL {
+                let _ = app.update(Message::Hardware(Hw::NodeSelected(node)));
+                assert_eq!(app.hardware.node(), node);
+                let _ = app.pane_view(PaneId::Hardware);
+            }
+        }
+        // Selection is pane state, not config: the file still
+        // holds the untouched machine.
+        let loaded = machine::load_machines(&app.config_path);
+        assert_eq!(loaded.machines[0].config.name, "machine-1");
+    }
+
+    #[test]
+    fn mac_edit_invalid_is_refused_valid_is_stored() {
+        let mut app = test_app();
+        let before = app.active_config().net_mac.clone();
+        // Invalid: config and file keep the last valid MAC,
+        // the pane shows why.
+        let _ = app.update(Message::Hardware(Hw::NetMacChanged(
+            "52:54:00:12:34".to_string(),
+        )));
+        assert_eq!(app.active_config().net_mac, before);
+        assert!(app.hardware.mac_error().is_some());
+        let loaded = machine::load_machines(&app.config_path);
+        assert_eq!(loaded.machines[0].config.net_mac, before);
+        // Valid: stored, persisted, error cleared.
+        let _ = app.update(Message::Hardware(Hw::NetMacChanged(
+            "52:54:00:aa:bb:cc".to_string(),
+        )));
+        assert_eq!(app.active_config().net_mac, "52:54:00:aa:bb:cc");
+        assert!(app.hardware.mac_error().is_none());
+        let loaded = machine::load_machines(&app.config_path);
+        assert_eq!(loaded.machines[0].config.net_mac, "52:54:00:aa:bb:cc");
+        // A bad draft does not leak across a machine switch.
+        let _ = app.update(Message::Hardware(Hw::NetMacChanged("nope".to_string())));
+        assert!(app.hardware.mac_error().is_some());
+        app.create_machine("alpha".to_string(), LoadKind::System);
+        assert_eq!(app.active_config().name, "alpha");
+        assert!(app.hardware.mac_error().is_none());
+    }
+
+    #[test]
+    fn hardware_edits_from_each_node_persist_and_are_honored() {
+        let mut app = test_app();
+        // Boot node edits.
+        let _ = app.update(Message::Hardware(Hw::NodeSelected(HwNode::Boot)));
+        let _ = app.update(Message::Hardware(Hw::KernelPathChanged(
+            "/path/Image".to_string(),
+        )));
+        let _ = app.update(Message::Hardware(Hw::InitrdPathChanged(
+            "/path/initrd".to_string(),
+        )));
+        let _ = app.update(Message::Hardware(Hw::BootargsChanged(
+            "console=ttyS0 root=/dev/vda rw".to_string(),
+        )));
+        // Harts node: count + engine.
+        let _ = app.update(Message::Hardware(Hw::NodeSelected(HwNode::Harts)));
+        let _ = app.update(Message::Hardware(Hw::HartsChanged(4)));
+        let _ = app.update(Message::Hardware(Hw::EngineSelected(1)));
+        // Memory node: slider release.
+        let _ = app.update(Message::Hardware(Hw::NodeSelected(HwNode::Memory)));
+        let _ = app.update(Message::Hardware(Hw::RamSliderChanged(2)));
+        let _ = app.update(Message::Hardware(Hw::RamSliderReleased));
+        // Storage node: typed disk path.
+        let _ = app.update(Message::Hardware(Hw::NodeSelected(HwNode::Storage)));
+        let _ = app.update(Message::Hardware(Hw::DiskPathChanged(
+            "/path/rootfs.img".to_string(),
+        )));
+        // Network node: backend + MAC.
+        let _ = app.update(Message::Hardware(Hw::NodeSelected(HwNode::Network)));
+        let _ = app.update(Message::Hardware(Hw::NetBackendSelected(1)));
+        let _ = app.update(Message::Hardware(Hw::NetMacChanged(
+            "52:54:00:aa:bb:cc".to_string(),
+        )));
+        // Sound node: WAV backend + path.
+        let _ = app.update(Message::Hardware(Hw::NodeSelected(HwNode::Sound)));
+        let _ = app.update(Message::Hardware(Hw::SoundBackendSelected(1)));
+        let _ = app.update(Message::Hardware(Hw::SoundWavPathChanged(
+            "/tmp/out.wav".to_string(),
+        )));
+        // Everything persisted, and settings() carries it all
+        // to the emulator thread unchanged.
+        let loaded = machine::load_machines(&app.config_path);
+        let cfg = &loaded.machines[0].config;
+        assert_eq!(cfg.kernel_path, "/path/Image");
+        assert_eq!(cfg.initrd_path, "/path/initrd");
+        assert_eq!(cfg.bootargs, "console=ttyS0 root=/dev/vda rw");
+        assert_eq!(cfg.harts, 4);
+        assert_eq!(cfg.engine, Engine::Jit);
+        assert_eq!(cfg.ram_mb, 512);
+        assert_eq!(cfg.disk_path, "/path/rootfs.img");
+        assert_eq!(cfg.net_backend, NetBackendCfg::Loopback);
+        assert_eq!(cfg.net_mac, "52:54:00:aa:bb:cc");
+        assert_eq!(
+            cfg.sound_backend,
+            SoundBackendCfg::Wav("/tmp/out.wav".to_string())
+        );
+        let settings = cfg.settings().expect("edited config is loadable");
+        assert_eq!(settings.ram_size, 512 * 1024 * 1024);
+        assert_eq!(settings.harts, 4);
+        assert!(settings.jit);
+        assert_eq!(settings.net_mac, [0x52, 0x54, 0x00, 0xaa, 0xbb, 0xcc]);
+    }
+
+    #[test]
+    fn tree_selection_keeps_disk_and_ram_reload_semantics() {
+        let mut app = test_app();
+        let hello = write_temp("hello.elf", &demo_hello().unwrap());
+        {
+            let cfg = &mut app.machines[0].config;
+            cfg.kind = LoadKind::System;
+            cfg.elf_path = hello;
+        }
+        app.apply_elf_path(app.active_config().elf_path.clone());
+        wait_for(&mut app, |a| a.active_state() == MachineState::Paused);
+        // RAM release from the Memory node reloads, as before.
+        let _ = app.update(Message::Hardware(Hw::NodeSelected(HwNode::Memory)));
+        let _ = app.update(Message::Hardware(Hw::RamSliderChanged(1)));
+        let _ = app.update(Message::Hardware(Hw::RamSliderReleased));
+        assert_eq!(app.active_config().ram_mb, 256);
+        assert!(app.note.contains("reloading"), "{}", app.note);
+        wait_for(&mut app, |a| a.active_state() == MachineState::Paused);
+        // Disk pick from the Storage node reloads with the
+        // disk attached, as before.
+        let _ = app.update(Message::Hardware(Hw::NodeSelected(HwNode::Storage)));
+        let disk = write_temp("disk.img", &vec![0u8; 512 * 8]);
+        app.apply_disk_path(disk);
+        assert!(app.note.contains("reloading"), "{}", app.note);
+        wait_for(&mut app, |a| {
+            a.active_state() == MachineState::Paused && a.status.devices.blk
+        });
     }
 
     #[test]

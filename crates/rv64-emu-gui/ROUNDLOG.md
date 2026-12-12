@@ -17,6 +17,96 @@ push manifest; it is regenerable from
 `riscv-emulator-android/sample/hello/hello.elf`. `target/` is never
 pushed.
 
+## Risky GUI rebuild stage 3 — Hardware as a device tree (2026-12-11)
+
+Stage 3 of Joel's staged order: the Hardware pane is the
+mockup's device tree — Overview, Harts, Memory, Storage,
+Network, Display, Serial, Boot on the left, the selected
+node's editor on the right, curated to risky's actual
+platform. Presentation and editor completeness only: the
+config schema did not change, every stage-1 field is still
+honored at load, and the disk-pick / RAM-release reload
+behaviors are preserved exactly. Base: stage 2 pushed at
+`475c4a49` (remote re-verified before starting; local tree
+matched plus the local-only haystack test, untouched).
+
+What landed:
+
+- **Tree + editor** (`src/panes/hardware.rs`, rewritten):
+  nodes are data (`HwNode::ALL`) with a live value caption
+  under each label (hart count + engine, RAM size, disk
+  name, backend, …) read from the config. The stage-1
+  settings form's sections became the node editors; the
+  apply-at-load hint line stays on top, with per-node hints
+  where they matter. Hardware still never detaches.
+- **Sound node added** between Display and Serial: the
+  mockup tree names no home for virtio-snd's backend
+  setting, so one curated node was added and stated.
+  virtio-rng (nothing to configure) appears in the Overview
+  platform inventory; virtio-input sits under Display,
+  where it is used. No node exists without something real
+  behind it.
+- **Overview:** name + Rename/Delete, state, load kind,
+  configured-hardware summary, live loaded-guest line (hart
+  count, hart 0 mode/pc/satp, attached devices from the
+  status snapshot), and the fixed platform inventory
+  (virtio slots 0–5 with addresses/IRQs, UART, PLIC/CLINT,
+  framebuffer) as facts.
+- **Harts:** count editor + engine selector (the toolbar
+  toggle is stage 6; editing here is correct), live
+  loaded-guest hart line, and an honest note when the
+  loaded guest's count differs from the config.
+- **Memory:** the stage-1 slider with identical semantics,
+  plus the mockup readout — guest size, host total,
+  preserved-for-host (follows the thumb while dragging;
+  `host_ram::preserved_for_host_mb`, equals the reserve at
+  max guest), max guest, RAM placement/DTB facts. Unknown
+  host RAM says so and shows no invented numbers.
+- **Storage:** disk path + Browse (pick reloads a loaded
+  guest, preserved), real image facts (exact bytes, whole
+  512-byte sectors), honest no-disk and file-not-found
+  states, slot fact, attached-in-loaded-guest line.
+- **Network:** backend selector + MAC editor with
+  validation. An invalid MAC is refused with a visible
+  error and never stored — the pane holds it as a draft,
+  the config keeps the last valid address (stage 1 stored
+  every keystroke and failed at load). Drafts reset on
+  machine switch/create/delete.
+- **Display / Serial:** fixed platform facts only (gpu
+  slot, 1024×768 scanout fixed in the core, framebuffer,
+  input slot; 16550 UART address/IRQ) — no fake controls.
+  Bootargs stay under Boot; Serial points there.
+- **Boot:** kind selector, ELF/kernel/initrd paths with
+  Browse pickers (pick = fill + load staged, preserved),
+  bootargs, and the demo-hello entry point.
+- **User mode:** the tree shape never changes; system-only
+  nodes show their kept config values with the reason they
+  do not apply, instead of editors that would silently do
+  nothing. Overview/Boot work for every kind.
+
+**Test changes:** none removed or weakened. 9 new tests
+(GUI crate 77 → 86): tree node order/labels/system-only
+split; node summaries; disk facts none/missing/present;
+MAC draft validation transitions; preserved-for-host math
+(incl. reserve equality at max guest); node selection
+routing + every editor builds headless for every load kind;
+MAC refused/stored through the shell incl. persistence and
+draft reset on switch; edits from every node persist and
+`settings()` carries them; disk-pick and RAM-release reload
+semantics intact through the tree layout.
+
+**Verification:** baseline `cargo test --workspace` 578
+passed / 0 failed at `475c4a49`. After stage 3: **587
+passed / 0 failed**. `cargo clippy --workspace
+--all-targets`: 0 errors, pre-existing warnings only
+(rv-devices 3 lib + 2 test, rv-core 1, GUI large-enum 1 in
+untouched `emu_thread.rs`), none new. `rustfmt --check`
+clean on touched files. GUI-crate-only change
+(`panes/hardware.rs`, `host_ram.rs`, `app.rs` wiring +
+tests); zero rv-devices/core changes. Nothing pushed —
+Joel's on-box run is the visual verdict (tree, editors,
+readouts), and the push waits for his tap.
+
 ## Risky GUI rebuild stage 2 — detachable title-bar tabs (2026-12-11)
 
 Stage 2 of Joel's staged order: the four title-bar panes

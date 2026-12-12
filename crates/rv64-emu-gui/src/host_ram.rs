@@ -32,6 +32,17 @@ pub fn max_guest_mb(total_mb: u64) -> u64 {
         .max(RAM_DEFAULT_MB)
 }
 
+/// Host RAM left over with a `guest_mb` guest on a `total_mb`
+/// host — the Hardware → Memory "preserved for the host"
+/// readout, which follows the slider while it drags. At the
+/// max guest size this equals [`reserve_mb`] (unless the max
+/// was floored at the default on a tiny host); a hand-edited
+/// guest larger than the host saturates at zero rather than
+/// wrapping.
+pub fn preserved_for_host_mb(total_mb: u64, guest_mb: u64) -> u64 {
+    total_mb.saturating_sub(guest_mb)
+}
+
 /// Slider steps for a host with `total_mb` MiB (`None` = the
 /// host total could not be read): the fixed steps, capped at the
 /// guest max. Unknown host RAM offers the full list — its top
@@ -111,6 +122,24 @@ mod tests {
         // A tiny host still offers the default step, never zero.
         assert_eq!(max_guest_mb(1024), 128);
         assert_eq!(max_guest_mb(0), 128);
+    }
+
+    #[test]
+    fn preserved_for_host_follows_the_guest_size() {
+        // 16 GiB host: preserved shrinks as the guest grows,
+        // and at the max guest it is exactly the reserve.
+        assert_eq!(preserved_for_host_mb(16384, 128), 16256);
+        assert_eq!(preserved_for_host_mb(16384, 512), 15872);
+        assert_eq!(
+            preserved_for_host_mb(16384, max_guest_mb(16384)),
+            reserve_mb(16384)
+        );
+        assert_eq!(
+            preserved_for_host_mb(4096, max_guest_mb(4096)),
+            reserve_mb(4096)
+        );
+        // A hand-edited guest larger than the host saturates.
+        assert_eq!(preserved_for_host_mb(2048, 4096), 0);
     }
 
     #[test]
