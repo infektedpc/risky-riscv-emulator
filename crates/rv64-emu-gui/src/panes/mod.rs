@@ -10,11 +10,18 @@
 //! own window without rewriting its internals: the detached
 //! window renders the same `view` and routes the same messages.
 //!
-//! The two tab strips are data: [`TITLE_TABS`] (detachable in
+//! The two tab strips are data: [`TITLE_TABS`] (detachable,
 //! stage 2) and [`MAIN_TABS`] (never detach). Later stages add
 //! entries, not surgery — Console prepends to the title strip
 //! in stage 7 when virtio-console exists; Snapshots and
 //! Performance append to the main strip in stages 5 and 6.
+//!
+//! Stage 2 adds [`PaneHomes`], the pure detach/dock state
+//! model: every title-bar pane has exactly one home at a time
+//! — its tab, or its own window. The shell owns the window
+//! ids; this model owns which panes are out, what the tab
+//! strip shows, and where the main area falls back to when
+//! the visible pane tears off.
 
 pub mod debug;
 pub mod display;
@@ -44,6 +51,13 @@ impl PaneId {
             PaneId::Hardware => "Hardware",
         }
     }
+
+    /// Title-bar panes detach into their own windows;
+    /// main-strip panes (Hardware, later Snapshots and
+    /// Performance) never do.
+    pub fn detachable(self) -> bool {
+        TITLE_TABS.iter().any(|tab| tab.id == self)
+    }
 }
 
 /// One tab in a strip. Membership and order are data; the
@@ -71,6 +85,117 @@ pub const TITLE_TABS: &[TabDef] = &[
 pub const MAIN_TABS: &[TabDef] = &[TabDef {
     id: PaneId::Hardware,
 }];
+
+/// Which title-bar panes currently live in their own window
+/// instead of the tab bar (stage 2).
+///
+/// Invariants, enforced by the transitions below:
+///
+/// * A pane has exactly one home. Detaching an already
+///   detached pane and docking an already docked pane are
+///   no-ops that report `false`, so the shell can never open
+///   a second window for one pane — the Display pane in
+///   particular has one home, tab or window, never both.
+/// * Main-strip panes never detach.
+/// * A detached pane leaves the tab strip (mockup behavior);
+///   docking returns it to its natural place in
+///   [`TITLE_TABS`] order, because the strip is rendered by
+///   filtering the data definition.
+/// * Closing a detached window is a dock, never a loss: the
+///   shell routes the close event here.
+///
+/// Pane state itself (serial scrollback, log entries, the
+/// display frame) lives in the pane structs and is untouched
+/// by home changes — the same `view` renders in either home.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PaneHomes {
+    /// Detached panes, kept in [`TITLE_TABS`] order.
+    detached: Vec<PaneId>,
+}
+
+impl PaneHomes {
+    /// Every pane docked.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The startup layout: the Display starts detached in its
+    /// own window, as it did before stage 2 (Joel is used to
+    /// the guest display in a separate window, QEMU-style);
+    /// everything else starts docked. Docking the Display
+    /// brings its tab back.
+    pub fn startup() -> Self {
+        let mut homes = Self::new();
+        homes.detach(PaneId::Display);
+        homes
+    }
+
+    pub fn is_detached(&self, id: PaneId) -> bool {
+        self.detached.contains(&id)
+    }
+
+    /// Move a pane to its own window. Returns true when the
+    /// home changed; false for main-strip panes and panes
+    /// already detached (the shell focuses the existing
+    /// window instead of opening another).
+    pub fn detach(&mut self, id: PaneId) -> bool {
+        if !id.detachable() || self.is_detached(id) {
+            return false;
+        }
+        let order = |pane: PaneId| {
+            TITLE_TABS
+                .iter()
+                .position(|tab| tab.id == pane)
+                .unwrap_or(usize::MAX)
+        };
+        let at = self
+            .detached
+            .iter()
+            .position(|&pane| order(pane) > order(id))
+            .unwrap_or(self.detached.len());
+        self.detached.insert(at, id);
+        true
+    }
+
+    /// Move a pane back into the tab bar. Returns true when
+    /// the home changed; false when it was already docked.
+    pub fn dock(&mut self, id: PaneId) -> bool {
+        match self.detached.iter().position(|&pane| pane == id) {
+            Some(at) => {
+                self.detached.remove(at);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The panes currently out in their own windows, in
+    /// title-strip order.
+    pub fn detached_panes(&self) -> &[PaneId] {
+        &self.detached
+    }
+
+    /// What the title-bar strip shows: the docked title panes
+    /// in their natural order.
+    pub fn docked_title_tabs(&self) -> Vec<PaneId> {
+        TITLE_TABS
+            .iter()
+            .map(|tab| tab.id)
+            .filter(|id| !self.is_detached(*id))
+            .collect()
+    }
+
+    /// Where the main area lands when the visible pane tears
+    /// off: the first docked title-bar tab, or Hardware when
+    /// every title-bar pane is out as a window (mockup
+    /// fallback rule).
+    pub fn fallback_view(&self) -> PaneId {
+        self.docked_title_tabs()
+            .first()
+            .copied()
+            .unwrap_or(PaneId::Hardware)
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -100,6 +225,74 @@ mod tests {
             assert!(seen.contains(&id), "{id:?} must have a tab");
             assert!(!id.label().is_empty());
         }
+    }
+
+    #[test]
+    fn detach_dock_transitions_and_strip_contents() {
+        let mut homes = PaneHomes::new();
+        assert_eq!(
+            homes.docked_title_tabs(),
+            vec![PaneId::Display, PaneId::Serial, PaneId::Log, PaneId::Debug]
+        );
+        // Detach removes the tab; the rest keep their order.
+        assert!(homes.detach(PaneId::Serial));
+        assert!(homes.is_detached(PaneId::Serial));
+        assert_eq!(
+            homes.docked_title_tabs(),
+            vec![PaneId::Display, PaneId::Log, PaneId::Debug]
+        );
+        // Detaching again is a no-op: one pane, one window.
+        assert!(!homes.detach(PaneId::Serial));
+        assert_eq!(homes.detached_panes(), &[PaneId::Serial]);
+        // Docking returns the tab to its natural place.
+        assert!(homes.dock(PaneId::Serial));
+        assert!(!homes.is_detached(PaneId::Serial));
+        assert_eq!(
+            homes.docked_title_tabs(),
+            vec![PaneId::Display, PaneId::Serial, PaneId::Log, PaneId::Debug]
+        );
+        // Docking a docked pane is a no-op.
+        assert!(!homes.dock(PaneId::Serial));
+    }
+
+    #[test]
+    fn main_strip_panes_never_detach() {
+        let mut homes = PaneHomes::new();
+        assert!(!PaneId::Hardware.detachable());
+        assert!(!homes.detach(PaneId::Hardware));
+        assert!(!homes.is_detached(PaneId::Hardware));
+        assert!(homes.detached_panes().is_empty());
+    }
+
+    #[test]
+    fn startup_has_display_detached_only() {
+        let homes = PaneHomes::startup();
+        assert!(homes.is_detached(PaneId::Display));
+        assert_eq!(homes.detached_panes(), &[PaneId::Display]);
+        assert_eq!(
+            homes.docked_title_tabs(),
+            vec![PaneId::Serial, PaneId::Log, PaneId::Debug]
+        );
+    }
+
+    #[test]
+    fn fallback_view_walks_docked_tabs_then_hardware() {
+        let mut homes = PaneHomes::startup();
+        assert_eq!(homes.fallback_view(), PaneId::Serial);
+        homes.detach(PaneId::Serial);
+        assert_eq!(homes.fallback_view(), PaneId::Log);
+        homes.detach(PaneId::Log);
+        homes.detach(PaneId::Debug);
+        assert_eq!(homes.fallback_view(), PaneId::Hardware);
+        assert!(homes.docked_title_tabs().is_empty());
+        // Detached list stays in title-strip order however
+        // the panes tore off.
+        assert_eq!(
+            homes.detached_panes(),
+            &[PaneId::Display, PaneId::Serial, PaneId::Log, PaneId::Debug]
+        );
+        homes.dock(PaneId::Debug);
+        assert_eq!(homes.fallback_view(), PaneId::Debug);
     }
 
     #[test]

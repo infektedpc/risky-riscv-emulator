@@ -17,6 +17,101 @@ push manifest; it is regenerable from
 `riscv-emulator-android/sample/hello/hello.elf`. `target/` is never
 pushed.
 
+## Risky GUI rebuild stage 2 — detachable title-bar tabs (2026-12-11)
+
+Stage 2 of Joel's staged order: the four title-bar panes
+(Display, Serial / UART, Emulator Log, Debug) tear off into
+their own windows and dock back, keeping all state. Window
+management only — no pane internals were rewritten; the same
+pane `view` renders in either home and the same messages
+route, exactly as stage 1 architected. Base: stage 1 pushed
+at `7b2b5c3e` (remote re-verified before starting; local tree
+matched plus the local-only haystack test, untouched).
+
+What landed:
+
+- **State model** (`src/panes/mod.rs`): `PaneHomes` — which
+  title panes are out in windows. One pane, one home:
+  detach-when-detached and dock-when-docked are no-ops
+  reporting false, main-strip panes never detach, a detached
+  pane leaves the tab strip and docking returns it to its
+  natural place, fallback view is the first docked title tab
+  or Hardware when all four are out (mockup rules).
+- **Detach routes (all real):** drag a tab down out of the
+  tab bar (>40 px down from the press; sideways drags never
+  detach), double-click the tab, or its ↗ pop-out button
+  (mockup `.popout`). Tabs are mouse areas, not buttons — a
+  button captures the press and would hide it from drag
+  tracking — with shell-tracked hover styling in the same
+  palette. Drag tracking uses `event::listen_with` (window
+  id + capture status): keyboard still forwards ignored
+  events only (text fields keep their keys, virtio-input
+  arming unchanged), mouse moves/releases are followed in
+  the main window under Wayland's implicit pointer grab.
+- **Dock routes:** ⇥ Dock back button in the detached
+  window's header strip (mockup float-head: pane label,
+  `risky — <machine>`, amber dock button), double-click that
+  strip, or close the window — close docks, a pane is never
+  lost, the emulator keeps running. Docking shows the pane.
+- **Drag-window-back-to-dock: not possible on Wayland, not
+  faked.** Evidence from the pinned libcosmic/iced
+  (`ecc5fe4`): detached windows are server-decorated, so the
+  compositor owns the move grab and the app receives no
+  pointer events during it; `window::Event::Opened` position
+  is documented "Not available in Wayland" and there is no
+  global-pointer or window-position feed to detect overlap
+  with the tab bar. So no "Release to dock" hint exists;
+  docking is button / double-click / close. (Client-side
+  decorations with `window::drag` would not change this —
+  still a compositor grab with no position feedback.)
+- **Display unified:** one Display pane, two homes. It
+  starts detached in its own 1024×768 window, as before
+  stage 2 (Joel's QEMU-style display window is the default);
+  its tab is absent while detached and returns on dock.
+  The old Show/Hide window button is gone — detach/dock
+  replaces it. Detaching an already-detached pane focuses
+  its window instead of opening a second one. Display
+  keyboard disarms on any home change.
+- **Live detached panes:** guest output keeps flowing into a
+  detached Serial window (scroll snap by widget id; only one
+  home renders at a time so ids stay unique), registers keep
+  updating in detached Debug, keyboard input works in
+  detached Serial (its input line) and detached Display
+  (armed forwarding, any window). Machine switching, Stop,
+  Reset, Run/Pause keep stage-1 semantics with panes out; a
+  detached pane follows the active machine, and window
+  titles (`risky — <machine> · <pane>`) re-title on switch/
+  rename. The Emulator Log narrates detach/dock with the
+  mockup's lines.
+- **Quit/persistence:** detached layout is session state
+  only, never written to `machines.json`; quitting with
+  panes detached cannot corrupt machine configs (persisted
+  on every mutation as before). Next launch: Display
+  detached, the rest docked.
+
+**Test changes:** none removed or weakened. 13 new tests
+(GUI crate 64 → 77): `PaneHomes` transitions/strip contents/
+startup/fallback/Hardware-never-detaches; detach-dock
+round-trip preserving serial scrollback + input + log filter
+with narration asserted; close-window-docks (+ unknown-window
+close ignored); display single-window invariant; all-four-
+detached fallback + headless view construction; tab drag
+down detaches / release cancels / sideways never detaches;
+detached pane follows machine switch + titles; detach/dock
+never touches the config file; display keyboard disarms on
+home change.
+
+**Verification:** baseline `cargo test --workspace` 565
+passed / 0 failed at `7b2b5c3e`. After stage 2: **578 passed
+/ 0 failed**. `cargo clippy --workspace --all-targets`: 0
+errors, pre-existing warnings only (rv-devices 3 lib + 2
+test, rv-core 1, GUI large-enum 1 in untouched
+`emu_thread.rs`), none new. `rustfmt --check` clean on
+touched files. GUI-crate-only change; zero rv-devices/core
+changes. Nothing pushed — Joel's on-box run is the visual
+verdict (drag feel, tab strip, detached windows), and the
+push waits for his tap.
+
 ## Risky GUI rebuild stage 1 — shell + machine list (2026-12-11)
 
 Joel sent the Risky GUI mockup (interactive HTML + rationale,

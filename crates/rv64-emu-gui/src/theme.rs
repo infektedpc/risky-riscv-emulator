@@ -49,6 +49,8 @@ pub const AMBER: Color = hex(0xe8a33d);
 pub const AMBER_TEXT: Color = hex(0xf4c87e);
 pub const AMBER_BG: Color = hex(0x3d2c10);
 pub const AMBER_BORDER: Color = hex(0x6b4d1a);
+/// Mockup `.dock-btn` resting background (hover is AMBER_BG).
+pub const DOCK_BG: Color = hex(0x241b0e);
 pub const RED: Color = hex(0xe0655a);
 pub const BLUE: Color = hex(0x5aa9e6);
 
@@ -141,6 +143,42 @@ pub fn tab_class(selected: bool) -> cosmic::theme::Button {
             (PANEL, Color::TRANSPARENT, APP_INK),
         )
     }
+}
+
+/// Title-bar tab as a container (stage 2): the detachable
+/// tabs are mouse areas, not buttons — a button captures the
+/// press, which would hide it from the drag-to-detach
+/// tracking — so the tab body is a styled container with the
+/// same colors as [`tab_class`]. Hover is tracked by the
+/// shell and passed in.
+pub fn tab_container_class(selected: bool, hovered: bool) -> cosmic::theme::Container<'static> {
+    let (bg, border, text) = if selected {
+        (RAISED, APP_LINE, if hovered { INK } else { APP_INK })
+    } else if hovered {
+        (PANEL, Color::TRANSPARENT, APP_INK)
+    } else {
+        (Color::TRANSPARENT, Color::TRANSPARENT, APP_MUTED)
+    };
+    cosmic::theme::Container::custom(move |_theme| cosmic::iced::widget::container::Style {
+        background: Some(Background::Color(bg)),
+        border: Border {
+            color: border,
+            width: 1.0,
+            radius: 6.0.into(),
+        },
+        text_color: Some(text),
+        ..Default::default()
+    })
+}
+
+/// The "⇥ Dock back" button in a detached pane window
+/// (mockup `.dock-btn`): amber family, so docking reads as
+/// the way home.
+pub fn dock_class() -> cosmic::theme::Button {
+    custom_button(
+        (DOCK_BG, AMBER_BORDER, AMBER_TEXT),
+        (AMBER_BG, AMBER_BORDER, AMBER_TEXT),
+    )
 }
 
 /// Machine rail item. Selected: raised surface with border

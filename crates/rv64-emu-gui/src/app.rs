@@ -34,9 +34,26 @@
 //! The emulator runs on a background thread
 //! ([`crate::emu_thread`]); this UI polls its event channel on
 //! a 50 ms timer subscription. Panes are self-contained
-//! modules ([`crate::panes`]) so stage 2 can detach them into
-//! their own windows; the display already has its own window,
-//! opened at startup and reopenable from the Display pane.
+//! modules ([`crate::panes`]).
+//!
+//! Stage 2: the four title-bar panes detach into their own
+//! windows and dock back, keeping all state (the pane structs
+//! never move — only which window renders them). Tear off by
+//! dragging a tab down out of the tab bar, double-clicking
+//! it, or its ↗ pop-out button; dock back with the detached
+//! window's "⇥ Dock back" button, double-clicking its header
+//! strip, or closing the window (close = dock, a pane is
+//! never lost). Dragging a detached window back onto the tab
+//! bar is not possible on Wayland — the compositor owns
+//! window moves and gives the app neither global pointer
+//! positions nor window positions — so docking is the button
+//! / double-click / close routes. The Display pane starts
+//! detached, as its window did before stage 2; docking it
+//! brings its tab back. One pane, one home, never two
+//! windows for the same pane. Detached layout is session
+//! state only: it is not persisted, and quitting with panes
+//! detached cannot corrupt the machine configs (they are
+//! saved on every mutation, homes never enter the file).
 //!
 //! The GUI cannot run in the sandbox (no display / Wayland
 //! compositor); verification there is build / test / clippy /
@@ -49,7 +66,7 @@ use std::time::{Duration, Instant};
 
 use cosmic::app::{ApplicationExt, Core, Task};
 use cosmic::iced::widget::scrollable::{snap_to, RelativeOffset};
-use cosmic::iced::{event, keyboard, window, Length};
+use cosmic::iced::{event, keyboard, mouse, window, Length, Point};
 use cosmic::widget::{self, Id as WidgetId};
 use cosmic::{Application, Element};
 
@@ -58,7 +75,7 @@ use crate::host_ram;
 use crate::machine::{
     self, Engine, LoadKind, Machine, MachineConfig, MachineState, NetBackendCfg, SoundBackendCfg,
 };
-use crate::panes::{self, PaneId};
+use crate::panes::{self, PaneHomes, PaneId};
 use crate::panes::{
     debug::DebugPane, display::DisplayPane, hardware::HardwarePane, log::LogPane,
     serial::SerialPane,
@@ -70,9 +87,12 @@ use crate::theme;
 pub enum Message {
     /// Timer tick: drain the emulator event channel.
     Poll,
-    /// A raw iced event (keyboard for virtio-input). Boxed: the
-    /// event type is far larger than the other variants.
-    IcedEvent(Box<cosmic::iced::Event>),
+    /// A raw iced event with its window: keyboard for
+    /// virtio-input (ignored events only, so text fields keep
+    /// their keys) and mouse moves/releases for tab drag
+    /// tracking. Boxed: the event type is far larger than the
+    /// other variants.
+    IcedEvent(window::Id, Box<cosmic::iced::Event>),
     /// The one Run/Pause toggle: Pause while running, Run
     /// (resume or fresh boot) otherwise.
     RunPauseToggle,
@@ -111,10 +131,42 @@ pub enum Message {
     InitrdDialogFailed(String),
     DiskFilePicked(Option<String>),
     DiskDialogFailed(String),
-    /// The display window finished opening.
-    DisplayWindowOpened(window::Id),
-    /// A window closed; only the display window's id matters.
-    DisplayWindowClosed(window::Id),
+    /// Tear a title-bar pane off into its own window (↗
+    /// button, double-click, or drag down out of the tab bar).
+    DetachPane(PaneId),
+    /// Dock a detached pane back into the tab bar (Dock back
+    /// button or double-click on the detached header strip).
+    DockPane(PaneId),
+    /// A press on a title-bar tab: select it and arm the
+    /// drag-to-detach tracking.
+    TabPressed(PaneId),
+    /// A double-press on a title-bar tab: detach it.
+    TabDoublePressed(PaneId),
+    /// Pointer entered/left a title-bar tab (hover styling).
+    TabHover(PaneId, bool),
+    /// A detached pane window finished opening; set its title.
+    PaneWindowOpened(PaneId, window::Id),
+    /// A window closed. Closing a detached pane window docks
+    /// the pane back — a pane is never lost.
+    PaneWindowClosed(window::Id),
+}
+
+/// How far down (logical px from the press) a tab drag must
+/// travel to tear the pane off. The header bar is ~40 px
+/// tall, so this is "clearly out of the tab bar", matching
+/// the mockup's drag-down gesture; sideways drags along the
+/// bar never detach.
+const TAB_DRAG_DETACH_DY: f32 = 40.0;
+
+/// A tab press being tracked for drag-to-detach. `press_y`
+/// is the main-window cursor y at the press, when known and
+/// inside the header bar; otherwise the first move anchors
+/// it, so a stale cursor position can never tear a tab off
+/// by itself.
+#[derive(Debug, Clone, Copy)]
+struct TabDrag {
+    pane: PaneId,
+    press_y: Option<f32>,
 }
 
 /// Which dialog is open, if any.
@@ -308,11 +360,26 @@ pub struct App {
     /// Step was pressed while powered off: step once loaded.
     pending_step: bool,
     mips: MipsTracker,
-    /// The display window's id while it is open (None = closed).
-    /// The emulator keeps running when it is closed.
-    display_window: Option<window::Id>,
+    /// Which title-bar panes are out in their own windows
+    /// (stage 2 state model; see `panes::PaneHomes`).
+    homes: PaneHomes,
+    /// Window id per detached pane. Invariant: a pane is in
+    /// `homes.detached_panes()` exactly when it has an entry
+    /// here — one pane, one window, never two.
+    pane_windows: Vec<(PaneId, window::Id)>,
+    /// Title-bar tab under the pointer (hover styling; the
+    /// tabs are mouse areas, not buttons, so the shell
+    /// tracks hover itself).
+    hovered_tab: Option<PaneId>,
+    /// Tab press being tracked for drag-to-detach.
+    tab_drag: Option<TabDrag>,
+    /// Last cursor position seen in the main window.
+    main_cursor: Option<Point>,
     /// Last title pushed to the header bar (avoid churn).
     header_title: String,
+    /// Machine name the detached window titles were last set
+    /// for (avoid churn; rename/switch re-titles them).
+    titles_machine: String,
 }
 
 impl App {
@@ -843,26 +910,163 @@ impl App {
         }
     }
 
-    /// Settings for the display window: a real server-decorated
-    /// window (KWin draws the frame on Plasma/Wayland, so it can
-    /// be moved, resized and closed like QEMU's GTK display
-    /// window), sized to the usual guest frame, resizable.
-    /// `exit_on_close_request` stays true (the default): closing
-    /// it closes only that window, never the app.
-    fn display_window_settings() -> window::Settings {
+    /// Settings for a detached pane window: a real
+    /// server-decorated window (KWin draws the frame on
+    /// Plasma/Wayland, so it moves, resizes and closes like
+    /// QEMU's GTK display window), resizable. Sizes follow
+    /// the mockup's floating windows; the Display keeps its
+    /// 1024×768 guest-frame size from before stage 2.
+    /// `exit_on_close_request` stays true (the default):
+    /// closing it closes only that window, never the app —
+    /// and the close docks the pane back.
+    fn pane_window_settings(pane: PaneId) -> window::Settings {
+        let (size, min_size) = match pane {
+            PaneId::Display => ((1024.0, 768.0), (320.0, 240.0)),
+            PaneId::Debug => ((900.0, 560.0), (480.0, 300.0)),
+            _ => ((720.0, 520.0), (400.0, 280.0)),
+        };
         window::Settings {
-            size: cosmic::iced::Size::new(1024.0, 768.0),
-            min_size: Some(cosmic::iced::Size::new(320.0, 240.0)),
+            size: cosmic::iced::Size::new(size.0, size.1),
+            min_size: Some(cosmic::iced::Size::new(min_size.0, min_size.1)),
             ..Default::default()
         }
     }
+
+    /// The detached window id for a pane, if it is out.
+    fn window_for(&self, pane: PaneId) -> Option<window::Id> {
+        self.pane_windows
+            .iter()
+            .find(|(id, _)| *id == pane)
+            .map(|(_, window)| *window)
+    }
+
+    /// The pane a detached window belongs to, if any.
+    fn pane_for_window(&self, window: window::Id) -> Option<PaneId> {
+        self.pane_windows
+            .iter()
+            .find(|(_, id)| *id == window)
+            .map(|(pane, _)| *pane)
+    }
+
+    /// Detached window title: machine + pane, so a window on
+    /// another monitor still says what it belongs to. Follows
+    /// the active machine, like the pane contents do.
+    fn pane_window_title(&self, pane: PaneId) -> String {
+        format!("risky — {} · {}", self.active_config().name, pane.label())
+    }
+
+    /// The pane the main area actually shows: `view`, unless
+    /// that pane is detached (its window is its home), in
+    /// which case the fallback docked pane. Detach/dock keep
+    /// `view` valid; this is the belt-and-braces guard that
+    /// a detached pane is never also rendered in the main
+    /// window (one pane, one home).
+    fn effective_view(&self) -> PaneId {
+        if self.homes.is_detached(self.view) {
+            self.homes.fallback_view()
+        } else {
+            self.view
+        }
+    }
+
+    /// Tear a title-bar pane off into its own window, keeping
+    /// all its state (the pane struct does not move; only
+    /// the rendering window changes, so serial scrollback,
+    /// log contents/filter, registers and the display frame
+    /// all survive, and guest output keeps flowing into the
+    /// detached window). Already detached: focus the
+    /// existing window instead of opening a second one.
+    fn detach_pane(&mut self, pane: PaneId) -> Task<Message> {
+        if !self.homes.detach(pane) {
+            return match self.window_for(pane) {
+                Some(id) => window::gain_focus(id),
+                None => Task::none(),
+            };
+        }
+        let (id, spawn) = window::open(Self::pane_window_settings(pane));
+        self.pane_windows.push((pane, id));
+        debug_assert_eq!(
+            self.homes.detached_panes().len(),
+            self.pane_windows.len(),
+            "one window per detached pane"
+        );
+        if pane == PaneId::Display {
+            // Focus is moving to a new window; host keys must
+            // not keep flowing to the guest unnoticed.
+            self.display.disarm_keyboard();
+        }
+        if self.view == pane {
+            self.view = self.homes.fallback_view();
+        }
+        self.hovered_tab = None;
+        self.tab_drag = None;
+        self.note_info(format!("{} detached into its own window", pane.label()));
+        spawn.map(move |id| cosmic::Action::App(Message::PaneWindowOpened(pane, id)))
+    }
+
+    /// Dock a detached pane back into the tab bar and show
+    /// it (mockup `dockTab`). `close_window` is true when
+    /// docking from the Dock back button / header
+    /// double-click (the window still exists and must be
+    /// closed) and false when the window already closed
+    /// (the close event is the dock). State is untouched.
+    fn dock_pane(&mut self, pane: PaneId, close_window: bool) -> Task<Message> {
+        if !self.homes.dock(pane) {
+            return Task::none();
+        }
+        let window = self
+            .pane_windows
+            .iter()
+            .position(|(id, _)| *id == pane)
+            .map(|at| self.pane_windows.remove(at).1);
+        if pane == PaneId::Display {
+            self.display.disarm_keyboard();
+        }
+        self.view = pane;
+        self.note_info(format!("{} docked back into the main window", pane.label()));
+        match (close_window, window) {
+            (true, Some(id)) => window::close(id),
+            _ => Task::none(),
+        }
+    }
+
+    /// A window closed. A detached pane window closing docks
+    /// its pane back into the tab bar — a pane is never
+    /// lost, and the emulator keeps running. Any other
+    /// window (the main window included) is ignored here;
+    /// quitting is libcosmic's exit-on-main-close, and the
+    /// machine configs are already persisted.
+    fn pane_window_closed(&mut self, window: window::Id) -> Task<Message> {
+        match self.pane_for_window(window) {
+            Some(pane) => self.dock_pane(pane, false),
+            None => Task::none(),
+        }
+    }
+
+    /// Re-title detached windows when the active machine
+    /// changes (switch, rename, create, delete): they follow
+    /// the active machine like their contents do.
+    fn sync_window_titles(&mut self) -> Task<Message> {
+        let name = self.active_config().name.clone();
+        if name == self.titles_machine {
+            return Task::none();
+        }
+        self.titles_machine = name;
+        let tasks: Vec<Task<Message>> = self
+            .pane_windows
+            .clone()
+            .into_iter()
+            .map(|(pane, id)| self.set_window_title(self.pane_window_title(pane), id))
+            .collect();
+        Task::batch(tasks)
+    }
 }
 
-/// Background style for the display window: the mockup's dark
-/// shell color, so the display window matches the main window.
-/// Square, borderless: the display window is server-decorated,
-/// so a rounded container would leave transparent slivers in
-/// the corners. (The old shell used the theme window
+/// Background style for detached pane windows: the mockup's
+/// dark shell color, so they match the main window. Square,
+/// borderless: detached windows are server-decorated, so a
+/// rounded container would leave transparent slivers in the
+/// corners. (The old shell used the theme window
 /// background; with the custom Risky theme the palette color
 /// is the match.)
 fn display_background_style(
@@ -933,12 +1137,14 @@ impl Application for App {
         // reserve for the host OS (see `host_ram`).
         let host_ram_mb = host_ram::host_total_mb();
         let ram_steps = host_ram::steps_for_host(host_ram_mb);
-        // The display opens in its own window at startup, like
-        // QEMU's separate display window. The id is known as soon
-        // as `window::open` returns, so it is stored right away;
-        // the task reports back when the window actually opens,
-        // and the title is set then (see `DisplayWindowOpened`).
-        let (display_id, spawn_display) = window::open(Self::display_window_settings());
+        // The Display pane starts detached in its own window,
+        // like QEMU's separate display window and as before
+        // stage 2; its tab returns when it docks. The id is
+        // known as soon as `window::open` returns, so it is
+        // stored right away; the task reports back when the
+        // window actually opens, and the title is set then
+        // (see `PaneWindowOpened`).
+        let (display_id, spawn_display) = window::open(Self::pane_window_settings(PaneId::Display));
         let mut app = Self {
             core,
             cmd_tx,
@@ -970,8 +1176,13 @@ impl Application for App {
             pending_run: false,
             pending_step: false,
             mips: MipsTracker::new(),
-            display_window: Some(display_id),
+            homes: PaneHomes::startup(),
+            pane_windows: vec![(PaneId::Display, display_id)],
+            hovered_tab: None,
+            tab_drag: None,
+            main_cursor: None,
             header_title: String::new(),
+            titles_machine: String::new(),
         };
         if let Some(warning) = loaded.warning {
             app.note_warn(warning);
@@ -982,12 +1193,17 @@ impl Application for App {
             app.machines.len(),
             app.active_config().name
         ));
+        app.log.info(
+            "Display starts in its own window — ⇥ Dock back (or closing it)              returns it to the tab bar",
+        );
         app.sync_header_title();
+        app.titles_machine = app.active_config().name.clone();
         (
             app,
             Task::batch(vec![
                 cosmic::command::set_theme(theme::risky_theme()),
-                spawn_display.map(|id| cosmic::Action::App(Message::DisplayWindowOpened(id))),
+                spawn_display
+                    .map(|id| cosmic::Action::App(Message::PaneWindowOpened(PaneId::Display, id))),
             ]),
         )
     }
@@ -995,23 +1211,43 @@ impl Application for App {
     fn subscription(&self) -> cosmic::iced::Subscription<Self::Message> {
         cosmic::iced::Subscription::batch(vec![
             cosmic::iced::time::every(Duration::from_millis(50)).map(|_| Message::Poll),
-            event::listen().map(|e| Message::IcedEvent(Box::new(e))),
-            // Reports when any window closes — the display window
-            // included, whether the user closed it from the WM or
-            // the app did (see `DisplayWindowClosed`).
-            window::close_events().map(Message::DisplayWindowClosed),
+            // Raw events with their window. Keyboard: ignored
+            // events only, exactly as `event::listen` behaved,
+            // so keys captured by text fields never reach the
+            // virtio-input forwarding. Mouse moves and left
+            // releases: any status, for tab drag-to-detach
+            // tracking (a tab press is captured by the tab's
+            // mouse area, and the drag must still be followed
+            // once the pointer leaves the tab).
+            event::listen_with(|ev, status, window| match &ev {
+                cosmic::iced::Event::Keyboard(_) if status == event::Status::Ignored => {
+                    Some(Message::IcedEvent(window, Box::new(ev)))
+                }
+                cosmic::iced::Event::Mouse(mouse::Event::CursorMoved { .. })
+                | cosmic::iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                    Some(Message::IcedEvent(window, Box::new(ev)))
+                }
+                _ => None,
+            }),
+            // Reports when any window closes — detached pane
+            // windows included, whether the user closed them
+            // from the WM or the app did. Closing one docks
+            // its pane back (see `PaneWindowClosed`).
+            window::close_events().map(Message::PaneWindowClosed),
         ])
     }
 
     fn update(&mut self, message: Self::Message) -> Task<Self::Message> {
         let task = self.update_inner(message);
         self.sync_header_title();
-        task
+        let titles = self.sync_window_titles();
+        Task::batch(vec![task, titles])
     }
 
-    /// Title-bar tabs (detachable from stage 2).
+    /// Title-bar tabs: the docked title panes, each
+    /// detachable (drag down, double-click, or ↗).
     fn header_center(&self) -> Vec<Element<'_, Self::Message>> {
-        vec![tab_strip(panes::TITLE_TABS, self.view)]
+        vec![self.title_tab_strip()]
     }
 
     /// Mode pill: privilege · paging of the current hart.
@@ -1209,32 +1445,28 @@ impl Application for App {
         .into()
     }
 
-    /// Constructs the view for the display window. libcosmic
-    /// calls this for every window that is not the main one;
-    /// the only such window this app ever opens is the display
-    /// window, so anything else gets a plain label instead of
-    /// the default panic. The display pane renders the same
-    /// view as its tab.
+    /// Constructs the view for a detached pane window.
+    /// libcosmic calls this for every window that is not the
+    /// main one; the only such windows this app opens are
+    /// detached panes, so anything else gets a plain label
+    /// instead of the default panic. The pane renders the
+    /// same view as its tab, under a header strip with the
+    /// Dock back button (mockup float-head).
     fn view_window(&self, id: window::Id) -> Element<'_, Self::Message> {
-        if Some(id) == self.display_window {
-            widget::container(
-                self.display
-                    .view(self.loaded_mode, true)
-                    .map(Message::Display),
-            )
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .class(cosmic::theme::Container::custom(display_background_style))
-            .into()
-        } else {
-            widget::text("Unknown window").into()
+        match self.pane_for_window(id) {
+            Some(pane) => widget::container(self.detached_view(pane))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .class(cosmic::theme::Container::custom(display_background_style))
+                .into(),
+            None => widget::text("Unknown window").into(),
         }
     }
 }
 
-/// A tab strip rendered from its data definition. Stage 2 adds
-/// drag-to-detach on the title strip's tabs; the strip itself
-/// stays data-driven.
+/// A tab strip rendered from its data definition (the
+/// main-area strip; its panes never detach, so plain buttons
+/// are right there).
 fn tab_strip(tabs: &[panes::TabDef], active: PaneId) -> Element<'_, Message> {
     widget::row(
         tabs.iter()
@@ -1270,30 +1502,7 @@ impl App {
                 }
                 Task::batch(tasks)
             }
-            Message::IcedEvent(ev) => {
-                // Keyboard -> virtio-input, only while armed
-                // (arming is a deliberate click on the display or
-                // the toggle button, so typing in text fields
-                // never leaks keys into the guest).
-                if !self.display.keyboard_armed() {
-                    return Task::none();
-                }
-                let cosmic::iced::Event::Keyboard(key_ev) = *ev else {
-                    return Task::none();
-                };
-                let (key, pressed) = match key_ev {
-                    keyboard::Event::KeyPressed { key, .. } => (key, true),
-                    keyboard::Event::KeyReleased { key, .. } => (key, false),
-                    _ => return Task::none(),
-                };
-                if let Some(code) = DisplayPane::key_code(&key) {
-                    self.send(Command::InputEvent(rv_devices::InputEvent::key(
-                        code, pressed,
-                    )));
-                    self.send(Command::InputEvent(rv_devices::InputEvent::syn()));
-                }
-                Task::none()
-            }
+            Message::IcedEvent(window, ev) => self.iced_event(window, *ev),
             Message::RunPauseToggle => {
                 self.run_pause_toggle();
                 Task::none()
@@ -1347,9 +1556,46 @@ impl App {
                 Task::none()
             }
             Message::SelectView(pane) => {
+                if self.homes.is_detached(pane) {
+                    // Selecting a detached pane focuses its
+                    // window (mockup showTab bring-to-front);
+                    // the main area keeps its docked pane.
+                    match self.window_for(pane) {
+                        Some(id) => window::gain_focus(id),
+                        None => Task::none(),
+                    }
+                } else {
+                    self.view = pane;
+                    Task::none()
+                }
+            }
+            Message::DetachPane(pane) => self.detach_pane(pane),
+            Message::DockPane(pane) => self.dock_pane(pane, true),
+            Message::TabPressed(pane) => {
+                // Select on press (browser-tab behavior) and
+                // arm drag-to-detach. The press y comes from
+                // the last main-window cursor position; it is
+                // only trusted inside the header bar.
                 self.view = pane;
+                self.tab_drag = Some(TabDrag {
+                    pane,
+                    press_y: self.main_cursor.map(|pos| pos.y).filter(|y| *y <= 80.0),
+                });
                 Task::none()
             }
+            Message::TabDoublePressed(pane) => self.detach_pane(pane),
+            Message::TabHover(pane, entered) => {
+                if entered {
+                    self.hovered_tab = Some(pane);
+                } else if self.hovered_tab == Some(pane) {
+                    self.hovered_tab = None;
+                }
+                Task::none()
+            }
+            Message::PaneWindowOpened(pane, id) => {
+                self.set_window_title(self.pane_window_title(pane), id)
+            }
+            Message::PaneWindowClosed(id) => self.pane_window_closed(id),
             Message::DialogNameChanged(name) => {
                 match &mut self.dialog {
                     Some(DialogState::NewMachine { name: n, error, .. })
@@ -1424,7 +1670,6 @@ impl App {
                     });
                     Task::none()
                 }
-                Some(crate::panes::display::Action::ToggleWindow) => self.toggle_display_window(),
                 None => Task::none(),
             },
             Message::Serial(msg) => {
@@ -1480,43 +1725,68 @@ impl App {
                 self.note_error(format!("file dialog failed: {why}"));
                 Task::none()
             }
-            Message::DisplayWindowOpened(id) => {
-                self.display_window = Some(id);
-                self.set_window_title("Risky — Display".to_string(), id)
-            }
-            Message::DisplayWindowClosed(id) => {
-                // The user closed the display window from the WM
-                // (or it closed another way): forget it so the
-                // Display pane button flips back to "Show window"
-                // and a later toggle opens a fresh window. A
-                // close for any other window is ignored. The
-                // emulator keeps running — closing the display
-                // never stops the guest.
-                if self.display_window == Some(id) {
-                    self.display_window = None;
-                    self.display.disarm_keyboard();
-                }
-                Task::none()
-            }
         }
     }
 
-    fn toggle_display_window(&mut self) -> Task<Message> {
-        if let Some(id) = self.display_window.take() {
-            // Hide: close the window. The state is cleared here
-            // so the button flips immediately; the close_events
-            // subscription also reports the close, but by then
-            // there is nothing to clear. The emulator is
-            // untouched and keeps running.
-            self.display.disarm_keyboard();
-            window::close(id)
-        } else {
-            // Show: open a fresh display window. Same settings
-            // as at startup; the title is set when the open task
-            // reports back.
-            let (id, spawn) = window::open(Self::display_window_settings());
-            self.display_window = Some(id);
-            spawn.map(|id| cosmic::Action::App(Message::DisplayWindowOpened(id)))
+    /// Raw iced events (see the subscription filter):
+    /// keyboard for virtio-input, mouse for tab drag.
+    fn iced_event(&mut self, window: window::Id, ev: cosmic::iced::Event) -> Task<Message> {
+        match ev {
+            cosmic::iced::Event::Keyboard(key_ev) => {
+                // Keyboard -> virtio-input, only while armed
+                // (arming is a deliberate click on the display
+                // or the toggle button, so typing in text
+                // fields never leaks keys into the guest; the
+                // subscription only forwards ignored key
+                // events, so captured field keys never land
+                // here). Works from the main window and from a
+                // detached Display window alike.
+                if !self.display.keyboard_armed() {
+                    return Task::none();
+                }
+                let (key, pressed) = match key_ev {
+                    keyboard::Event::KeyPressed { key, .. } => (key, true),
+                    keyboard::Event::KeyReleased { key, .. } => (key, false),
+                    _ => return Task::none(),
+                };
+                if let Some(code) = DisplayPane::key_code(&key) {
+                    self.send(Command::InputEvent(rv_devices::InputEvent::key(
+                        code, pressed,
+                    )));
+                    self.send(Command::InputEvent(rv_devices::InputEvent::syn()));
+                }
+                Task::none()
+            }
+            cosmic::iced::Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                // Only main-window moves drive tab drag: the
+                // tabs live there, and Wayland's implicit
+                // pointer grab keeps delivering moves to the
+                // main window while the button is held, even
+                // outside the tab bar.
+                let is_main = self.core.main_window_id().is_none_or(|main| main == window)
+                    && self.pane_for_window(window).is_none();
+                if !is_main {
+                    return Task::none();
+                }
+                self.main_cursor = Some(position);
+                if let Some(drag) = &mut self.tab_drag {
+                    match drag.press_y {
+                        None => drag.press_y = Some(position.y),
+                        Some(press_y) if position.y - press_y > TAB_DRAG_DETACH_DY => {
+                            let pane = drag.pane;
+                            self.tab_drag = None;
+                            return self.detach_pane(pane);
+                        }
+                        _ => {}
+                    }
+                }
+                Task::none()
+            }
+            cosmic::iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                self.tab_drag = None;
+                Task::none()
+            }
+            _ => Task::none(),
         }
     }
 
@@ -1685,6 +1955,119 @@ impl App {
         }
     }
 
+    /// The title-bar tab strip: docked title panes only (a
+    /// detached pane's tab leaves the strip until it docks
+    /// back). Each tab is a mouse area, not a button — a
+    /// button captures the press, hiding it from drag
+    /// tracking — with press-to-select, double-press and ↗
+    /// to detach, and drag-down-to-detach tracked in the
+    /// `IcedEvent` handler. The ↗ pop-out is a real button
+    /// inside the mouse area; its press is captured by the
+    /// button, so it never starts a tab drag.
+    fn title_tab_strip(&self) -> Element<'_, Message> {
+        let active = self.effective_view();
+        widget::row(
+            self.homes
+                .docked_title_tabs()
+                .into_iter()
+                .map(|pane| {
+                    let selected = active == pane;
+                    let body = widget::container(
+                        widget::row(vec![
+                            widget::text(pane.label()).size(14).into(),
+                            widget::button::text("↗")
+                                .class(theme::tab_class(selected))
+                                .padding([0, 4])
+                                .on_press(Message::DetachPane(pane))
+                                .into(),
+                        ])
+                        .spacing(2)
+                        .align_y(cosmic::iced::Alignment::Center),
+                    )
+                    .class(theme::tab_container_class(
+                        selected,
+                        self.hovered_tab == Some(pane),
+                    ))
+                    .padding([4, 6]);
+                    widget::mouse_area(body)
+                        .on_press(Message::TabPressed(pane))
+                        .on_double_press(Message::TabDoublePressed(pane))
+                        .on_enter(Message::TabHover(pane, true))
+                        .on_exit(Message::TabHover(pane, false))
+                        .interaction(mouse::Interaction::Grab)
+                        .into()
+                })
+                .collect::<Vec<Element<'_, Message>>>(),
+        )
+        .spacing(2)
+        .into()
+    }
+
+    /// One pane's view, whichever home it is in. The same
+    /// element renders in the main area and in a detached
+    /// window; state lives in the pane structs, so nothing
+    /// resets when the home changes.
+    fn pane_view(&self, pane: PaneId) -> Element<'_, Message> {
+        match pane {
+            PaneId::Display => self.display.view(self.loaded_mode).map(Message::Display),
+            PaneId::Serial => self
+                .serial
+                .view(self.loaded_mode == Some(EmuMode::User))
+                .map(Message::Serial),
+            PaneId::Log => self.log.view().map(Message::Log),
+            PaneId::Debug => self.debug.view(&self.status),
+            PaneId::Hardware => self
+                .hardware
+                .view(crate::panes::hardware::Ctx {
+                    config: self.active_config(),
+                    state: self.active_state(),
+                    ram_steps: &self.ram_steps,
+                    host_ram_mb: self.host_ram_mb,
+                })
+                .map(Message::Hardware),
+        }
+    }
+
+    /// A detached pane window's contents: header strip
+    /// (pane label, machine, ⇥ Dock back — the mockup's
+    /// float-head; double-clicking the strip also docks)
+    /// over the pane itself. Closing the window docks too.
+    fn detached_view(&self, pane: PaneId) -> Element<'_, Message> {
+        let head = widget::mouse_area(
+            widget::container(
+                widget::row(vec![
+                    widget::text(pane.label()).size(14).into(),
+                    widget::text(format!("risky — {}", self.active_config().name))
+                        .size(12)
+                        .font(cosmic::iced::Font::MONOSPACE)
+                        .class(theme::text_color(theme::APP_MUTED))
+                        .into(),
+                    widget::space::horizontal().into(),
+                    widget::button::text("⇥ Dock back")
+                        .class(theme::dock_class())
+                        .on_press(Message::DockPane(pane))
+                        .into(),
+                ])
+                .spacing(10)
+                .align_y(cosmic::iced::Alignment::Center),
+            )
+            .class(theme::flat(theme::TITLEBAR))
+            .padding([6, 12])
+            .width(Length::Fill),
+        )
+        .on_double_press(Message::DockPane(pane));
+        widget::column(vec![
+            head.into(),
+            widget::container(self.pane_view(pane))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
+        ])
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    }
+
     fn toolbar_view(&self) -> Element<'_, Message> {
         let state = self.active_state();
         widget::container(
@@ -1785,29 +2168,9 @@ impl App {
     }
 
     fn main_view(&self) -> Element<'_, Message> {
-        let pane: Element<'_, Message> = match self.view {
-            PaneId::Display => self
-                .display
-                .view(self.loaded_mode, self.display_window.is_some())
-                .map(Message::Display),
-            PaneId::Serial => self
-                .serial
-                .view(self.loaded_mode == Some(EmuMode::User))
-                .map(Message::Serial),
-            PaneId::Log => self.log.view().map(Message::Log),
-            PaneId::Debug => self.debug.view(&self.status),
-            PaneId::Hardware => self
-                .hardware
-                .view(crate::panes::hardware::Ctx {
-                    config: self.active_config(),
-                    state: self.active_state(),
-                    ram_steps: &self.ram_steps,
-                    host_ram_mb: self.host_ram_mb,
-                })
-                .map(Message::Hardware),
-        };
+        let pane = self.pane_view(self.effective_view());
         widget::column(vec![
-            widget::container(tab_strip(panes::MAIN_TABS, self.view))
+            widget::container(tab_strip(panes::MAIN_TABS, self.effective_view()))
                 .class(theme::flat(theme::PANEL))
                 .padding([4, 8])
                 .width(Length::Fill)
@@ -1872,8 +2235,15 @@ mod tests {
             pending_run: false,
             pending_step: false,
             mips: MipsTracker::new(),
-            display_window: None,
+            // Tests start all-docked; the startup Display
+            // detach is exercised explicitly where it matters.
+            homes: PaneHomes::new(),
+            pane_windows: Vec::new(),
+            hovered_tab: None,
+            tab_drag: None,
+            main_cursor: None,
             header_title: String::new(),
+            titles_machine: "machine-1".to_string(),
         }
     }
 
@@ -2253,5 +2623,234 @@ mod tests {
         // Config untouched by the demo.
         assert_eq!(app.active_config().kind, LoadKind::Kernel);
         assert!(app.active_config().elf_path.is_empty());
+    }
+    fn log_texts(app: &App) -> Vec<String> {
+        app.log.entries().iter().map(|e| e.text.clone()).collect()
+    }
+
+    #[test]
+    fn detach_dock_roundtrip_preserves_pane_state() {
+        let mut app = test_app();
+        app.serial.push_output(b"guest boot log");
+        app.serial
+            .update(crate::panes::serial::Message::InputChanged(
+                "half typed".to_string(),
+            ));
+        app.log.update(crate::panes::log::Message::SetFilter(
+            crate::panes::log::LevelFilter::WarnPlus,
+        ));
+        app.view = PaneId::Serial;
+        let _ = app.update(Message::DetachPane(PaneId::Serial));
+        // Out in its own window; tab gone; main area fell back.
+        assert!(app.homes.is_detached(PaneId::Serial));
+        assert!(app.window_for(PaneId::Serial).is_some());
+        assert!(!app.homes.docked_title_tabs().contains(&PaneId::Serial));
+        assert_eq!(app.effective_view(), PaneId::Display);
+        // State untouched, and guest output keeps flowing in.
+        assert_eq!(app.serial.terminal(), "guest boot log");
+        assert_eq!(app.serial.input(), "half typed");
+        app.serial.push_output(b" more");
+        assert_eq!(app.serial.terminal(), "guest boot log more");
+        // Narration landed in the log.
+        assert!(
+            log_texts(&app)
+                .iter()
+                .any(|t| t == "Serial / UART detached into its own window"),
+            "{:?}",
+            log_texts(&app)
+        );
+        // Dock back: tab returns, pane shown, state intact.
+        let _ = app.update(Message::DockPane(PaneId::Serial));
+        assert!(!app.homes.is_detached(PaneId::Serial));
+        assert!(app.window_for(PaneId::Serial).is_none());
+        assert_eq!(app.view, PaneId::Serial);
+        assert_eq!(app.serial.terminal(), "guest boot log more");
+        assert_eq!(app.serial.input(), "half typed");
+        assert_eq!(
+            app.log.filter(),
+            crate::panes::log::LevelFilter::WarnPlus,
+            "log filter survives detach/dock"
+        );
+        assert!(
+            log_texts(&app)
+                .iter()
+                .any(|t| t == "Serial / UART docked back into the main window"),
+            "{:?}",
+            log_texts(&app)
+        );
+    }
+
+    #[test]
+    fn closing_detached_window_docks_the_pane() {
+        let mut app = test_app();
+        let _ = app.update(Message::DetachPane(PaneId::Debug));
+        let id = app.window_for(PaneId::Debug).expect("debug window");
+        // The WM close arrives as PaneWindowClosed: dock, show.
+        let _ = app.update(Message::PaneWindowClosed(id));
+        assert!(!app.homes.is_detached(PaneId::Debug));
+        assert!(app.window_for(PaneId::Debug).is_none());
+        assert_eq!(app.view, PaneId::Debug);
+        // A close for an unknown window (e.g. the main window)
+        // changes nothing.
+        let _ = app.update(Message::PaneWindowClosed(id));
+        assert_eq!(app.view, PaneId::Debug);
+        assert!(app.pane_windows.is_empty());
+    }
+
+    #[test]
+    fn display_has_one_home_never_two_windows() {
+        let mut app = test_app();
+        // Detach twice: still one window entry.
+        let _ = app.update(Message::DetachPane(PaneId::Display));
+        let first = app.window_for(PaneId::Display).expect("display window");
+        let _ = app.update(Message::DetachPane(PaneId::Display));
+        assert_eq!(app.pane_windows.len(), 1);
+        assert_eq!(app.window_for(PaneId::Display), Some(first));
+        // The main area never renders the detached display.
+        app.view = PaneId::Display;
+        assert_ne!(app.effective_view(), PaneId::Display);
+        // Close docks it; the tab is back and shown.
+        let _ = app.update(Message::PaneWindowClosed(first));
+        assert!(!app.homes.is_detached(PaneId::Display));
+        assert_eq!(app.view, PaneId::Display);
+        assert!(app.homes.docked_title_tabs().contains(&PaneId::Display));
+        // Detach again after docking: one fresh window.
+        let _ = app.update(Message::DetachPane(PaneId::Display));
+        assert_eq!(app.pane_windows.len(), 1);
+        assert!(app.homes.is_detached(PaneId::Display));
+    }
+
+    #[test]
+    fn hardware_never_detaches_and_dock_noops_when_docked() {
+        let mut app = test_app();
+        let _ = app.update(Message::DetachPane(PaneId::Hardware));
+        assert!(!app.homes.is_detached(PaneId::Hardware));
+        assert!(app.pane_windows.is_empty());
+        let _ = app.update(Message::DockPane(PaneId::Serial));
+        assert!(!app.homes.is_detached(PaneId::Serial));
+        assert!(app.pane_windows.is_empty());
+    }
+
+    #[test]
+    fn all_title_panes_detached_falls_back_to_hardware() {
+        let mut app = test_app();
+        for pane in [PaneId::Display, PaneId::Serial, PaneId::Log, PaneId::Debug] {
+            let _ = app.update(Message::DetachPane(pane));
+        }
+        assert_eq!(app.pane_windows.len(), 4);
+        assert!(app.homes.docked_title_tabs().is_empty());
+        assert_eq!(app.effective_view(), PaneId::Hardware);
+        // Every detached view and the main view build headless.
+        for (_, id) in app.pane_windows.clone() {
+            let _ = app.view_window(id);
+        }
+        let _ = app.view();
+        let _ = app.header_center();
+        // Docking one shows it again.
+        let _ = app.update(Message::DockPane(PaneId::Log));
+        assert_eq!(app.view, PaneId::Log);
+        assert_eq!(app.homes.docked_title_tabs(), vec![PaneId::Log]);
+    }
+
+    #[test]
+    fn tab_drag_down_detaches_release_cancels() {
+        let mut app = test_app();
+        let main = window::Id::unique();
+        let moved = |y: f32| {
+            Message::IcedEvent(
+                main,
+                Box::new(cosmic::iced::Event::Mouse(mouse::Event::CursorMoved {
+                    position: Point::new(300.0, y),
+                })),
+            )
+        };
+        // Press on the Serial tab (cursor in the header bar).
+        let _ = app.update(moved(20.0));
+        let _ = app.update(Message::TabPressed(PaneId::Serial));
+        assert_eq!(app.view, PaneId::Serial, "press selects");
+        // Small downward move: still docked.
+        let _ = app.update(moved(45.0));
+        assert!(!app.homes.is_detached(PaneId::Serial));
+        // Dragged clearly out of the tab bar: tears off.
+        let _ = app.update(moved(75.0));
+        assert!(app.homes.is_detached(PaneId::Serial));
+        assert!(app.window_for(PaneId::Serial).is_some());
+        // Release cancels a fresh drag candidate.
+        let _ = app.update(moved(20.0));
+        let _ = app.update(Message::TabPressed(PaneId::Log));
+        let _ = app.update(Message::IcedEvent(
+            main,
+            Box::new(cosmic::iced::Event::Mouse(mouse::Event::ButtonReleased(
+                mouse::Button::Left,
+            ))),
+        ));
+        let _ = app.update(moved(120.0));
+        assert!(!app.homes.is_detached(PaneId::Log), "released drag is dead");
+        // Sideways drag along the bar never detaches.
+        let _ = app.update(moved(20.0));
+        let _ = app.update(Message::TabPressed(PaneId::Debug));
+        let _ = app.update(Message::IcedEvent(
+            main,
+            Box::new(cosmic::iced::Event::Mouse(mouse::Event::CursorMoved {
+                position: Point::new(900.0, 24.0),
+            })),
+        ));
+        assert!(!app.homes.is_detached(PaneId::Debug));
+    }
+
+    #[test]
+    fn detached_panes_follow_machine_switch_and_titles() {
+        let mut app = test_app();
+        app.create_machine("second".to_string(), LoadKind::System);
+        app.select_machine(0);
+        let _ = app.update(Message::DetachPane(PaneId::Serial));
+        assert_eq!(
+            app.pane_window_title(PaneId::Serial),
+            "risky — machine-1 · Serial / UART"
+        );
+        // Switch machines (powered off): the detached pane
+        // stays out and follows the active machine.
+        app.select_machine(1);
+        assert!(app.homes.is_detached(PaneId::Serial));
+        assert_eq!(
+            app.pane_window_title(PaneId::Serial),
+            "risky — second · Serial / UART"
+        );
+        // Stop/Reset machinery is unaffected by detached panes.
+        app.stop();
+        assert!(app.homes.is_detached(PaneId::Serial));
+        assert_eq!(app.active_state(), MachineState::PoweredOff);
+    }
+
+    #[test]
+    fn detach_dock_never_touches_machine_config_file() {
+        let mut app = test_app();
+        app.persist();
+        let before = std::fs::read(&app.config_path).unwrap();
+        // Detach everything, dock some back: homes are session
+        // state and never enter the persisted config, so
+        // quitting with panes detached cannot corrupt it.
+        for pane in [PaneId::Display, PaneId::Serial, PaneId::Log, PaneId::Debug] {
+            let _ = app.update(Message::DetachPane(pane));
+        }
+        let _ = app.update(Message::DockPane(PaneId::Serial));
+        let after = std::fs::read(&app.config_path).unwrap();
+        assert_eq!(before, after);
+        let loaded = machine::load_machines(&app.config_path);
+        assert_eq!(loaded.machines.len(), 1);
+        assert_eq!(loaded.machines[0].config.name, "machine-1");
+    }
+
+    #[test]
+    fn detached_display_disarms_keyboard_on_home_change() {
+        let mut app = test_app();
+        app.display.update(crate::panes::display::Message::Pressed);
+        assert!(app.display.keyboard_armed());
+        let _ = app.update(Message::DetachPane(PaneId::Display));
+        assert!(!app.display.keyboard_armed(), "detach disarms");
+        app.display.update(crate::panes::display::Message::Pressed);
+        assert!(app.display.keyboard_armed());
+        let _ = app.update(Message::DockPane(PaneId::Display));
+        assert!(!app.display.keyboard_armed(), "dock disarms");
     }
 }

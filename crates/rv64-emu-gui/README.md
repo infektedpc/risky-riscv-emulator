@@ -6,18 +6,27 @@ Part of the `risky-riscv-emulator` monorepo workspace.
 
 ## Status
 
-Stage 1 of the Risky GUI rebuild (spec: `risky-gui-mockup.html` in
-the emulator goal folder; Joel's order 2026-12-11: "build it start
-stage one do it in order that does much less rewriting as possible").
-The window is a machine manager:
+Stages 1–2 of the Risky GUI rebuild (spec: `risky-gui-mockup.html`
+in the emulator goal folder; Joel's order 2026-12-11: "build it
+start stage one do it in order that does much less rewriting as
+possible"). The window is a machine manager:
 
 - **Left rail:** saved machines with live state (running / paused /
   powered off / finished), **+ New machine**. One machine instance
   runs at a time; switching is refused while a guest is loaded
   (Stop first) — a guest is never silently killed to switch.
-- **Title-bar tabs:** Display, Serial / UART, Emulator Log, Debug.
-  (Console joins in stage 7, when virtio-console exists in the
-  core; tabs are data-driven.)
+- **Title-bar tabs:** Display, Serial / UART, Emulator Log, Debug —
+  each detachable into its own window (drag the tab down out of
+  the tab bar, double-click it, or its ↗ button) and dockable
+  back (⇥ Dock back button, double-click the detached header, or
+  close the window — close docks, a pane is never lost). State
+  survives both ways; a detached pane stays live and follows the
+  active machine. (Console joins in stage 7, when virtio-console
+  exists in the core; tabs are data-driven.) Dragging a detached
+  window back onto the tab bar is not possible on Wayland (the
+  compositor owns window moves; no global pointer or window
+  positions reach the app), so docking is button/double-click/
+  close.
 - **Main area:** Hardware — the active machine's settings form.
   (Snapshots and Performance tabs append in stages 5–6.)
 - **Toolbar:** one Run/Pause toggle whose label and color follow
@@ -33,8 +42,8 @@ The schema is complete now — name, load kind (user ELF / bare-metal
 ELF / Linux kernel), ELF path, kernel path, initrd path, disk path,
 bootargs, RAM MiB, hart count, engine (interpreter/JIT), net
 backend + MAC, sound backend — and **every field is honored at
-load**. Later stages (detachable tabs, Hardware device tree, Debug
-tab, snapshots, performance, console + power states) slot in
+load**. Later stages (Hardware device tree, Debug tab, snapshots,
+performance, console + power states) slot in
 without migrating the file or rewriting the panes: panes are
 self-contained modules with their own state and message types.
 
@@ -67,11 +76,12 @@ self-contained modules with their own state and message types.
   guest in system mode. In user mode guest stdin is not wired (the
   syscall bridge reads host stdin directly) — input is dropped
   with a note.
-- **Display** shows the framebuffer / virtio-gpu scanout, and the
-  guest display also lives in its own window (opened at startup,
-  like QEMU's separate display window, 1024×768, movable and
-  resizable). Closing it leaves the emulator running; the Display
-  pane reopens it. Click the display to send touch; drag for
+- **Display** shows the framebuffer / virtio-gpu scanout. It starts
+  detached in its own window (like QEMU's separate display
+  window, 1024×768, movable and resizable); ⇥ Dock back — or
+  closing the window — returns it to the Display tab, and
+  detaching the tab brings the window back. One Display pane,
+  one home at a time. Click the display to send touch; drag for
   relative motion; **Keyboard → guest** arms host-key forwarding
   to virtio-input; **Send Ctrl+Alt+Del** sends that sequence.
 - **Emulator Log** records load/run/pause/fault/machine events
@@ -106,9 +116,10 @@ verification.
 - `src/theme.rs` — the mockup palette, custom libcosmic theme,
   shell style helpers.
 - `src/panes/` — self-contained panes (Display, Serial, Log,
-  Debug, Hardware) with their own state/message types, so stage 2
-  can detach them into windows without rewriting internals. Tab
-  strips are data definitions in `src/panes/mod.rs`.
+  Debug, Hardware) with their own state/message types; detach/
+  dock moves only which window renders a pane. Tab strips and
+  the `PaneHomes` detach/dock state model are data in
+  `src/panes/mod.rs`.
 - `src/emu_thread.rs` — the background emulator thread: command /
   event protocol, user + system emulators, output deltas, frame
   snapshots, status snapshots (hart, satp, device state); headless

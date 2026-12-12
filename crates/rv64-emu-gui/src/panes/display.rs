@@ -5,8 +5,9 @@
 //! and host keyboard forwarding is armable (arming is a
 //! deliberate click, so typing in text fields never leaks keys
 //! into the guest). The same view renders in the Display tab
-//! and in the separate display window; stage 2's detach moves
-//! this pane between windows without touching its internals.
+//! and in the detached display window (stage 2): one pane,
+//! two possible homes, never both at once. The shell owns
+//! detach/dock; this pane has no window controls of its own.
 //!
 //! Input events are returned to the shell as actions; the
 //! shell owns the emulator channel and the window itself.
@@ -25,8 +26,6 @@ pub enum Message {
     Released,
     Moved(Point),
     ToggleKeyboard,
-    /// Show/hide the separate display window (shell-owned).
-    ToggleWindow,
     /// Send Ctrl+Alt+Del to the guest via virtio-input.
     SendCtrlAltDel,
 }
@@ -38,8 +37,6 @@ pub enum Action {
     InputEvents(Vec<rv_devices::InputEvent>),
     /// Keyboard forwarding was armed/disarmed (for the note/log).
     KeyboardArmed(bool),
-    /// Toggle the separate display window.
-    ToggleWindow,
 }
 
 #[derive(Debug, Default)]
@@ -138,7 +135,6 @@ impl DisplayPane {
                 self.keyboard_armed = !self.keyboard_armed;
                 Some(Action::KeyboardArmed(self.keyboard_armed))
             }
-            Message::ToggleWindow => Some(Action::ToggleWindow),
             Message::SendCtrlAltDel => {
                 // evdev: KEY_LEFTCTRL 29, KEY_LEFTALT 56,
                 // KEY_DELETE 111. Press in order, release in
@@ -188,10 +184,10 @@ impl DisplayPane {
         }
     }
 
-    /// The pane view, shared by the Display tab and the display
-    /// window. `loaded_mode` picks the no-frame placeholder;
-    /// `window_open` labels the show/hide button.
-    pub fn view(&self, loaded_mode: Option<EmuMode>, window_open: bool) -> Element<'_, Message> {
+    /// The pane view, shared by the Display tab and the
+    /// detached display window. `loaded_mode` picks the
+    /// no-frame placeholder.
+    pub fn view(&self, loaded_mode: Option<EmuMode>) -> Element<'_, Message> {
         let head = widget::row(vec![
             widget::text("Display").size(15).into(),
             widget::text(match self.resolution() {
@@ -211,13 +207,6 @@ impl DisplayPane {
                 "Keyboard → guest: OFF"
             })
             .on_press(Message::ToggleKeyboard)
-            .into(),
-            widget::button::text(if window_open {
-                "Hide window"
-            } else {
-                "Show window"
-            })
-            .on_press(Message::ToggleWindow)
             .into(),
         ])
         .spacing(8)
