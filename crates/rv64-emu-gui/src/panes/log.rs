@@ -97,6 +97,10 @@ pub enum Message {
     Save,
     MonitorChanged(String),
     MonitorSubmit,
+    /// The scroll view moved; the bool is whether it is now
+    /// at the bottom (see `super::viewport_at_bottom`).
+    /// Drives follow-the-tail, as in the Serial pane.
+    Scrolled(bool),
 }
 
 /// What the pane needs the shell to do.
@@ -108,11 +112,26 @@ pub enum Action {
     Save(String),
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct LogPane {
     entries: Vec<LogEntry>,
     filter: LevelFilter,
     monitor_text: String,
+    /// Follow-the-tail state, as in the Serial pane: true
+    /// while the view sits at the bottom, so the shell
+    /// snaps it down on new entries.
+    pinned_to_bottom: bool,
+}
+
+impl Default for LogPane {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            filter: LevelFilter::default(),
+            monitor_text: String::new(),
+            pinned_to_bottom: true,
+        }
+    }
 }
 
 impl LogPane {
@@ -147,6 +166,12 @@ impl LogPane {
         self.push(Level::Error, text);
     }
 
+    /// Whether new entries should snap the view to the
+    /// bottom (the user has not scrolled up to read).
+    pub fn pinned_to_bottom(&self) -> bool {
+        self.pinned_to_bottom
+    }
+
     #[cfg(test)]
     pub fn entries(&self) -> &[LogEntry] {
         &self.entries
@@ -165,6 +190,11 @@ impl LogPane {
             }
             Message::Clear => {
                 self.entries.clear();
+                self.pinned_to_bottom = true;
+                None
+            }
+            Message::Scrolled(at_bottom) => {
+                self.pinned_to_bottom = at_bottom;
                 None
             }
             Message::Save => Some(Action::Save(
@@ -235,6 +265,7 @@ impl LogPane {
         } else {
             widget::scrollable(widget::column(lines).spacing(2).width(Length::Fill))
                 .id(WidgetId::new(SCROLL_ID))
+                .on_scroll(|viewport| Message::Scrolled(super::viewport_at_bottom(viewport)))
                 .height(Length::Fill)
                 .width(Length::Fill)
                 .into()
@@ -318,6 +349,19 @@ mod tests {
             pane.update(Message::Save),
             Some(Action::Save("info loaded\nwarn careful\n".to_string()))
         );
+    }
+
+    #[test]
+    fn scroll_pin_follows_the_user() {
+        let mut pane = LogPane::new();
+        assert!(pane.pinned_to_bottom(), "starts pinned to the tail");
+        let _ = pane.update(Message::Scrolled(false));
+        assert!(!pane.pinned_to_bottom(), "scrolling up unpins");
+        let _ = pane.update(Message::Scrolled(true));
+        assert!(pane.pinned_to_bottom(), "scrolling back repins");
+        let _ = pane.update(Message::Scrolled(false));
+        let _ = pane.update(Message::Clear);
+        assert!(pane.pinned_to_bottom(), "clear repins");
     }
 
     #[test]

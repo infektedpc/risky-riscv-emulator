@@ -18,8 +18,13 @@ use crate::theme;
 
 /// Scrollable id, so the shell can snap to the bottom on output.
 pub const SCROLL_ID: &str = "console-scroll";
-/// Keep only the tail of the terminal so the text widget stays cheap.
-const TERMINAL_CAP_CHARS: usize = 8000;
+/// Retained-output bound, in bytes — the same bound and
+/// rationale as the Serial pane (see
+/// `super::serial::TERMINAL_CAP_BYTES`): the full boot and
+/// session output is retained and scrollable, trimming is
+/// chunked so appends stay amortized O(1), and only a
+/// guest flooding forever ever reaches the bound.
+const TERMINAL_CAP_BYTES: usize = super::serial::TERMINAL_CAP_BYTES;
 
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -33,6 +38,11 @@ pub enum Message {
     /// Save the terminal contents to a file (the shell owns
     /// the save dialog).
     Save,
+    /// The scroll view moved; the bool is whether it is now
+    /// at the bottom (see `super::viewport_at_bottom`).
+    /// Drives follow-the-tail: new output snaps the view
+    /// down only while pinned.
+    Scrolled(bool),
 }
 
 /// What the shell must do on the pane's behalf.
@@ -44,10 +54,24 @@ pub enum Action {
     Save(String),
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ConsolePane {
     terminal: String,
     input: String,
+    /// Follow-the-tail state, as in the Serial pane: true
+    /// while the view sits at the bottom, so the shell
+    /// snaps it down on new output.
+    pinned_to_bottom: bool,
+}
+
+impl Default for ConsolePane {
+    fn default() -> Self {
+        Self {
+            terminal: String::new(),
+            input: String::new(),
+            pinned_to_bottom: true,
+        }
+    }
 }
 
 impl ConsolePane {
@@ -55,29 +79,41 @@ impl ConsolePane {
         Self::default()
     }
 
-    /// Append guest output. Returns true when the terminal grew
-    /// (the shell snaps the scroll view to the bottom).
+    /// Append guest output. Returns true when the terminal
+    /// grew (the shell snaps the scroll view to the bottom,
+    /// if the pane is pinned there).
     pub fn push_output(&mut self, bytes: &[u8]) -> bool {
         if bytes.is_empty() {
             return false;
         }
         let text = String::from_utf8_lossy(bytes);
         self.terminal.push_str(&text);
-        if self.terminal.len() > TERMINAL_CAP_CHARS {
-            let cut = self.terminal.len() - TERMINAL_CAP_CHARS;
+        // Chunked trim, as in the Serial pane: only once a
+        // slack chunk past the cap has accumulated, then
+        // cut back to the cap, so appends stay amortized
+        // O(1) once at the bound.
+        if self.terminal.len() > TERMINAL_CAP_BYTES + TERMINAL_CAP_BYTES / 4 {
+            let cut = self.terminal.len() - TERMINAL_CAP_BYTES;
             // Cut on a char boundary at or after `cut`.
             let cut = (cut..self.terminal.len())
                 .find(|&i| self.terminal.is_char_boundary(i))
                 .unwrap_or(self.terminal.len());
-            self.terminal = self.terminal[cut..].to_string();
+            self.terminal.replace_range(..cut, "");
         }
         true
+    }
+
+    /// Whether new output should snap the view to the
+    /// bottom (the user has not scrolled up to read).
+    pub fn pinned_to_bottom(&self) -> bool {
+        self.pinned_to_bottom
     }
 
     /// Wipe output only (a fresh load; the input line survives,
     /// like the Serial pane).
     pub fn clear_output(&mut self) {
         self.terminal.clear();
+        self.pinned_to_bottom = true;
     }
 
     /// Replace the terminal with a checkpoint's restored
@@ -85,6 +121,7 @@ impl ConsolePane {
     /// timeline must not linger above the rewound guest.
     pub fn replace_output(&mut self, bytes: &[u8]) {
         self.terminal.clear();
+        self.pinned_to_bottom = true;
         self.push_output(bytes);
     }
 
@@ -92,6 +129,7 @@ impl ConsolePane {
     pub fn clear(&mut self) {
         self.terminal.clear();
         self.input.clear();
+        self.pinned_to_bottom = true;
     }
 
     #[cfg(test)]
@@ -123,19 +161,27 @@ impl ConsolePane {
             Message::SendArrow(seq) => Some(Action::SendBytes(seq.as_bytes().to_vec())),
             Message::Clear => {
                 self.terminal.clear();
+                self.pinned_to_bottom = true;
                 None
             }
+            // The full retained output, not a tail: the
+            // retention bound is TERMINAL_CAP_BYTES.
             Message::Save => Some(Action::Save(self.terminal.clone())),
+            Message::Scrolled(at_bottom) => {
+                self.pinned_to_bottom = at_bottom;
+                None
+            }
         }
     }
 
     pub fn view(&self) -> Element<'_, Message> {
-        let terminal_text = if self.terminal.is_empty() {
+        // Borrowed, not cloned, as in the Serial pane: the
+        // retained output can be megabytes.
+        let terminal_text: &str = if self.terminal.is_empty() {
             "(no output yet — the guest needs a virtio-console driver; \
              Linux exposes this as hvc0 with CONFIG_VIRTIO_CONSOLE)"
-                .to_string()
         } else {
-            self.terminal.clone()
+            &self.terminal
         };
         let head = widget::row(vec![
             widget::text("Console").size(15).into(),
@@ -154,6 +200,7 @@ impl ConsolePane {
         let terminal_view =
             widget::scrollable(widget::text(terminal_text).font(cosmic::iced::Font::MONOSPACE))
                 .id(WidgetId::new(SCROLL_ID))
+                .on_scroll(|viewport| Message::Scrolled(super::viewport_at_bottom(viewport)))
                 .height(Length::Fill)
                 .width(Length::Fill);
         let input_row = widget::row(vec![
@@ -225,12 +272,49 @@ mod tests {
         assert!(pane.push_output(b"hello\n"));
         assert_eq!(pane.terminal(), "hvc0: hello\n");
         assert!(!pane.push_output(b""), "empty output does not grow");
-        let flood = "x".repeat(TERMINAL_CAP_CHARS + 500);
+        // A flood past the cap plus its trim slack keeps
+        // only the tail.
+        let flood = "x".repeat(TERMINAL_CAP_BYTES + TERMINAL_CAP_BYTES / 4 + 500);
         pane.push_output(flood.as_bytes());
-        assert!(pane.terminal().len() <= TERMINAL_CAP_CHARS);
+        assert!(pane.terminal().len() <= TERMINAL_CAP_BYTES);
         // Checkpoint restore replaces, never appends.
         pane.replace_output(b"restored\n");
         assert_eq!(pane.terminal(), "restored\n");
+    }
+
+    #[test]
+    fn large_output_is_retained_in_full_and_saved_whole() {
+        // Same regression as the Serial pane: the old
+        // 8,000-char tail cap lost the start of the boot
+        // log. Boot-sized output survives whole and Save
+        // writes it all.
+        let mut pane = ConsolePane::new();
+        let mut expected = String::new();
+        for i in 0..5000 {
+            let line = format!("[{i:>8}.000000] boot line {i} padding padding\n");
+            expected.push_str(&line);
+            pane.push_output(line.as_bytes());
+        }
+        assert!(expected.len() > 200_000, "test output is boot-sized");
+        assert_eq!(pane.terminal(), expected);
+        assert_eq!(
+            pane.update(Message::Save),
+            Some(Action::Save(expected)),
+            "Save writes the full retained output, not a tail"
+        );
+    }
+
+    #[test]
+    fn scroll_pin_follows_the_user() {
+        let mut pane = ConsolePane::new();
+        assert!(pane.pinned_to_bottom(), "starts pinned to the tail");
+        pane.update(Message::Scrolled(false));
+        assert!(!pane.pinned_to_bottom(), "scrolling up unpins");
+        pane.update(Message::Scrolled(true));
+        assert!(pane.pinned_to_bottom(), "scrolling back repins");
+        pane.update(Message::Scrolled(false));
+        pane.clear();
+        assert!(pane.pinned_to_bottom(), "full clear repins");
     }
 
     #[test]

@@ -1,11 +1,13 @@
 //! Serial / UART pane: the guest UART terminal.
 //!
-//! Moved from the old single-window shell (step 3) unchanged in
-//! behavior: output text with a capped tail, a typeable input
-//! line, and on-screen keys (Enter / Esc / Tab / arrows) for
-//! guests that read single bytes. Input bytes are returned to
-//! the shell as [`Action::SendBytes`]; the shell forwards them
-//! to the emulator thread.
+//! Moved from the old single-window shell (step 3): the full
+//! retained output (see [`TERMINAL_CAP_BYTES`]), a typeable
+//! input line, and on-screen keys (Enter / Esc / Tab /
+//! arrows) for guests that read single bytes. Input bytes
+//! are returned to the shell as [`Action::SendBytes`]; the
+//! shell forwards them to the emulator thread. New output
+//! follows the tail only while the view is pinned to the
+//! bottom, so scrolling up to read is never yanked away.
 
 use cosmic::iced::Length;
 use cosmic::widget::{self, Id as WidgetId};
@@ -15,8 +17,16 @@ use crate::theme;
 
 /// Scrollable id, so the shell can snap to the bottom on output.
 pub const SCROLL_ID: &str = "serial-scroll";
-/// Keep only the tail of the terminal so the text widget stays cheap.
-const TERMINAL_CAP_CHARS: usize = 8000;
+/// Retained-output bound, in bytes. The old 8,000-char tail
+/// cap scrolled the start of every Linux boot log away
+/// irretrievably (a boot log is tens of KB); Erin asked for
+/// the full output. 4 MiB retains any realistic boot plus a
+/// long interactive session (~50k lines) with room to
+/// spare, while still bounding memory and text-widget
+/// layout if a guest floods the UART forever. Trimming is
+/// chunked (see `push_output`) so appends stay amortized
+/// O(1) even once the bound is reached.
+pub(crate) const TERMINAL_CAP_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -30,6 +40,11 @@ pub enum Message {
     /// Save the terminal contents to a file (stage 7 leftover:
     /// the shell owns the save dialog).
     Save,
+    /// The scroll view moved; the bool is whether it is now
+    /// at the bottom (see `super::viewport_at_bottom`).
+    /// Drives follow-the-tail: new output snaps the view
+    /// down only while pinned.
+    Scrolled(bool),
 }
 
 /// What the shell must do on the pane's behalf.
@@ -41,10 +56,25 @@ pub enum Action {
     Save(String),
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SerialPane {
     terminal: String,
     input: String,
+    /// Follow-the-tail state: true while the view sits at
+    /// the bottom, so the shell snaps it down on new
+    /// output. Scrolling up unpins; scrolling back to the
+    /// bottom (or clearing) repins.
+    pinned_to_bottom: bool,
+}
+
+impl Default for SerialPane {
+    fn default() -> Self {
+        Self {
+            terminal: String::new(),
+            input: String::new(),
+            pinned_to_bottom: true,
+        }
+    }
 }
 
 impl SerialPane {
@@ -52,29 +82,41 @@ impl SerialPane {
         Self::default()
     }
 
-    /// Append guest output. Returns true when the terminal grew
-    /// (the shell snaps the scroll view to the bottom).
+    /// Append guest output. Returns true when the terminal
+    /// grew (the shell snaps the scroll view to the bottom,
+    /// if the pane is pinned there).
     pub fn push_output(&mut self, bytes: &[u8]) -> bool {
         if bytes.is_empty() {
             return false;
         }
         let text = String::from_utf8_lossy(bytes);
         self.terminal.push_str(&text);
-        if self.terminal.len() > TERMINAL_CAP_CHARS {
-            let cut = self.terminal.len() - TERMINAL_CAP_CHARS;
+        // Trim only once a slack chunk past the cap has
+        // accumulated, then cut back to the cap: trimming
+        // on every append once at the cap would memmove
+        // the whole retained tail per batch.
+        if self.terminal.len() > TERMINAL_CAP_BYTES + TERMINAL_CAP_BYTES / 4 {
+            let cut = self.terminal.len() - TERMINAL_CAP_BYTES;
             // Cut on a char boundary at or after `cut`.
             let cut = (cut..self.terminal.len())
                 .find(|&i| self.terminal.is_char_boundary(i))
                 .unwrap_or(self.terminal.len());
-            self.terminal = self.terminal[cut..].to_string();
+            self.terminal.replace_range(..cut, "");
         }
         true
+    }
+
+    /// Whether new output should snap the view to the
+    /// bottom (the user has not scrolled up to read).
+    pub fn pinned_to_bottom(&self) -> bool {
+        self.pinned_to_bottom
     }
 
     /// Wipe output only (a fresh load; the input line survives,
     /// as it did in the old shell).
     pub fn clear_output(&mut self) {
         self.terminal.clear();
+        self.pinned_to_bottom = true;
     }
 
     /// Replace the terminal with a checkpoint's restored
@@ -82,6 +124,7 @@ impl SerialPane {
     /// timeline must not linger above the rewound guest.
     pub fn replace_output(&mut self, bytes: &[u8]) {
         self.terminal.clear();
+        self.pinned_to_bottom = true;
         self.push_output(bytes);
     }
 
@@ -89,6 +132,7 @@ impl SerialPane {
     pub fn clear(&mut self) {
         self.terminal.clear();
         self.input.clear();
+        self.pinned_to_bottom = true;
     }
 
     #[cfg(test)]
@@ -120,9 +164,16 @@ impl SerialPane {
             Message::SendArrow(seq) => Some(Action::SendBytes(seq.as_bytes().to_vec())),
             Message::Clear => {
                 self.terminal.clear();
+                self.pinned_to_bottom = true;
                 None
             }
+            // The full retained output, not a tail: the
+            // retention bound is TERMINAL_CAP_BYTES.
             Message::Save => Some(Action::Save(self.terminal.clone())),
+            Message::Scrolled(at_bottom) => {
+                self.pinned_to_bottom = at_bottom;
+                None
+            }
         }
     }
 
@@ -130,10 +181,13 @@ impl SerialPane {
     /// wired (the syscall bridge reads host stdin), system-mode
     /// input goes to the guest UART.
     pub fn view(&self, user_mode: bool) -> Element<'_, Message> {
-        let terminal_text = if self.terminal.is_empty() {
-            "(no output yet)".to_string()
+        // Borrowed, not cloned: with the full output
+        // retained this string can be megabytes, and view
+        // runs on every redraw while output streams.
+        let terminal_text: &str = if self.terminal.is_empty() {
+            "(no output yet)"
         } else {
-            self.terminal.clone()
+            &self.terminal
         };
         let head = widget::row(vec![
             widget::text("Serial / UART0").size(15).into(),
@@ -152,6 +206,7 @@ impl SerialPane {
         let terminal_view =
             widget::scrollable(widget::text(terminal_text).font(cosmic::iced::Font::MONOSPACE))
                 .id(WidgetId::new(SCROLL_ID))
+                .on_scroll(|viewport| Message::Scrolled(super::viewport_at_bottom(viewport)))
                 .height(Length::Fill)
                 .width(Length::Fill);
         let input_row = widget::row(vec![
@@ -224,11 +279,56 @@ mod tests {
         assert!(pane.push_output(b"world"));
         assert_eq!(pane.terminal(), "hello world");
         assert!(!pane.push_output(b""), "empty output does not grow");
-        // A flood keeps only the tail, on a char boundary.
-        let flood = "x".repeat(TERMINAL_CAP_CHARS + 500);
+        // A flood past the cap plus its trim slack keeps
+        // only the tail, on a char boundary.
+        let flood = "x".repeat(TERMINAL_CAP_BYTES + TERMINAL_CAP_BYTES / 4 + 500);
         pane.push_output(flood.as_bytes());
-        assert!(pane.terminal().len() <= TERMINAL_CAP_CHARS);
+        assert!(pane.terminal().len() <= TERMINAL_CAP_BYTES);
         assert!(pane.terminal().ends_with("xxx"));
+        assert!(
+            !pane.terminal().contains("hello"),
+            "the head is trimmed once past the bound"
+        );
+    }
+
+    #[test]
+    fn large_output_is_retained_in_full_and_saved_whole() {
+        // Regression: the old 8,000-char tail cap scrolled
+        // the start of a Linux boot log away. A boot-sized
+        // output (200k, streamed in batches like the
+        // emulator thread delivers it) must survive whole,
+        // first line included, and Save must write it all.
+        let mut pane = SerialPane::new();
+        let mut expected = String::new();
+        for i in 0..5000 {
+            let line = format!("[{i:>8}.000000] boot line {i} padding padding\n");
+            expected.push_str(&line);
+            pane.push_output(line.as_bytes());
+        }
+        assert!(expected.len() > 200_000, "test output is boot-sized");
+        assert_eq!(pane.terminal(), expected);
+        assert!(pane.terminal().starts_with("[       0.000000]"));
+        assert_eq!(
+            pane.update(Message::Save),
+            Some(Action::Save(expected)),
+            "Save writes the full retained output, not a tail"
+        );
+    }
+
+    #[test]
+    fn scroll_pin_follows_the_user() {
+        let mut pane = SerialPane::new();
+        assert!(pane.pinned_to_bottom(), "starts pinned to the tail");
+        pane.update(Message::Scrolled(false));
+        assert!(!pane.pinned_to_bottom(), "scrolling up unpins");
+        pane.update(Message::Scrolled(true));
+        assert!(pane.pinned_to_bottom(), "scrolling back repins");
+        pane.update(Message::Scrolled(false));
+        pane.update(Message::Clear);
+        assert!(pane.pinned_to_bottom(), "clear repins");
+        pane.update(Message::Scrolled(false));
+        pane.clear_output();
+        assert!(pane.pinned_to_bottom(), "fresh load repins");
     }
 
     #[test]

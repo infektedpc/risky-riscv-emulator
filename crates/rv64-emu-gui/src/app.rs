@@ -3338,19 +3338,23 @@ impl App {
                 self.perf.tick(Instant::now());
                 let effects = self.drain_events();
                 let mut tasks = Vec::new();
-                if effects.serial_grew {
+                // Follow the tail only while the pane is
+                // pinned to the bottom: a user who scrolled
+                // up to read earlier output must not be
+                // yanked back down by new output.
+                if effects.serial_grew && self.serial.pinned_to_bottom() {
                     tasks.push(snap_to(
                         WidgetId::new(crate::panes::serial::SCROLL_ID),
                         RelativeOffset::END.into(),
                     ));
                 }
-                if effects.console_grew {
+                if effects.console_grew && self.console.pinned_to_bottom() {
                     tasks.push(snap_to(
                         WidgetId::new(crate::panes::console::SCROLL_ID),
                         RelativeOffset::END.into(),
                     ));
                 }
-                if effects.log_grew {
+                if effects.log_grew && self.log.pinned_to_bottom() {
                     tasks.push(snap_to(
                         WidgetId::new(crate::panes::log::SCROLL_ID),
                         RelativeOffset::END.into(),

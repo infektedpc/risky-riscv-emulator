@@ -122,7 +122,8 @@ options:
                          restore overrides it with the
                          snapshot's backend.
   --bootargs ARGS        kernel command line for --kernel
-                         (default: console=ttyS0)
+                         (default: earlycon=uart8250,mmio,0x10000000
+                         console=ttyS0)
   --gdb-port PORT        system mode only: listen on
                          127.0.0.1:PORT for a GDB remote-protocol
                          client (see crates/rv-devices/src/gdb.rs).
@@ -1085,17 +1086,26 @@ fn run_system(args: &Args, bytes: &[u8]) -> ExitCode {
         }
     };
     // CLI default stays `console=ttyS0` only, unlike the GUI
-    // default (`console=ttyS0 console=hvc0`, which lights up
-    // both its Serial and Console panes): here both devices
-    // echo to the same host stdout, so naming both would
-    // print every kernel message twice, and host stdin feeds
-    // the UART only — with `hvc0` last, `/dev/console` (and
-    // the login on it) would wait for input the CLI never
-    // sends there. `--bootargs` overrides as always.
+    // default (which adds `console=hvc0` to light up both
+    // its Serial and Console panes): here both devices echo
+    // to the same host stdout, so naming both would print
+    // every kernel message twice, and host stdin feeds the
+    // UART only — with `hvc0` last, `/dev/console` (and the
+    // login on it) would wait for input the CLI never sends
+    // there. Earlycon is different and IS included, as in
+    // the GUI default: it writes to the same UART the CLI
+    // already echoes, so an early panic is visible on
+    // stdout instead of nowhere; the only cost is the
+    // earliest lines printing twice (once via earlycon,
+    // once replayed when the `ttyS0` console registers),
+    // which is normal Linux earlycon behaviour. The
+    // explicit MMIO form is required — the DTB `chosen`
+    // node has no `stdout-path` for bare `earlycon` to
+    // self-configure from. `--bootargs` overrides as always.
     let bootargs = args
         .bootargs
         .clone()
-        .unwrap_or_else(|| "console=ttyS0".to_string());
+        .unwrap_or_else(|| "earlycon=uart8250,mmio,0x10000000 console=ttyS0".to_string());
     let system = args.system;
     let load_boot = |emu: &mut SystemEmulator| -> Result<(), String> {
         if system {

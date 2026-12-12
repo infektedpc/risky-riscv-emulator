@@ -33,6 +33,28 @@ pub mod performance;
 pub mod serial;
 pub mod snapshots;
 
+/// How close to the bottom of a scrolling pane (in pixels)
+/// still counts as "at the bottom" for follow-the-tail
+/// scrolling. Small on purpose: snapping to the end leaves
+/// the view at exactly 0 px from the bottom, and one wheel
+/// notch up moves far more than this, so a user who
+/// scrolled up to read is never yanked back down by new
+/// output, while float rounding never unpins a view that
+/// is sitting at the end.
+pub(crate) const PIN_EPSILON_PX: f32 = 4.0;
+
+/// Whether a scrollable's viewport is at (or within
+/// [`PIN_EPSILON_PX`] of) the bottom of its content. The
+/// output panes (Serial, Console, Log) record this from
+/// `on_scroll`; the shell only snaps a pane to the end on
+/// new output while it is pinned to the bottom.
+pub(crate) fn viewport_at_bottom(viewport: cosmic::iced::widget::scrollable::Viewport) -> bool {
+    let offset = viewport.absolute_offset();
+    let bounds = viewport.bounds();
+    let content = viewport.content_bounds();
+    offset.y + bounds.height >= content.height - PIN_EPSILON_PX
+}
+
 /// One pane of the shell. The active pane fills the main area;
 /// both tab strips select from this set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

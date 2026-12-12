@@ -203,22 +203,41 @@ pub fn parse_mac(text: &str) -> Result<[u8; 6], String> {
     Ok(mac)
 }
 
-/// Default kernel command line for a new machine: kernel
-/// messages go to both the Serial/UART tab (`ttyS0`) and the
-/// Console tab (virtio-console, `hvc0`), so neither pane sits
-/// dark on a default Linux boot. Order matters — Linux
-/// treats the LAST `console=` as `/dev/console` — so `hvc0`
-/// is last and the Console pane is primary (init/login land
-/// there) once the guest's virtio-console driver registers,
-/// while `ttyS0` still receives everything, including the
-/// early boot before that driver exists. A guest with no
-/// virtio-console driver is unaffected: `hvc0` simply never
-/// registers and the UART remains the working console. The
-/// bootargs reach the guest verbatim via the DTB `chosen`
-/// node; there is no `stdout-path` competing with them.
-/// Saved machine configs keep whatever bootargs they already
-/// have — this default only seeds new/default machines.
-pub const DEFAULT_BOOTARGS: &str = "console=ttyS0 console=hvc0";
+/// Default kernel command line for a new machine.
+///
+/// `earlycon=uart8250,mmio,0x10000000` makes the kernel
+/// print to the Serial/UART from the earliest moment,
+/// before any driver loads, so an early panic is visible
+/// on the Serial tab instead of only in the kernel log
+/// buffer. The explicit MMIO form is required: the DTB
+/// `chosen` node carries bootargs only (no `stdout-path`
+/// for bare `earlycon` to self-configure from), and the
+/// address is risky's 16550-compatible UART
+/// (`serial@10000000`, byte-wide registers, LSR THRE
+/// always set, so the earlycon poll never blocks).
+/// `earlycon=sbi` would also work — risky implements SBI
+/// legacy putchar, which lands in the same UART output —
+/// but the MMIO form is the standard QEMU-virt-style
+/// choice and keeps firmware out of the per-char path.
+/// Known Linux behaviour, not a bug: the earliest lines
+/// may appear twice on Serial, once via earlycon and once
+/// replayed when the real `ttyS0` console registers;
+/// earlycon then hands over automatically.
+///
+/// Kernel messages then go to both the Serial/UART tab
+/// (`ttyS0`) and the Console tab (virtio-console, `hvc0`),
+/// so neither pane sits dark on a default Linux boot.
+/// Order matters — Linux treats the LAST `console=` as
+/// `/dev/console` — so `hvc0` is last and the Console
+/// pane is primary (init/login land there) once the
+/// guest's virtio-console driver registers, while `ttyS0`
+/// still receives everything. A guest with no
+/// virtio-console driver is unaffected: `hvc0` simply
+/// never registers and the UART remains the working
+/// console. Saved machine configs keep whatever bootargs
+/// they already have — this default only seeds
+/// new/default machines.
+pub const DEFAULT_BOOTARGS: &str = "earlycon=uart8250,mmio,0x10000000 console=ttyS0 console=hvc0";
 
 /// One machine's complete configuration. Every field is honored
 /// at load time by the emulator thread (see
@@ -660,7 +679,7 @@ mod tests {
         assert_eq!(loaded.machines[0].config.ram_mb, 128);
         assert_eq!(
             loaded.machines[0].config.bootargs,
-            "console=ttyS0 console=hvc0"
+            "earlycon=uart8250,mmio,0x10000000 console=ttyS0 console=hvc0"
         );
     }
 

@@ -906,8 +906,8 @@ impl HardwarePane {
             Self::fact("UART:", "16550 · 0x10000000 · PLIC IRQ 10".to_string()),
             Self::hint(
                 "Guest console output and typed input live in the Serial / UART tab. \
-                 Kernel console arguments (default: console=ttyS0 console=hvc0) \
-                 are under Boot.",
+                 Kernel console arguments (default: earlycon on the UART, plus \
+                 console=ttyS0 console=hvc0) are under Boot.",
             ),
             Self::fact(
                 "Console:",

@@ -17,6 +17,83 @@ push manifest; it is regenerable from
 `riscv-emulator-android/sample/hello/hello.elf`. `target/` is never
 pushed.
 
+## Full serial/console output, follow-the-tail scroll, earlycon defaults (2026-12-12)
+
+Erin's follow-ups ("Show the full serial output", "Add
+earlycon as well"), local only (uncommitted, on top of
+`5e1d014`):
+
+- Serial and Console panes retained only the last 8,000
+  chars, so the start of every Linux boot log scrolled
+  away irretrievably even though the core keeps the full
+  UART output. Retention bound is now 4 MiB
+  (`serial::TERMINAL_CAP_BYTES`, shared by Console):
+  any realistic boot plus a long session (~50k lines),
+  still bounded against a guest flooding forever.
+  Trimming is chunked (cut back to the cap only once a
+  cap/4 slack has accumulated) so appends stay amortized
+  O(1) at the bound instead of memmoving the whole tail
+  per batch. Save already wrote the retained text, so
+  it now writes the full output; regression tests push
+  >200k streamed in batches and assert first line,
+  whole text, and Save payload all survive. The view
+  also borrows the terminal string instead of cloning
+  megabytes per redraw.
+- Scroll: new output force-snapped Serial, Console and
+  Log to the bottom on every poll, yanking the view
+  away from anyone scrolled up reading. Each pane now
+  tracks pinned-to-bottom from `on_scroll` (shared
+  `panes::viewport_at_bottom`, 4 px epsilon) and the
+  shell snaps only while pinned; scrolling back to the
+  bottom, clearing, or a fresh load repins. (Log's
+  500-entry retention cap is unchanged — separate
+  question, not asked.)
+- Default bootargs gain earlycon:
+  `earlycon=uart8250,mmio,0x10000000 console=ttyS0
+  console=hvc0` (`machine::DEFAULT_BOOTARGS`), so the
+  kernel prints to the Serial tab from the earliest
+  moment and an early panic (like the current
+  `shmem_init` one) is visible there instead of only in
+  the log buffer via GDB. Explicit MMIO form because
+  the DTB `chosen` node has no `stdout-path` for bare
+  `earlycon` to self-configure from; the address is
+  risky's 16550 UART (byte-wide registers, LSR THRE
+  always set, so the earlycon poll never blocks).
+  `earlycon=sbi` would work too (legacy putchar lands
+  in the same UART output) but MMIO is the standard
+  QEMU-virt form with no firmware in the per-char path.
+  Normal Linux behaviour, not a bug: the earliest lines
+  may print twice on Serial (earlycon, then replayed
+  when `ttyS0` registers) before earlycon hands over.
+  Saved machine configs are NOT rewritten — existing
+  machines need the earlycon added under Hardware →
+  Boot, or a new machine.
+- CLI default also gains earlycon
+  (`earlycon=uart8250,mmio,0x10000000 console=ttyS0`):
+  it writes to the same UART the CLI already echoes to
+  stdout, so early panics become visible there too; the
+  earlier CLI reasoning against `console=hvc0` (two
+  devices echoing to one stdout, dead `/dev/console`
+  login) does not apply to earlycon, whose only cost
+  is the transient duplicated early lines. Help text
+  and the reasoning comment updated.
+- Verification (sandbox, no display): baseline
+  `cargo test -p rv64-emu-gui` 163 passed / 0 failed →
+  168 passed / 0 failed after (+5: large-output
+  retention + Save-whole and scroll-pin tests for
+  Serial and Console, scroll-pin for Log; cap tests
+  updated for the new bound). `cargo build
+  -p rv64-emu-gui` and `-p rv-cli` clean;
+  `cargo fmt --check` clean on both crates; clippy
+  shows only the pre-existing rv-core/rv-devices
+  warnings, none in touched code. `cargo test -p
+  rv-cli`: 3 passed / 2 failed, the known hello.elf
+  false positives. On-box proof still owed on Joel's
+  box: boot Linux and see early messages (and the
+  panic, until it is fixed) on the Serial tab, scroll
+  up mid-boot without being yanked down, and scroll
+  back through the whole boot log.
+
 ## Console lights up by default, Display starts attached, Display path fixed (2026-12-12)
 
 Erin's three follow-ups after the stage-7 audit, local only
