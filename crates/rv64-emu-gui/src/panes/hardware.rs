@@ -128,7 +128,7 @@ impl HwNode {
                 SoundBackendCfg::Sink => "Sink".to_string(),
                 SoundBackendCfg::Wav(_) => "WAV dump".to_string(),
             },
-            HwNode::Serial => "16550 · IRQ 10".to_string(),
+            HwNode::Serial => "16550 · IRQ 10 · console slot 6".to_string(),
             HwNode::Boot => {
                 let path = match cfg.kind {
                     LoadKind::Kernel => &cfg.kernel_path,
@@ -546,6 +546,9 @@ impl HardwarePane {
             if d.snd {
                 attached.push("SND");
             }
+            if d.console {
+                attached.push("CON");
+            }
             rows.push(Self::live(format!(
                 "Attached now: {}",
                 if attached.is_empty() {
@@ -572,6 +575,10 @@ impl HardwarePane {
                     Self::fact("virtio-net", "slot 3 · 0x10004000 · PLIC IRQ 4".to_string()),
                     Self::fact("virtio-rng", "slot 4 · 0x10005000 · PLIC IRQ 5".to_string()),
                     Self::fact("virtio-snd", "slot 5 · 0x10006000 · PLIC IRQ 6".to_string()),
+                    Self::fact(
+                        "virtio-console",
+                        "slot 6 · 0x10007000 · PLIC IRQ 7 · hvc0".to_string(),
+                    ),
                     Self::fact("UART", "16550 · 0x10000000 · PLIC IRQ 10".to_string()),
                     Self::fact(
                         "Interrupt",
@@ -900,8 +907,20 @@ impl HardwarePane {
                 "Guest console output and typed input live in the Serial / UART tab. \
                  Kernel console arguments (console=ttyS0) are under Boot.",
             ),
+            Self::fact(
+                "Console:",
+                "virtio-console · slot 6 · 0x10007000 · PLIC IRQ 7 · device 3".to_string(),
+            ),
+            Self::hint(
+                "The Console tab is the virtio-console (Linux hvc0 with \
+                 CONFIG_VIRTIO_CONSOLE; boot with console=hvc0 or run a getty \
+                 on hvc0). Always attached in system mode; nothing to configure.",
+            ),
         ];
         if let Some(line) = Self::attached_line(ctx, ctx.status.devices.uart) {
+            rows.push(line);
+        }
+        if let Some(line) = Self::attached_line(ctx, ctx.status.devices.console) {
             rows.push(line);
         }
         Self::section("Serial", rows)
@@ -1103,7 +1122,10 @@ mod tests {
         assert_eq!(HwNode::Network.summary(&cfg), "Gateway");
         assert_eq!(HwNode::Display.summary(&cfg), "1024×768");
         assert_eq!(HwNode::Sound.summary(&cfg), "Sink");
-        assert_eq!(HwNode::Serial.summary(&cfg), "16550 · IRQ 10");
+        assert_eq!(
+            HwNode::Serial.summary(&cfg),
+            "16550 · IRQ 10 · console slot 6"
+        );
         assert_eq!(HwNode::Boot.summary(&cfg), "Image");
 
         let bare = MachineConfig::new("bare".to_string(), LoadKind::System);

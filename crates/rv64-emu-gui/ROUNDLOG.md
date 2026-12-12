@@ -17,6 +17,83 @@ push manifest; it is regenerable from
 `riscv-emulator-android/sample/hello/hello.elf`. `target/` is never
 pushed.
 
+## Risky GUI rebuild stage 7 — Console tab + power states (2026-12-12)
+
+Final stage. Base: wizard pushed at `e440f7bb` (remote
+re-verified before starting; local tree matched plus the
+local-only haystack test, untouched and verified
+byte-identical after). Unlike stages 1–6 this round also
+touches the core, because the Console tab and honest
+power states need real machinery: `rv-devices`
+(virtio-console, SBI SRST/SUSP/HSM hart_suspend, power
+state, snapshot v8), `rv-core` (version strings), and
+`rv-cli` (power outcomes, console echo). Gate:
+`cargo test --workspace` 680 passed / 0 failed (baseline
+652 at `e440f7bb`); `cargo clippy --workspace
+--all-targets` 0 errors, remaining warnings pre-existing
+in untouched code; `rustfmt --edition 2021 --check`
+clean on every touched file.
+
+- virtio-console: slot 6, `0x10007000`, PLIC IRQ 7,
+  device ID 3, single port (receiveq/transmitq, no
+  control queue; honest features — no SIZE/MULTIPORT/
+  EMERG_WRITE, config reads 0). DTB node added; default
+  bootargs stay `console=ttyS0` (guest opts into
+  `console=hvc0` or a getty; needs
+  `CONFIG_VIRTIO_CONSOLE`). RX queue bounded 64 KiB,
+  TX history 64 KiB, reset keeps host-side queues like
+  net. Snapshot format v8 carries console pending/
+  history + power state; v1–v7 still decode.
+- Console title tab first in mockup order, detachable,
+  own scrollback/input/Clear/Save, state survives
+  detach/dock. CON indicator in the status bar;
+  Hardware Overview/Serial name the device.
+- Power Off / Sleep buttons send virtio-input
+  KEY_POWER (116) / KEY_SLEEP (142); the guest decides
+  (logind powers off / suspends; no handler = ignored,
+  narrated; Stop remains the plug-pull). Nothing is
+  killed and called graceful.
+- Guest powering itself off (SBI SRST shutdown, legacy
+  shutdown) lands powered-off but still loaded and
+  inspectable; Run boots fresh, never resumes past the
+  shutdown. SRST reboot reloads the machine config
+  fresh (the thread holds no boot image for a restored
+  checkpoint) and re-runs if it was running. CLI
+  reloads its boot image the same way; RAM is rewritten
+  where the image loads, not power-cycle zeroed.
+- Guest suspend-to-RAM (SBI SUSP; HSM hart_suspend
+  retentive + non-retentive too) parks harts with RAM
+  preserved; state shows sleeping, toggle reads Wake;
+  wake by Wake, Display click/keyboard, Serial or
+  Console typing, or timer expiry, source narrated.
+  Sleeping guest time advances at the run pacing rate.
+  Step/run-until/debug-step refuse while sleeping;
+  checkpoint of a sleeping guest saves and restores
+  sleeping; machine switch/create/delete guard on the
+  loaded guest, so sleeping and powered-off-but-loaded
+  are never silently discarded. Reset reloads fresh
+  staged; Stop unloads. SBI error codes corrected to
+  spec (ALREADY_STARTED -7, was -5).
+- Leftovers: Serial/Console/Log Save via the save
+  picker (log saves all entries regardless of filter);
+  Display Screenshot writes PPM (P6, no image crate);
+  Display Fullscreen toggles its window mode (detached
+  window if out, else main). Ctrl+Alt+Del verified
+  unchanged (existing test).
+- Headless proof: console queue protocol + DTB +
+  snapshot round-trip incl. console/power; synthetic
+  S-mode guests for SUSP sleep/wake (timer, UART,
+  console, host), SRST poweroff/reboot, HSM
+  hart_suspend both kinds; thread tests for
+  sleep/wake/poweroff/reboot/checkpoint-sleeping;
+  app state-transition tests.
+- Not proven (Joel's box is the verdict): everything
+  visual; real Linux hvc0, poweroff, suspend (needs
+  `CONFIG_SUSPEND` + SBI SUSP + wake sources; power/
+  sleep keys need evdev + logind handling — BusyBox
+  init likely ignores them); save-picker portal;
+  fullscreen under KWin.
+
 ## New Machine wizard — stepped create flow (2026-12-12)
 
 Joel's spec, verbatim: "in the create machine dialogs after

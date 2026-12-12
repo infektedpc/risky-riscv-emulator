@@ -5,11 +5,12 @@
 //! window is a machine manager now.
 //!
 //! * Title bar: `risky — <machine> (<state>)`, the detachable
-//!   pane tabs in the center (Display, Serial / UART, Emulator
-//!   Log, Debug — Console joins in stage 7), and a mode pill
-//!   (privilege · paging) at the end.
+//!   pane tabs in the center (Console, Display, Serial / UART,
+//!   Emulator Log, Debug), and a mode pill (privilege ·
+//!   paging) at the end.
 //! * Toolbar: one Run/Pause toggle whose label and color follow
-//!   the machine state, Step, Reset, Stop, the engine toggle
+//!   the machine state (Wake while sleeping), Step, Reset,
+//!   Stop, Sleep, Power Off, the engine toggle
 //!   (JIT / Interpreter, stage 6 — live on a loaded system
 //!   guest), speed + budget + Apply (the fields do nothing
 //!   until Apply; Speed 0 is unpaced — unchanged semantics).
@@ -38,7 +39,21 @@
 //! a 50 ms timer subscription. Panes are self-contained
 //! modules ([`crate::panes`]).
 //!
-//! Stage 2: the four title-bar panes detach into their own
+//! Stage 7: Console tab (virtio-console hvc0, typeable,
+//! detachable like its siblings) and power states. Pause is
+//! the emulator freeze; Sleep/Power Off send the guest
+//! virtio-input KEY_SLEEP / KEY_POWER and the guest decides
+//! (logind suspends / powers off; a guest with no handler
+//! ignores them — Stop remains the plug-pull). A guest that
+//! powers itself off (SBI SRST) lands powered-off but still
+//! loaded/inspectable, Run boots fresh; a guest suspend
+//! (SBI SUSP) shows sleeping with the toggle reading Wake,
+//! and Display clicks, Serial/Console typing, or the timer
+//! wake it where it left off. Serial/Console/Log Save and
+//! Display Screenshot (PPM) write through the save picker;
+//! Display Fullscreen toggles its window's mode.
+//!
+//! Stage 2: the title-bar panes detach into their own
 //! windows and dock back, keeping all state (the pane structs
 //! never move — only which window renders them). Tear off by
 //! dragging a tab down out of the tab bar, double-clicking
@@ -108,15 +123,17 @@ use crate::checkpoints::{
     legacy_dir_name, machine_checkpoint_dir, now_unix_ms, read_snapshot_header,
     validate_checkpoint_name, CheckpointMode, CheckpointRecord, CheckpointStore, FileState,
 };
-use crate::emu_thread::{spawn_emulator_with_detach, Command, EmuMode, Event, StatusSnapshot};
+use crate::emu_thread::{
+    spawn_emulator_with_detach, Command, EmuMode, Event, PowerKeyKind, StatusSnapshot,
+};
 use crate::host_ram;
 use crate::machine::{
     self, Engine, LoadKind, Machine, MachineConfig, MachineState, NetBackendCfg, SoundBackendCfg,
 };
 use crate::panes::{self, PaneHomes, PaneId};
 use crate::panes::{
-    debug::DebugPane, display::DisplayPane, hardware::HardwarePane, log::LogPane,
-    performance::PerformancePane, serial::SerialPane, snapshots::SnapshotsPane,
+    console::ConsolePane, debug::DebugPane, display::DisplayPane, hardware::HardwarePane,
+    log::LogPane, performance::PerformancePane, serial::SerialPane, snapshots::SnapshotsPane,
 };
 use crate::perf::PerfTracker;
 use crate::theme;
@@ -141,6 +158,12 @@ pub enum Message {
     Reset,
     /// Halt and unload the guest; the configuration persists.
     Stop,
+    /// Stage 7: ask the guest to suspend (virtio-input
+    /// KEY_SLEEP). The guest decides; nothing is faked.
+    SleepRequest,
+    /// Stage 7: ask the guest to shut down gracefully
+    /// (virtio-input KEY_POWER). The guest decides.
+    PowerOffRequest,
     SpeedChanged(String),
     BudgetChanged(String),
     ApplySpeedBudget,
@@ -184,6 +207,7 @@ pub enum Message {
     WizardHartsChanged(u32),
     WizardRamSliderChanged(u32),
     // Pane messages.
+    Console(crate::panes::console::Message),
     Display(crate::panes::display::Message),
     Serial(crate::panes::serial::Message),
     Log(crate::panes::log::Message),
@@ -201,6 +225,16 @@ pub enum Message {
     InitrdDialogFailed(String),
     DiskFilePicked(Option<String>),
     DiskDialogFailed(String),
+    /// A Save picker finished: what was saved, where (None =
+    /// cancelled), or why it failed (stage 7).
+    SavePicked {
+        what: &'static str,
+        path: Option<String>,
+    },
+    SaveFailed {
+        what: &'static str,
+        why: String,
+    },
     /// Tear a title-bar pane off into its own window (↗
     /// button, double-click, or drag down out of the tab bar).
     DetachPane(PaneId),
@@ -371,11 +405,12 @@ fn effective_engine(
 }
 
 /// The Run/Pause toggle's label for a machine state (mockup:
-/// Pause while running, Run when paused, stopped or powered
-/// off; Wake arrives with Sleep in stage 7).
+/// Pause while running, Wake while sleeping, Run when
+/// paused, stopped, finished or powered off).
 fn run_pause_label(state: MachineState) -> &'static str {
     match state {
         MachineState::Running => "Pause",
+        MachineState::Sleeping => "Wake",
         _ => "Run",
     }
 }
@@ -476,7 +511,12 @@ pub struct App {
     /// Host total RAM in MiB, if it could be read.
     host_ram_mb: Option<u64>,
     view: PaneId,
+    console: ConsolePane,
     display: DisplayPane,
+    /// Stage 7: the Display window (detached or main) is
+    /// fullscreen, as far as the shell asked. Reset when
+    /// the Display docks/detaches/closes.
+    display_fullscreen: bool,
     serial: SerialPane,
     log: LogPane,
     debug: DebugPane,
@@ -656,7 +696,11 @@ impl App {
             Some(EmuMode::User) => GuestState::User,
             Some(EmuMode::System) | Some(EmuMode::Kernel) => match self.active_state() {
                 MachineState::Running => GuestState::Running,
+                MachineState::Sleeping => GuestState::Sleeping,
                 MachineState::Finished => GuestState::Finished,
+                // PoweredOff here means powered-off-but-loaded
+                // (loaded_mode is Some): checkpointing the
+                // final state works like Finished.
                 MachineState::Paused | MachineState::PoweredOff => GuestState::Paused,
             },
         }
@@ -726,7 +770,10 @@ impl App {
                 );
                 return;
             }
-            GuestState::Running | GuestState::Paused | GuestState::Finished => {}
+            GuestState::Running
+            | GuestState::Paused
+            | GuestState::Finished
+            | GuestState::Sleeping => {}
         }
         let created = now_unix_ms();
         let id = self.checkpoint_store.allocate_id(&name, created);
@@ -756,7 +803,14 @@ impl App {
             disk_path: self.loaded_disk_path.clone(),
             via_monitor,
         });
-        let msg = if running {
+        let msg = if self.active_state() == MachineState::Sleeping {
+            format!(
+                "Taking checkpoint '{name}'{} — the guest is sleeping; the checkpoint                  restores sleeping…",
+                parent_name
+                    .map(|p| format!(" (branching from '{p}')"))
+                    .unwrap_or_default()
+            )
+        } else if running {
             format!(
                 "Taking checkpoint '{name}'{} — pausing the guest, saving, then resuming it…",
                 parent_name
@@ -941,7 +995,7 @@ impl App {
         let path = self.checkpoint_store.path_for(&record);
         let running = self.active_state() == MachineState::Running;
         let mut msg = format!(
-            "Restoring checkpoint '{}'{} — guest lands paused at the checkpoint…",
+            "Restoring checkpoint '{}'{} — guest lands paused at the checkpoint              (sleeping, if it was taken sleeping)…",
             record.name,
             if running {
                 " (pausing the running guest first)"
@@ -1116,6 +1170,7 @@ struct PreparedRestore {
 #[derive(Default)]
 struct DrainEffects {
     serial_grew: bool,
+    console_grew: bool,
     log_grew: bool,
 }
 
@@ -1133,6 +1188,7 @@ impl App {
                 self.loaded_disk_path = self.pending_loaded_disk_path.take();
                 self.set_active_state(MachineState::Paused);
                 self.serial.clear_output();
+                self.console.clear_output();
                 self.display.clear();
                 self.perf.reset(Instant::now());
                 let name = self.active_config().name.clone();
@@ -1165,7 +1221,15 @@ impl App {
                         .on_status(Instant::now(), &s.hart_instret, s.running);
                 }
                 if s.loaded && self.active_state() != MachineState::Finished {
-                    self.set_active_state(if s.running {
+                    // Sleeping and powered-off-but-loaded are
+                    // real states from the thread (stage 7);
+                    // a plain status must never flip them to
+                    // Paused.
+                    self.set_active_state(if s.sleeping {
+                        MachineState::Sleeping
+                    } else if s.powered_off {
+                        MachineState::PoweredOff
+                    } else if s.running {
                         MachineState::Running
                     } else {
                         MachineState::Paused
@@ -1185,6 +1249,69 @@ impl App {
             Event::Output(bytes) => {
                 if self.serial.push_output(&bytes) {
                     effects.serial_grew = true;
+                }
+            }
+            Event::ConsoleOutput(bytes) => {
+                if self.console.push_output(&bytes) {
+                    effects.console_grew = true;
+                }
+            }
+            Event::Sleeping => {
+                self.run_until_armed = false;
+                self.set_active_state(MachineState::Sleeping);
+                self.checkpoint_dirty = true;
+                let name = self.active_config().name.clone();
+                self.note_info(format!(
+                    "{name} is sleeping — guest suspended to RAM. Wake, a Display                      click, Serial/Console typing, or its timer wakes it."
+                ));
+                effects.log_grew = true;
+                self.request_debug_snapshot();
+            }
+            Event::Woke { source } => {
+                self.set_active_state(MachineState::Running);
+                self.checkpoint_dirty = true;
+                let name = self.active_config().name.clone();
+                self.note_info(format!(
+                    "{name} woke ({source}) — resumed where it left off."
+                ));
+                effects.log_grew = true;
+            }
+            Event::PoweredOff => {
+                self.run_until_armed = false;
+                self.pending_run = false;
+                self.pending_step = false;
+                self.pending_run_until = None;
+                self.pending_debug_step = None;
+                // Still loaded and inspectable; Run boots fresh.
+                self.set_active_state(MachineState::PoweredOff);
+                self.checkpoint_dirty = true;
+                let name = self.active_config().name.clone();
+                self.note_info(format!(
+                    "{name} powered itself off (guest shutdown). Registers stay                      inspectable; Run boots it fresh, Stop unloads it."
+                ));
+                effects.log_grew = true;
+                self.request_debug_snapshot();
+            }
+            Event::Rebooted { cold, was_running } => {
+                self.run_until_armed = false;
+                self.checkpoint_dirty = true;
+                let name = self.active_config().name.clone();
+                self.note_info(format!(
+                    "{name} requested a {} reboot — reloading the machine config fresh{}.",
+                    if cold { "cold" } else { "warm" },
+                    if was_running {
+                        " and running"
+                    } else {
+                        ", staged"
+                    }
+                ));
+                effects.log_grew = true;
+                // The thread holds no boot image for a restored
+                // checkpoint, so the shell reloads the config.
+                if self.load_active(None) {
+                    self.pending_run = was_running;
+                } else {
+                    self.set_active_state(MachineState::PoweredOff);
                 }
             }
             Event::Frame(frame) => {
@@ -1238,9 +1365,10 @@ impl App {
                 self.checkpoint_dirty = false;
                 self.status = StatusSnapshot::unloaded();
                 self.serial.clear();
+                self.console.clear();
                 self.display.clear();
                 self.perf.reset(Instant::now());
-                if self.active_state().is_loaded() {
+                if self.active_state().is_loaded() || self.loaded_mode.is_some() {
                     self.set_active_state(MachineState::PoweredOff);
                 }
                 self.request_debug_snapshot();
@@ -1357,6 +1485,8 @@ impl App {
                             format_size(self.checkpoint_store.total_size_bytes()),
                             if info.resumed {
                                 "; guest resumed"
+                            } else if info.sleeping {
+                                "; guest stays sleeping (restores sleeping)"
                             } else if self.active_state() == MachineState::Finished {
                                 "; guest stays finished"
                             } else {
@@ -1427,12 +1557,17 @@ impl App {
                 }
                 self.loaded_mode = Some(info.mode);
                 self.loaded_disk_path = disk_path;
-                self.set_active_state(MachineState::Paused);
+                self.set_active_state(if info.sleeping {
+                    MachineState::Sleeping
+                } else {
+                    MachineState::Paused
+                });
                 let _ = self.checkpoint_store.set_current(Some(id.clone()));
                 self.checkpoint_current = Some(id.clone());
                 self.checkpoint_dirty = false;
                 self.snapshots.select(&self.checkpoint_store, &id);
                 self.serial.replace_output(&info.uart_output);
+                self.console.replace_output(&info.console_output);
                 self.display.clear();
                 self.run_until_armed = false;
                 self.perf.reset(Instant::now());
@@ -1443,7 +1578,12 @@ impl App {
                     ));
                 }
                 let msg = format!(
-                    "Restored checkpoint '{name}' — guest paused at pc {:#x}, {} RAM, {} hart(s), {} steps at save{}{}.",
+                    "Restored checkpoint '{name}' — guest {} at pc {:#x}, {} RAM, {} hart(s), {} steps at save{}{}.",
+                    if info.sleeping {
+                        "sleeping (Wake resumes it)"
+                    } else {
+                        "paused"
+                    },
                     info.entry,
                     format_size(info.ram_size),
                     info.harts,
@@ -1462,6 +1602,7 @@ impl App {
                 self.snapshots.set_notice(Some(msg.clone()));
                 self.note_info(msg);
                 effects.serial_grew = true;
+                effects.console_grew = true;
                 effects.log_grew = true;
                 self.request_debug_snapshot();
             }
@@ -1691,7 +1832,7 @@ impl App {
         match demo_hello() {
             Ok(bytes) => {
                 let name = self.active_config().name.clone();
-                if self.active_state().is_loaded() {
+                if self.loaded_mode.is_some() {
                     self.log
                         .warn(format!("demo hello replaces the loaded guest in {name}"));
                 }
@@ -1708,8 +1849,9 @@ impl App {
     }
 
     /// The Run/Pause toggle. Running → Pause (emulator freeze,
-    /// guest unaware). Paused → Run (resume). Powered off or
-    /// finished → load the config and run it (fresh boot).
+    /// guest unaware). Paused → Run (resume). Sleeping → Wake
+    /// (stage 7). Powered off or finished → load the config
+    /// and run it (fresh boot).
     fn run_pause_toggle(&mut self) {
         if self.refuse_if_checkpoint_pending("run or pause") {
             return;
@@ -1724,6 +1866,11 @@ impl App {
                 self.mark_checkpoint_dirty();
                 self.send(Command::Run);
                 self.note_info(format!("Running {name}."));
+            }
+            MachineState::Sleeping => {
+                self.mark_checkpoint_dirty();
+                self.send(Command::Wake);
+                self.note_info(format!("Waking {name}…"));
             }
             MachineState::PoweredOff | MachineState::Finished => {
                 if self.load_active(None) {
@@ -1750,6 +1897,52 @@ impl App {
             }
             MachineState::Finished => {
                 self.note_warn("Guest finished — Reset or Run to boot fresh before stepping.");
+            }
+            MachineState::Sleeping => {
+                self.note_warn("Guest is sleeping — Wake it before stepping.");
+            }
+        }
+    }
+
+    /// Stage 7: Sleep / Power Off toolbar buttons. Sends the
+    /// guest a virtio-input power/sleep key; the guest
+    /// decides what it means (logind suspends / powers off,
+    /// a guest with no handler ignores it). Never a host
+    /// kill dressed as graceful — Stop is the plug-pull.
+    fn power_request(&mut self, kind: PowerKeyKind) {
+        if self.refuse_if_checkpoint_pending("send a power request") {
+            return;
+        }
+        let name = self.active_config().name.clone();
+        match self.loaded_mode {
+            Some(EmuMode::System) | Some(EmuMode::Kernel) => {
+                if kind == PowerKeyKind::Sleep && self.active_state() == MachineState::Sleeping {
+                    self.note_info(format!("{name} is already sleeping — Wake resumes it."));
+                    return;
+                }
+                if self.active_state() == MachineState::PoweredOff {
+                    self.note_info(format!("{name} is powered off — Run boots it fresh."));
+                    return;
+                }
+                self.mark_checkpoint_dirty();
+                self.send(Command::PowerKey(kind));
+                self.note_info(format!(
+                    "{} requested for {name} — {} key sent to the guest; it decides \
+                     (a guest with no handler ignores it; Stop is the plug-pull).",
+                    match kind {
+                        PowerKeyKind::Sleep => "Sleep",
+                        PowerKeyKind::Power => "Power Off",
+                    },
+                    kind.label()
+                ));
+            }
+            Some(EmuMode::User) => {
+                self.note_warn(
+                    "Power requests need a system-mode guest; the loaded guest is user-mode.",
+                );
+            }
+            None => {
+                self.note_warn(format!("{name} has no guest loaded — Run boots it first."));
             }
         }
     }
@@ -1869,6 +2062,7 @@ impl App {
         self.checkpoint_dirty = false;
         self.status = StatusSnapshot::unloaded();
         self.serial.clear();
+        self.console.clear();
         self.display.clear();
         self.display.disarm_keyboard();
         self.pending_run = false;
@@ -1891,7 +2085,7 @@ impl App {
         if self.refuse_if_checkpoint_pending("switch machines") {
             return;
         }
-        if self.active_state().is_loaded() {
+        if self.loaded_mode.is_some() {
             let current = self.active_config().name.clone();
             self.note_warn(format!(
                 "Stop {current} before switching machines — one machine runs at a time."
@@ -1901,6 +2095,7 @@ impl App {
         self.active = index;
         self.persist();
         self.serial.clear();
+        self.console.clear();
         self.display.clear();
         self.hardware.reset_transient();
         self.status = StatusSnapshot::unloaded();
@@ -1936,7 +2131,7 @@ impl App {
             !config.kernel_path.trim().is_empty() || !config.elf_path.trim().is_empty();
         self.machines.push(Machine::new(config));
         let index = self.machines.len() - 1;
-        if self.active_state().is_loaded() {
+        if self.loaded_mode.is_some() {
             self.persist();
             self.note_info(format!(
                 "Created {name}. Stop {} to switch to it.",
@@ -2092,6 +2287,7 @@ impl App {
         }
         self.persist();
         self.serial.clear();
+        self.console.clear();
         self.display.clear();
         self.hardware.reset_transient();
         self.status = StatusSnapshot::unloaded();
@@ -2118,7 +2314,7 @@ impl App {
         if self.machines.len() == 1 {
             return Some("The last machine cannot be deleted.".to_string());
         }
-        if self.active_state().is_loaded() {
+        if self.loaded_mode.is_some() {
             return Some(format!(
                 "Stop {} before deleting it.",
                 self.active_config().name
@@ -2228,6 +2424,7 @@ impl App {
             // Focus is moving to a new window; host keys must
             // not keep flowing to the guest unnoticed.
             self.display.disarm_keyboard();
+            self.display_fullscreen = false;
         }
         if self.view == pane {
             self.view = self.homes.fallback_view();
@@ -2255,6 +2452,7 @@ impl App {
             .map(|at| self.pane_windows.remove(at).1);
         if pane == PaneId::Display {
             self.display.disarm_keyboard();
+            self.display_fullscreen = false;
         }
         self.view = pane;
         self.note_info(format!("{} docked back into the main window", pane.label()));
@@ -2346,6 +2544,62 @@ fn browse_task(
     })
 }
 
+/// A Save file-dialog task (stage 7): the native save
+/// picker via the xdg-portal file chooser, then the bytes
+/// are written async. Cancelled = nothing written, noted;
+/// failed = noted with the reason. The dialog never
+/// overwrites silently — the portal's own replace prompt
+/// is the guard, same as any desktop save.
+fn save_task(
+    what: &'static str,
+    title: &'static str,
+    file_name: &'static str,
+    filter_name: &'static str,
+    globs: &'static [&'static str],
+    bytes: Vec<u8>,
+) -> Task<Message> {
+    cosmic::task::future(async move {
+        use cosmic::dialog::file_chooser::{self, FileFilter};
+        let mut filter = FileFilter::new(filter_name);
+        for glob in globs {
+            filter = filter.glob(glob);
+        }
+        let dialog = file_chooser::save::Dialog::new()
+            .title(title.to_string())
+            .file_name(file_name.to_string())
+            .filter(filter)
+            .filter(FileFilter::new("All files").glob("*"));
+        match dialog.save_file().await {
+            Ok(response) => match response.url() {
+                Some(url) => match url.to_file_path() {
+                    // std write: pane text / one PPM frame,
+                    // small enough not to need a tokio dep.
+                    Ok(path) => match std::fs::write(&path, &bytes) {
+                        Ok(()) => Message::SavePicked {
+                            what,
+                            path: Some(path.to_string_lossy().into_owned()),
+                        },
+                        Err(e) => Message::SaveFailed {
+                            what,
+                            why: format!("cannot write {}: {e}", path.display()),
+                        },
+                    },
+                    Err(()) => Message::SaveFailed {
+                        what,
+                        why: format!("{url} is not a local file"),
+                    },
+                },
+                None => Message::SavePicked { what, path: None },
+            },
+            Err(file_chooser::Error::Cancelled) => Message::SavePicked { what, path: None },
+            Err(why) => Message::SaveFailed {
+                what,
+                why: format!("{why}"),
+            },
+        }
+    })
+}
+
 impl Application for App {
     type Executor = cosmic::executor::Default;
     type Flags = ();
@@ -2412,7 +2666,9 @@ impl Application for App {
             } else {
                 PaneId::Serial
             },
+            console: ConsolePane::new(),
             display: DisplayPane::new(),
+            display_fullscreen: false,
             serial: SerialPane::new(),
             log: LogPane::new(),
             debug: DebugPane::new(),
@@ -2510,9 +2766,14 @@ impl Application for App {
         vec![self.title_tab_strip()]
     }
 
-    /// Mode pill: privilege · paging of the current hart.
+    /// Mode pill: privilege · paging of the current hart;
+    /// sleeping / powered-off say so plainly (stage 7).
     fn header_end(&self) -> Vec<Element<'_, Self::Message>> {
-        let text = if self.status.loaded {
+        let text = if self.active_state() == MachineState::Sleeping {
+            "sleeping · suspended to RAM".to_string()
+        } else if self.status.loaded && self.status.powered_off {
+            "powered off · guest shutdown".to_string()
+        } else if self.status.loaded {
             format!(
                 "{} · {}",
                 priv_short(&self.status.privilege),
@@ -2584,6 +2845,7 @@ impl Application for App {
                     indicator("BLK", devices.blk),
                     indicator("KBD", devices.kbd),
                     indicator("SND", devices.snd),
+                    indicator("CON", devices.console),
                     widget::space::horizontal().into(),
                     widget::text(self.note.clone())
                         .size(12)
@@ -3069,6 +3331,8 @@ impl App {
                     | Message::Step
                     | Message::Reset
                     | Message::Stop
+                    | Message::SleepRequest
+                    | Message::PowerOffRequest
                     | Message::SelectMachine(_)
                     | Message::NewMachine
                     | Message::ElfFilePicked(_)
@@ -3089,6 +3353,12 @@ impl App {
                 if effects.serial_grew {
                     tasks.push(snap_to(
                         WidgetId::new(crate::panes::serial::SCROLL_ID),
+                        RelativeOffset::END.into(),
+                    ));
+                }
+                if effects.console_grew {
+                    tasks.push(snap_to(
+                        WidgetId::new(crate::panes::console::SCROLL_ID),
                         RelativeOffset::END.into(),
                     ));
                 }
@@ -3115,6 +3385,14 @@ impl App {
             }
             Message::Stop => {
                 self.stop();
+                Task::none()
+            }
+            Message::SleepRequest => {
+                self.power_request(PowerKeyKind::Sleep);
+                Task::none()
+            }
+            Message::PowerOffRequest => {
+                self.power_request(PowerKeyKind::Power);
                 Task::none()
             }
             Message::SpeedChanged(v) => {
@@ -3437,25 +3715,76 @@ impl App {
                     });
                     Task::none()
                 }
+                Some(crate::panes::display::Action::SaveScreenshot(ppm)) => save_task(
+                    "screenshot (PPM)",
+                    "Save screenshot",
+                    "screenshot.ppm",
+                    "PPM images",
+                    &["*.ppm"],
+                    ppm,
+                ),
+                Some(crate::panes::display::Action::ScreenshotUnavailable) => {
+                    self.note_warn(
+                        "No frame to screenshot yet — load a guest and let it paint first.",
+                    );
+                    Task::none()
+                }
+                Some(crate::panes::display::Action::ToggleFullscreen) => {
+                    self.toggle_display_fullscreen()
+                }
                 None => Task::none(),
             },
-            Message::Serial(msg) => {
-                if let Some(crate::panes::serial::Action::SendBytes(bytes)) =
-                    self.serial.update(msg)
-                {
+            Message::Console(msg) => match self.console.update(msg) {
+                Some(crate::panes::console::Action::SendBytes(bytes)) => {
+                    if !self.refuse_if_checkpoint_pending("send guest input") {
+                        self.mark_checkpoint_dirty();
+                        self.send(Command::ConsoleInput(bytes));
+                    }
+                    Task::none()
+                }
+                Some(crate::panes::console::Action::Save(text)) => save_task(
+                    "console output",
+                    "Save console output",
+                    "console.txt",
+                    "Text files",
+                    &["*.txt", "*.log"],
+                    text.into_bytes(),
+                ),
+                None => Task::none(),
+            },
+            Message::Serial(msg) => match self.serial.update(msg) {
+                Some(crate::panes::serial::Action::SendBytes(bytes)) => {
                     if !self.refuse_if_checkpoint_pending("send guest input") {
                         self.mark_checkpoint_dirty();
                         self.send(Command::InputBytes(bytes));
                     }
+                    Task::none()
                 }
-                Task::none()
-            }
-            Message::Log(msg) => {
-                if let Some(crate::panes::log::Action::Monitor(text)) = self.log.update(msg) {
+                Some(crate::panes::serial::Action::Save(text)) => save_task(
+                    "serial output",
+                    "Save serial output",
+                    "serial.txt",
+                    "Text files",
+                    &["*.txt", "*.log"],
+                    text.into_bytes(),
+                ),
+                None => Task::none(),
+            },
+            Message::Log(msg) => match self.log.update(msg) {
+                Some(crate::panes::log::Action::Monitor(text)) => {
                     self.monitor_line(text);
+                    Task::none()
                 }
-                Task::none()
-            }
+                Some(crate::panes::log::Action::Save(text)) => save_task(
+                    "emulator log",
+                    "Save emulator log",
+                    "emulator-log.txt",
+                    "Text files",
+                    &["*.txt", "*.log"],
+                    text.into_bytes(),
+                ),
+                None => Task::none(),
+            },
             Message::Debug(msg) => {
                 self.debug_message(msg);
                 Task::none()
@@ -3504,6 +3833,48 @@ impl App {
             }
             Message::DiskDialogFailed(why) => {
                 self.note_error(format!("file dialog failed: {why}"));
+                Task::none()
+            }
+            Message::SavePicked { what, path } => {
+                match path {
+                    Some(path) => self.note_info(format!("Saved {what} to {path}.")),
+                    None => self.note_info(format!("Save {what} cancelled — nothing written.")),
+                }
+                Task::none()
+            }
+            Message::SaveFailed { what, why } => {
+                self.note_error(format!("save {what} failed: {why}"));
+                Task::none()
+            }
+        }
+    }
+
+    /// Stage 7: Display fullscreen toggle. Targets the
+    /// detached Display window when it is out, else the
+    /// main window. The compositor has the final say on
+    /// Wayland; the shell tracks what it asked for and the
+    /// button label follows that.
+    fn toggle_display_fullscreen(&mut self) -> Task<Message> {
+        let target = self
+            .window_for(PaneId::Display)
+            .or_else(|| self.core.main_window_id());
+        match target {
+            Some(id) => {
+                self.display_fullscreen = !self.display_fullscreen;
+                let mode = if self.display_fullscreen {
+                    window::Mode::Fullscreen
+                } else {
+                    window::Mode::Windowed
+                };
+                self.note_info(if self.display_fullscreen {
+                    "Display fullscreen — the Fullscreen button (or docking) exits."
+                } else {
+                    "Display windowed."
+                });
+                window::set_mode(id, mode)
+            }
+            None => {
+                self.note_warn("No Display window to fullscreen yet.");
                 Task::none()
             }
         }
@@ -3608,6 +3979,9 @@ impl App {
                 MachineState::Finished => {
                     self.note_warn("Guest finished — Reset or Run to boot fresh first.");
                 }
+                MachineState::Sleeping => {
+                    self.note_warn("Guest is sleeping — Wake it before running.");
+                }
             },
             Some(Action::StepHart(hart)) => match self.active_state() {
                 MachineState::Paused | MachineState::Running => {
@@ -3626,13 +4000,16 @@ impl App {
                 MachineState::Finished => {
                     self.note_warn("Guest finished — Reset or Run to boot fresh before stepping.");
                 }
+                MachineState::Sleeping => {
+                    self.note_warn("Guest is sleeping — Wake it before stepping.");
+                }
             },
             Some(Action::RequestSnapshot) => self.request_debug_snapshot(),
             Some(Action::AttachGdb(port)) => {
                 if self.refuse_if_checkpoint_pending("attach GDB") {
                     return;
                 }
-                if self.active_state().is_loaded() {
+                if self.loaded_mode.is_some() {
                     self.send(Command::AttachGdb { port });
                 } else {
                     self.note_warn("Load a system-mode guest before attaching GDB.");
@@ -3925,7 +4302,11 @@ impl App {
     /// resets when the home changes.
     fn pane_view(&self, pane: PaneId) -> Element<'_, Message> {
         match pane {
-            PaneId::Display => self.display.view(self.loaded_mode).map(Message::Display),
+            PaneId::Console => self.console.view().map(Message::Console),
+            PaneId::Display => self
+                .display
+                .view(self.loaded_mode, self.display_fullscreen)
+                .map(Message::Display),
             PaneId::Serial => self
                 .serial
                 .view(self.loaded_mode == Some(EmuMode::User))
@@ -4054,6 +4435,37 @@ impl App {
             }
             items.push(button.into());
         }
+        // Sleep / Power Off (stage 7): guest power-key
+        // requests, enabled only for a loaded system guest
+        // that is awake enough to hear them. Sleep while
+        // sleeping is disabled (Wake is the toggle);
+        // Power Off while sleeping stays enabled — the key
+        // wakes the guest first, then it decides.
+        let system_loaded = matches!(
+            self.loaded_mode,
+            Some(EmuMode::System) | Some(EmuMode::Kernel)
+        );
+        let mut sleep = widget::button::text("Sleep");
+        if system_loaded
+            && !gdb_active
+            && !checkpoint_pending
+            && state != MachineState::Sleeping
+            && state != MachineState::PoweredOff
+            && state != MachineState::Finished
+        {
+            sleep = sleep.on_press(Message::SleepRequest);
+        }
+        items.push(sleep.into());
+        let mut power_off = widget::button::text("Power Off");
+        if system_loaded
+            && !gdb_active
+            && !checkpoint_pending
+            && state != MachineState::PoweredOff
+            && state != MachineState::Finished
+        {
+            power_off = power_off.on_press(Message::PowerOffRequest);
+        }
+        items.push(power_off.into());
         if let Some(pending) = &self.pending_checkpoint {
             items.push(
                 widget::text(format!("⏳ {}…", pending.label()))
@@ -4240,7 +4652,9 @@ mod tests {
             ram_steps: vec![128, 256, 512, 1024, 2048, 4096],
             host_ram_mb: Some(16384),
             view: PaneId::Hardware,
+            console: ConsolePane::new(),
             display: DisplayPane::new(),
+            display_fullscreen: false,
             serial: SerialPane::new(),
             log: LogPane::new(),
             debug: DebugPane::new(),
@@ -4295,6 +4709,7 @@ mod tests {
     #[test]
     fn run_pause_label_follows_state() {
         assert_eq!(run_pause_label(MachineState::Running), "Pause");
+        assert_eq!(run_pause_label(MachineState::Sleeping), "Wake");
         assert_eq!(run_pause_label(MachineState::Paused), "Run");
         assert_eq!(run_pause_label(MachineState::PoweredOff), "Run");
         assert_eq!(run_pause_label(MachineState::Finished), "Run");
@@ -4451,15 +4866,25 @@ mod tests {
             LoadKind::System,
         )));
         // Paused guest loaded: switching is refused, with a note.
+        app.loaded_mode = Some(EmuMode::Kernel);
         app.set_active_state(MachineState::Paused);
         app.select_machine(1);
         assert_eq!(app.active, 0);
         assert!(app.note.contains("Stop machine-1"), "{}", app.note);
-        // Finished-but-loaded also refuses (registers inspectable).
-        app.set_active_state(MachineState::Finished);
-        app.select_machine(1);
-        assert_eq!(app.active, 0);
-        // Powered off: switching works.
+        // Finished-but-loaded also refuses (registers inspectable),
+        // and so do sleeping and powered-off-but-loaded (stage 7:
+        // the guard is the loaded guest, not the state label).
+        for state in [
+            MachineState::Finished,
+            MachineState::Sleeping,
+            MachineState::PoweredOff,
+        ] {
+            app.set_active_state(state);
+            app.select_machine(1);
+            assert_eq!(app.active, 0, "{state:?} loaded must refuse");
+        }
+        // Nothing loaded: switching works.
+        app.loaded_mode = None;
         app.set_active_state(MachineState::PoweredOff);
         app.select_machine(1);
         assert_eq!(app.active, 1);
@@ -4477,6 +4902,7 @@ mod tests {
         assert_eq!(app.machines.len(), 2);
         assert_eq!(app.active_config().name, "alpha");
         // Guest loaded: created, but not selected.
+        app.loaded_mode = Some(EmuMode::System);
         app.set_active_state(MachineState::Running);
         app.create_machine(MachineConfig::new("beta".to_string(), LoadKind::Kernel));
         assert_eq!(app.machines.len(), 3);
@@ -4490,9 +4916,12 @@ mod tests {
         // The last machine cannot be deleted.
         assert!(app.delete_refusal().is_some());
         app.create_machine(MachineConfig::new("alpha".to_string(), LoadKind::System));
-        // Loaded guest: refused until Stop.
-        app.set_active_state(MachineState::Paused);
+        // Loaded guest: refused until Stop (sleeping and
+        // powered-off-but-loaded included, stage 7).
+        app.loaded_mode = Some(EmuMode::Kernel);
+        app.set_active_state(MachineState::Sleeping);
         assert!(app.delete_refusal().is_some());
+        app.loaded_mode = None;
         app.set_active_state(MachineState::PoweredOff);
         assert!(app.delete_refusal().is_none());
         app.delete_active();
@@ -4702,6 +5131,7 @@ mod tests {
     #[test]
     fn wizard_create_while_loaded_does_not_switch() {
         let mut app = test_app();
+        app.loaded_mode = Some(EmuMode::Kernel);
         app.set_active_state(MachineState::Running);
         let _ = app.update(Message::NewMachine);
         let _ = app.update(Message::DialogNameChanged("beta".to_string()));
@@ -4760,6 +5190,8 @@ mod tests {
         StatusSnapshot {
             loaded,
             running,
+            sleeping: false,
+            powered_off: false,
             pc: 0x8000_0000,
             privilege: "Supervisor".to_string(),
             hart_instret: if loaded { vec![0] } else { Vec::new() },
@@ -5121,7 +5553,7 @@ mod tests {
         assert!(app.homes.is_detached(PaneId::Serial));
         assert!(app.window_for(PaneId::Serial).is_some());
         assert!(!app.homes.docked_title_tabs().contains(&PaneId::Serial));
-        assert_eq!(app.effective_view(), PaneId::Display);
+        assert_eq!(app.effective_view(), PaneId::Console);
         // State untouched, and guest output keeps flowing in.
         assert_eq!(app.serial.terminal(), "guest boot log");
         assert_eq!(app.serial.input(), "half typed");
@@ -5210,10 +5642,16 @@ mod tests {
     #[test]
     fn all_title_panes_detached_falls_back_to_hardware() {
         let mut app = test_app();
-        for pane in [PaneId::Display, PaneId::Serial, PaneId::Log, PaneId::Debug] {
+        for pane in [
+            PaneId::Console,
+            PaneId::Display,
+            PaneId::Serial,
+            PaneId::Log,
+            PaneId::Debug,
+        ] {
             let _ = app.update(Message::DetachPane(pane));
         }
-        assert_eq!(app.pane_windows.len(), 4);
+        assert_eq!(app.pane_windows.len(), 5);
         assert!(app.homes.docked_title_tabs().is_empty());
         assert_eq!(app.effective_view(), PaneId::Hardware);
         // Every detached view and the main view build headless.
@@ -5561,5 +5999,56 @@ mod tests {
         assert!(app.note.contains("deleted too"), "{}", app.note);
         assert!(!dir2.exists(), "checkpoint dir deleted");
         cleanup_app(&app);
+    }
+
+    #[test]
+    fn power_state_transitions_via_events() {
+        // Stage 7: sleeping/wake/powered-off land honestly —
+        // powered-off stays loaded/inspectable, a plain
+        // status never flips sleeping to paused, and the
+        // Sleep/Power Off requests narrate that the guest
+        // decides.
+        let mut app = test_app();
+        let mut effects = DrainEffects::default();
+        app.apply_event(
+            Event::Loaded {
+                mode: EmuMode::Kernel,
+                entry: 0x8020_0000,
+            },
+            &mut effects,
+        );
+        app.apply_event(Event::Sleeping, &mut effects);
+        assert_eq!(app.active_state(), MachineState::Sleeping);
+        assert_eq!(run_pause_label(app.active_state()), "Wake");
+        assert!(app.note.contains("sleeping"), "{}", app.note);
+        // A status snapshot while sleeping keeps sleeping.
+        let mut snap = status(true, false);
+        snap.sleeping = true;
+        app.apply_event(Event::Status(Box::new(snap)), &mut effects);
+        assert_eq!(app.active_state(), MachineState::Sleeping);
+        // Sleep while sleeping: already-sleeping note, no key.
+        let _ = app.update(Message::SleepRequest);
+        assert!(app.note.contains("already sleeping"), "{}", app.note);
+        // Wake lands running with the source narrated.
+        app.apply_event(
+            Event::Woke {
+                source: "UART input".to_string(),
+            },
+            &mut effects,
+        );
+        assert_eq!(app.active_state(), MachineState::Running);
+        assert!(app.note.contains("UART input"), "{}", app.note);
+        // Power Off request: honest guest-decides note.
+        let _ = app.update(Message::PowerOffRequest);
+        assert!(app.note.contains("it decides"), "{}", app.note);
+        // Guest powers itself off: powered off, still loaded.
+        app.apply_event(Event::PoweredOff, &mut effects);
+        assert_eq!(app.active_state(), MachineState::PoweredOff);
+        assert_eq!(app.loaded_mode, Some(EmuMode::Kernel));
+        assert!(app.note.contains("powered itself off"), "{}", app.note);
+        // Console output lands in the Console pane.
+        app.apply_event(Event::ConsoleOutput(b"hvc0 ready\n".to_vec()), &mut effects);
+        assert!(app.console.terminal().contains("hvc0 ready"));
+        assert!(effects.console_grew);
     }
 }

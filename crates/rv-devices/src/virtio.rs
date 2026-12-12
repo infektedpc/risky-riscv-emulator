@@ -1,7 +1,8 @@
-//! Virtio-MMIO transport + devices (blk, gpu 2D, input, net, rng, snd).
+//! Virtio-MMIO transport + devices (blk, gpu 2D, input, net, rng,
+//! snd, console).
 //!
 //! Ported from the proven core's `devices.rs`: split virtqueue
-//! (descriptor table, avail ring, used ring) shared by all six
+//! (descriptor table, avail ring, used ring) shared by all seven
 //! devices. The transport is dual-mode, like QEMU's virtio-mmio:
 //! legacy (version 1) by default — queues programmed with
 //! QueueNum/QueueAlign/QueuePFN, one contiguous block per queue —
@@ -11,7 +12,20 @@
 //! virtio-blk (device 2), slot 1 = virtio-gpu (device 16),
 //! slot 2 = virtio-input (device 18), slot 3 = virtio-net
 //! (device 1), slot 4 = virtio-rng (device 4), slot 5 =
-//! virtio-snd (device 25).
+//! virtio-snd (device 25), slot 6 = virtio-console (device 3).
+//!
+//! Virtio-console (GUI stage 7) is single-port: queue 0 is the
+//! receive queue (host bytes into guest buffers), queue 1 the
+//! transmit queue (guest bytes to the host). No device-specific
+//! features are offered — no `VIRTIO_CONSOLE_F_SIZE` (the guest
+//! is never told a terminal size), no `F_MULTIPORT` (no control
+//! queue, exactly one port, which Linux exposes as hvc0 with
+//! `CONFIG_VIRTIO_CONSOLE`), no `F_EMERG_WRITE` — so the config
+//! space reads as zeros: cols/rows/max_nr_ports/emerg_wr are
+//! only defined under those features. Host input is bounded
+//! (see [`VirtioConsoleState::push_rx`]); guest output is
+//! retained in a bounded history for checkpoint restore and
+//! drained by the host frontend.
 //!
 //! Virtio-net (Stage 5) has two queues: RX (queue 0) and TX
 //! (queue 1). Its default backend is a slirp-style gateway
@@ -313,6 +327,7 @@ pub enum VirtioDeviceKind {
     Net,
     Rng,
     Sound,
+    Console,
     Unused,
 }
 
@@ -352,6 +367,7 @@ pub struct VirtioMmio {
     pub net: Option<VirtioNetState>,
     pub rng: Option<VirtioRngState>,
     pub snd: Option<VirtioSndState>,
+    pub console: Option<VirtioConsoleState>,
 }
 
 impl VirtioMmio {
@@ -401,6 +417,11 @@ impl VirtioMmio {
             // It has four queues (control, event, tx, rx), not
             // the usual two — see the queues built below.
             VirtioDeviceKind::Sound => (25, if legacy { 0 } else { VIRTIO_F_VERSION_1 }),
+            // Console offers no device-specific features (no
+            // SIZE / MULTIPORT / EMERG_WRITE — see the module
+            // docs): VERSION_1 only in modern mode. Two queues:
+            // receive (0) and transmit (1), the single port.
+            VirtioDeviceKind::Console => (3, if legacy { 0 } else { VIRTIO_F_VERSION_1 }),
             VirtioDeviceKind::Unused => (0, 0),
         };
         Self {
@@ -454,6 +475,11 @@ impl VirtioMmio {
             },
             snd: if kind == VirtioDeviceKind::Sound {
                 Some(VirtioSndState::default())
+            } else {
+                None
+            },
+            console: if kind == VirtioDeviceKind::Console {
+                Some(VirtioConsoleState::default())
             } else {
                 None
             },
@@ -545,6 +571,13 @@ impl VirtioMmio {
             s.reset_streams();
             s
         });
+        // The console keeps its host-side byte queues across a
+        // reset, like the net device keeps queued frames: input
+        // typed while the guest driver was resetting is still
+        // owed to the guest, and output already produced is
+        // still the host's to drain. Only the negotiated
+        // transport state (queues, features, status) resets.
+        let console = self.console.take();
         // The guest page shift/size are TRANSPORT state, not
         // device state: QEMU's soft reset (the Status=0 path,
         // `virtio_mmio_soft_reset`) leaves them alone — only a
@@ -567,6 +600,9 @@ impl VirtioMmio {
         }
         if let Some(snd) = snd {
             self.snd = Some(snd);
+        }
+        if let Some(console) = console {
+            self.console = Some(console);
         }
     }
 
@@ -764,6 +800,11 @@ impl VirtioMmio {
                     0
                 }
             }
+            // virtio-console config (cols, rows, max_nr_ports,
+            // emerg_wr) is only defined under F_SIZE /
+            // F_MULTIPORT / F_EMERG_WRITE, none of which this
+            // device offers — every field honestly reads 0.
+            VirtioDeviceKind::Console => 0,
             VirtioDeviceKind::Unused => 0,
         }
     }
@@ -989,6 +1030,79 @@ impl VirtioInputState {
             self.select = value as u8;
             self.subsel = (value >> 8) as u8;
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Virtio-console (device 3, GUI stage 7)
+// ---------------------------------------------------------------------------
+
+/// Host input bound: bytes typed faster than the guest reads
+/// them queue here, but never without limit. Input past the
+/// cap is refused (the caller learns how much was accepted),
+/// never silently grown.
+pub const CONSOLE_RX_CAP: usize = 64 * 1024;
+/// Undrained guest output bound. The frontend drains every
+/// run chunk, so this only bites a host that never reads;
+/// the oldest undrained bytes drop first (the retained
+/// history below is the record, this queue is delivery).
+pub const CONSOLE_TX_CAP: usize = 4 * 1024 * 1024;
+/// Retained guest output history bound, for checkpoint
+/// restore (the Console pane shows the guest as of the
+/// checkpoint, like the Serial pane shows UART history).
+pub const CONSOLE_HISTORY_CAP: usize = 64 * 1024;
+
+/// Single-port virtio-console state. Queue 0 receive, queue 1
+/// transmit; no control queue (no F_MULTIPORT).
+#[derive(Default)]
+pub struct VirtioConsoleState {
+    /// Host bytes waiting for guest receive buffers.
+    pub pending_rx: VecDeque<u8>,
+    /// Guest bytes waiting for the host frontend to drain.
+    pub tx_output: Vec<u8>,
+    /// Tail of all guest output, retained for snapshots.
+    pub tx_history: Vec<u8>,
+    /// Mirror guest output to host stdout (the CLI enables
+    /// this, like the UART echo; the GUI drains instead).
+    pub echo_stdout: bool,
+}
+
+impl VirtioConsoleState {
+    /// Queue host input for the guest. Returns how many bytes
+    /// were accepted (the rest hit [`CONSOLE_RX_CAP`]).
+    pub fn push_rx(&mut self, bytes: &[u8]) -> usize {
+        let room = CONSOLE_RX_CAP.saturating_sub(self.pending_rx.len());
+        let take = room.min(bytes.len());
+        self.pending_rx.extend(&bytes[..take]);
+        take
+    }
+
+    /// Record guest output: echo, retain history, queue for
+    /// the frontend drain. Both retentions are bounded and
+    /// drop oldest first.
+    pub fn append_tx(&mut self, bytes: &[u8]) {
+        if self.echo_stdout {
+            use std::io::Write;
+            let stdout = std::io::stdout();
+            let mut lock = stdout.lock();
+            let _ = lock.write_all(bytes);
+            let _ = lock.flush();
+        }
+        self.tx_history.extend_from_slice(bytes);
+        if self.tx_history.len() > CONSOLE_HISTORY_CAP {
+            let excess = self.tx_history.len() - CONSOLE_HISTORY_CAP;
+            self.tx_history.drain(..excess);
+        }
+        self.tx_output.extend_from_slice(bytes);
+        if self.tx_output.len() > CONSOLE_TX_CAP {
+            let excess = self.tx_output.len() - CONSOLE_TX_CAP;
+            self.tx_output.drain(..excess);
+        }
+    }
+
+    /// Take the undrained guest output (frontend delivery).
+    pub fn drain_tx(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.tx_output)
     }
 }
 
@@ -2699,7 +2813,7 @@ pub fn process_net_queues(ram: &Ram, mmio: &mut VirtioMmio) {
     process_net_rx_queue(ram, mmio);
 }
 
-fn net_queue_ready(mmio: &VirtioMmio, q: usize) -> bool {
+fn queue_ready(mmio: &VirtioMmio, q: usize) -> bool {
     mmio.queues.len() > q
         && mmio.queues[q].ready
         && mmio.queues[q].desc_addr != 0
@@ -2719,7 +2833,7 @@ fn process_net_tx_queue(ram: &Ram, mmio: &mut VirtioMmio) {
     // Presence / readiness / header size first (whole-`mmio`
     // borrows), then the disjoint `net` field borrow below —
     // the two cannot overlap or the borrow checker refuses.
-    if mmio.net.is_none() || !net_queue_ready(mmio, 1) {
+    if mmio.net.is_none() || !queue_ready(mmio, 1) {
         return;
     }
     let hdr_len = mmio.net_hdr_len();
@@ -2785,7 +2899,7 @@ fn process_net_tx_queue(ram: &Ram, mmio: &mut VirtioMmio) {
 /// buffers sized for the MTU, so a too-small buffer is a
 /// driver error, not a partial frame.
 fn process_net_rx_queue(ram: &Ram, mmio: &mut VirtioMmio) {
-    if mmio.net.is_none() || !net_queue_ready(mmio, 0) {
+    if mmio.net.is_none() || !queue_ready(mmio, 0) {
         return;
     }
     let hdr_len = mmio.net_hdr_len();
@@ -2859,7 +2973,7 @@ fn process_net_rx_queue(ram: &Ram, mmio: &mut VirtioMmio) {
 /// writable buffer in each submitted chain with host entropy
 /// and complete it with the number of bytes written.
 pub fn process_rng_queue(ram: &Ram, mmio: &mut VirtioMmio) {
-    if mmio.rng.is_none() || !net_queue_ready(mmio, 0) {
+    if mmio.rng.is_none() || !queue_ready(mmio, 0) {
         return;
     }
     // Deterministic test stream, advanced across buffers and
@@ -2896,6 +3010,127 @@ pub fn process_rng_queue(ram: &Ram, mmio: &mut VirtioMmio) {
             r.test_seed = test_seed;
         }
         mmio.queues[0].push_used(ram, head as u32, written);
+        mmio.queues[0].last_avail_idx = mmio.queues[0].last_avail_idx.wrapping_add(1);
+        mmio.interrupt_status |= 1;
+        let avail_idx = match mmio.queues[0].avail_idx(ram) {
+            Some(i) => i,
+            None => break,
+        };
+        if mmio.queues[0].last_avail_idx == avail_idx {
+            break;
+        }
+    }
+}
+
+/// Drain the virtio-console queues: transmit (queue 1) first,
+/// then receive (queue 0) — the net device's order, so a guest
+/// that echoes input sees its own output completed before the
+/// next input lands.
+pub fn process_console_queues(ram: &Ram, mmio: &mut VirtioMmio) {
+    process_console_tx_queue(ram, mmio);
+    process_console_rx_queue(ram, mmio);
+}
+
+/// Process the virtio-console transmit queue (queue 1): every
+/// readable byte in each submitted chain is guest output.
+/// Used length is 0 (the device wrote nothing back).
+fn process_console_tx_queue(ram: &Ram, mmio: &mut VirtioMmio) {
+    if mmio.console.is_none() || !queue_ready(mmio, 1) {
+        return;
+    }
+    let Some(console) = &mut mmio.console else {
+        return;
+    };
+    let avail_idx = match mmio.queues[1].avail_idx(ram) {
+        Some(i) => i,
+        None => return,
+    };
+    while mmio.queues[1].last_avail_idx != avail_idx {
+        let head = match mmio.queues[1].avail_head(ram, mmio.queues[1].last_avail_idx) {
+            Some(h) => h,
+            None => break,
+        };
+        let chain = match read_chain(ram, mmio.queues[1].desc_addr, head) {
+            Some(c) => c,
+            None => break,
+        };
+        let mut bytes: Vec<u8> = Vec::new();
+        for (addr, len, writable) in &chain {
+            if *writable {
+                continue;
+            }
+            if let Some(b) = ram.read_slice(*addr, *len as usize) {
+                bytes.extend_from_slice(&b);
+            }
+        }
+        console.append_tx(&bytes);
+        mmio.queues[1].push_used(ram, head as u32, 0);
+        mmio.queues[1].last_avail_idx = mmio.queues[1].last_avail_idx.wrapping_add(1);
+        mmio.interrupt_status |= 1;
+        let avail_idx = match mmio.queues[1].avail_idx(ram) {
+            Some(i) => i,
+            None => break,
+        };
+        if mmio.queues[1].last_avail_idx == avail_idx {
+            break;
+        }
+    }
+}
+
+/// Process the virtio-console receive queue (queue 0): fill
+/// posted writable chains from the host input queue, across
+/// descriptors in chain order. A chain with no writable
+/// capacity is left posted (not consumed) — the bytes stay
+/// queued for the next buffer. Used length is the bytes
+/// written into the chain.
+fn process_console_rx_queue(ram: &Ram, mmio: &mut VirtioMmio) {
+    if mmio.console.is_none() || !queue_ready(mmio, 0) {
+        return;
+    }
+    let Some(console) = &mut mmio.console else {
+        return;
+    };
+    let avail_idx = match mmio.queues[0].avail_idx(ram) {
+        Some(i) => i,
+        None => return,
+    };
+    while mmio.queues[0].last_avail_idx != avail_idx && !console.pending_rx.is_empty() {
+        let head = match mmio.queues[0].avail_head(ram, mmio.queues[0].last_avail_idx) {
+            Some(h) => h,
+            None => break,
+        };
+        let chain = match read_chain(ram, mmio.queues[0].desc_addr, head) {
+            Some(c) => c,
+            None => break,
+        };
+        let capacity: usize = chain
+            .iter()
+            .filter(|(_, _, w)| *w)
+            .map(|(_, l, _)| *l as usize)
+            .sum();
+        if capacity == 0 {
+            break;
+        }
+        let take = capacity.min(console.pending_rx.len());
+        let bytes: Vec<u8> = console.pending_rx.iter().take(take).copied().collect();
+        let mut pos = 0usize;
+        for (addr, len, writable) in &chain {
+            if !*writable || pos >= bytes.len() {
+                continue;
+            }
+            let n = (*len as usize).min(bytes.len() - pos);
+            if !ram.write_slice(*addr, &bytes[pos..pos + n]) {
+                break;
+            }
+            pos += n;
+        }
+        if pos == 0 {
+            // RAM write failed: leave the bytes queued and the
+            // buffer posted; the next drain retries.
+            break;
+        }
+        console.pending_rx.drain(..pos);
+        mmio.queues[0].push_used(ram, head as u32, pos as u32);
         mmio.queues[0].last_avail_idx = mmio.queues[0].last_avail_idx.wrapping_add(1);
         mmio.interrupt_status |= 1;
         let avail_idx = match mmio.queues[0].avail_idx(ram) {
@@ -3549,6 +3784,108 @@ mod tests {
                                            // No config space.
         assert_eq!(rng.read(0x100), 0);
         assert_eq!(rng.read(0x104), 0);
+    }
+
+    #[test]
+    fn console_device_identifies_with_no_device_features() {
+        let mut con = VirtioMmio::new(VirtioDeviceKind::Console);
+        assert_eq!(con.read(0x008), 3); // device ID 3
+        assert_eq!(con.queues.len(), 2); // receive + transmit
+                                         // Legacy: no device-specific features at all (no SIZE,
+                                         // no MULTIPORT, no EMERG_WRITE is claimed).
+        con.write(0x014, 0);
+        assert_eq!(con.read(0x010), 0);
+        con.write(0x014, 1);
+        assert_eq!(con.read(0x010), 0);
+        // Modern: VERSION_1 only.
+        let mut modern = VirtioMmio::new_modern(VirtioDeviceKind::Console);
+        modern.write(0x014, 0);
+        assert_eq!(modern.read(0x010), 0);
+        modern.write(0x014, 1);
+        assert_eq!(modern.read(0x010), 1);
+        // Config space reads zero: cols/rows/max_nr_ports/
+        // emerg_wr are undefined without the features.
+        for off in [0x100, 0x104, 0x108] {
+            assert_eq!(con.read(off), 0);
+        }
+    }
+
+    #[test]
+    fn console_tx_consumes_guest_output_and_interrupts() {
+        let mut h = QueueHarness::new(VirtioDeviceKind::Console);
+        h.setup_q(1, TX_DESC, TX_AVAIL, TX_USED);
+        // TX chain split across two readable descriptors.
+        h.poke(BUF, b"hello ");
+        h.poke(BUF + 0x100, b"hvc0\n");
+        h.set_desc_q(TX_DESC, 0, BUF, 6, VIRTQ_DESC_F_NEXT, 1);
+        h.set_desc_q(TX_DESC, 1, BUF + 0x100, 5, 0, 0);
+        h.set_avail_q(TX_AVAIL, 0, 0);
+        process_console_queues(&h.ram, &mut h.mmio);
+        let con = h.mmio.console.as_mut().unwrap();
+        assert_eq!(con.drain_tx(), b"hello hvc0\n");
+        assert_eq!(con.tx_history, b"hello hvc0\n");
+        assert_eq!(h.used_entry_q(TX_USED, 0), (0, 0));
+        assert_eq!(h.used_idx_q(TX_USED), 1);
+        assert_ne!(h.mmio.interrupt_status & 1, 0);
+    }
+
+    #[test]
+    fn console_rx_delivers_host_input_across_descriptors() {
+        let mut h = QueueHarness::new(VirtioDeviceKind::Console);
+        // One RX chain: two writable descriptors, 4 + 4 bytes.
+        let rx_buf = BUF + 0x800;
+        h.set_desc(0, rx_buf, 4, VIRTQ_DESC_F_NEXT | VIRTQ_DESC_F_WRITE, 1);
+        h.set_desc(1, rx_buf + 0x100, 4, VIRTQ_DESC_F_WRITE, 0);
+        h.submit(0);
+        let accepted = h.mmio.console.as_mut().unwrap().push_rx(b"abcdefghij");
+        assert_eq!(accepted, 10);
+        process_console_queues(&h.ram, &mut h.mmio);
+        // The chain took 8 bytes; 2 stay queued for the next
+        // buffer the guest posts.
+        assert_eq!(h.used_entry(0), (0, 8));
+        assert_eq!(h.peek(rx_buf, 4), b"abcd");
+        assert_eq!(h.peek(rx_buf + 0x100, 4), b"efgh");
+        assert_eq!(
+            h.mmio.console.as_ref().unwrap().pending_rx.len(),
+            2,
+            "overflow stays queued, never dropped"
+        );
+        assert_ne!(h.mmio.interrupt_status & 1, 0);
+        // A second posted buffer receives the rest.
+        h.set_desc(2, rx_buf + 0x200, 16, VIRTQ_DESC_F_WRITE, 0);
+        h.submit(2);
+        process_console_queues(&h.ram, &mut h.mmio);
+        assert_eq!(h.used_entry(1), (2, 2));
+        assert_eq!(h.peek(rx_buf + 0x200, 2), b"ij");
+        assert!(h.mmio.console.as_ref().unwrap().pending_rx.is_empty());
+    }
+
+    #[test]
+    fn console_reset_keeps_host_queues_but_clears_transport() {
+        let mut h = QueueHarness::new(VirtioDeviceKind::Console);
+        h.mmio.status = 0xf;
+        h.mmio.interrupt_status = 1;
+        {
+            let con = h.mmio.console.as_mut().unwrap();
+            con.push_rx(b"typed during reset");
+            con.append_tx(b"guest said hi\n");
+        }
+        h.mmio.reset();
+        assert_eq!(h.mmio.status, 0);
+        assert_eq!(h.mmio.interrupt_status, 0);
+        assert!(!h.mmio.queues[0].ready);
+        let con = h.mmio.console.as_ref().unwrap();
+        assert_eq!(con.pending_rx.len(), 18);
+        assert_eq!(con.tx_output, b"guest said hi\n");
+        assert_eq!(con.tx_history, b"guest said hi\n");
+    }
+
+    #[test]
+    fn console_input_is_bounded() {
+        let mut con = VirtioConsoleState::default();
+        let flood = vec![b'x'; CONSOLE_RX_CAP + 100];
+        assert_eq!(con.push_rx(&flood), CONSOLE_RX_CAP);
+        assert_eq!(con.push_rx(b"more"), 0, "full queue refuses, reports 0");
     }
 
     /// Net harness addresses for the TX queue (queue 1), kept

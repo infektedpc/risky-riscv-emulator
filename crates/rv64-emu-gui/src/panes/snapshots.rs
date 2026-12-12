@@ -29,6 +29,9 @@ pub enum GuestState {
     User,
     Running,
     Paused,
+    /// Guest suspended to RAM (stage 7): taking captures
+    /// the sleeping state and restoring lands sleeping.
+    Sleeping,
     Finished,
     /// GDB stub listening/attached: it owns execution.
     Gdb,
@@ -224,6 +227,10 @@ impl SnapshotsPane {
                  checkpoint branches from the checkpoint the guest descends from."
             }
             GuestState::Paused => "Paused: the checkpoint captures the guest exactly as it sits.",
+            GuestState::Sleeping => {
+                "Sleeping: the checkpoint captures the suspended guest; \
+                 restoring lands sleeping (Wake resumes it)."
+            }
             GuestState::Finished => "Finished: the checkpoint captures the final guest state.",
             GuestState::Gdb => {
                 "GDB stub is listening — detach it before taking or restoring a checkpoint."
@@ -232,7 +239,10 @@ impl SnapshotsPane {
         let take_enabled = pending.is_none()
             && matches!(
                 guest,
-                GuestState::Running | GuestState::Paused | GuestState::Finished
+                GuestState::Running
+                    | GuestState::Paused
+                    | GuestState::Sleeping
+                    | GuestState::Finished
             );
         let mut take_button = button::suggested("+ Take checkpoint");
         if take_enabled {

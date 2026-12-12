@@ -50,11 +50,12 @@
 //!   (there is no standard one) — firmware discovers the 16
 //!   entries by probing the CSRs.
 //! * SBI: BASE `get_spec_version` reports 2.0, but only a
-//!   subset of SBI 2.0 is implemented (BASE, TIME, DBCN, HSM,
-//!   IPI, RFNC, plus legacy putchar/getchar). SRST, SUSP,
-//!   PMU, NACL, STA, CPPC and the SBI 3.0 extensions (MPXY,
-//!   SSE, DBTR, FWFT) are not implemented. This is not SBI
-//!   2.0 compliance and not SBI 3.0.
+//!   subset of SBI 2.0 is implemented (BASE, TIME, DBCN, HSM
+//!   including hart_suspend, SRST, SUSP suspend-to-RAM, IPI,
+//!   RFNC, plus legacy putchar/getchar/shutdown). PMU, NACL,
+//!   STA, CPPC and the SBI 3.0 extensions (MPXY, SSE, DBTR,
+//!   FWFT) are not implemented. This is not SBI 2.0
+//!   compliance and not SBI 3.0.
 //! * There is no standard DTB property for the privileged
 //!   spec version, so the DTB only states the ISA
 //!   (`riscv,isa` / `riscv,isa-extensions`); the privileged
@@ -108,11 +109,11 @@ pub const SBI_SPEC: &str =
     "2.0 as reported by BASE get_spec_version (subset only, not full SBI 2.0, not SBI 3.0)";
 
 /// SBI extensions actually implemented.
-pub const SBI_IMPLEMENTED: &str = "BASE, TIME, DBCN, HSM, IPI, RFNC, legacy putchar/getchar";
+pub const SBI_IMPLEMENTED: &str =
+    "BASE, TIME, DBCN, HSM, SRST, SUSP, IPI, RFNC, legacy putchar/getchar/shutdown";
 
 /// SBI extensions explicitly not implemented.
-pub const SBI_NOT_IMPLEMENTED: &str =
-    "SRST, SUSP, PMU, NACL, STA, CPPC, and SBI 3.0 (MPXY, SSE, DBTR, FWFT)";
+pub const SBI_NOT_IMPLEMENTED: &str = "PMU, NACL, STA, CPPC, and SBI 3.0 (MPXY, SSE, DBTR, FWFT)";
 
 /// RVA22 / RVA23 profile status, per ROUNDLOG.md Stages 4, 6, 3 (V) and 4 (H).
 pub const RVA_STATUS: &str = "RVA22: complete except Zkt (hardware timing property, not \

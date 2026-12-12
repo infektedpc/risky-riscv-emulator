@@ -91,6 +91,10 @@ pub struct LogEntry {
 pub enum Message {
     SetFilter(LevelFilter),
     Clear,
+    /// Save the whole log to a file (stage 7 leftover: the
+    /// shell owns the save dialog). All entries save,
+    /// whatever the current filter shows.
+    Save,
     MonitorChanged(String),
     MonitorSubmit,
 }
@@ -100,6 +104,8 @@ pub enum Message {
 pub enum Action {
     /// Run this monitor line against the guest.
     Monitor(String),
+    /// Write this text to a file the user picks.
+    Save(String),
 }
 
 #[derive(Debug, Default)]
@@ -161,6 +167,12 @@ impl LogPane {
                 self.entries.clear();
                 None
             }
+            Message::Save => Some(Action::Save(
+                self.entries
+                    .iter()
+                    .map(|e| format!("{} {}\n", e.level.tag(), e.text))
+                    .collect(),
+            )),
             Message::MonitorChanged(v) => {
                 self.monitor_text = v;
                 None
@@ -189,6 +201,7 @@ impl LogPane {
                     .into(),
             );
         }
+        head.push(widget::button::text("Save").on_press(Message::Save).into());
         head.push(
             widget::button::text("Clear")
                 .on_press(Message::Clear)
@@ -292,6 +305,19 @@ mod tests {
         assert!(pane.entries().is_empty());
         let _ = pane.update(Message::SetFilter(LevelFilter::WarnPlus));
         assert_eq!(pane.filter(), LevelFilter::WarnPlus);
+    }
+
+    #[test]
+    fn save_hands_all_entries_to_the_shell() {
+        let mut pane = LogPane::new();
+        pane.info("loaded");
+        pane.warn("careful");
+        // The filter does not narrow the saved log.
+        let _ = pane.update(Message::SetFilter(LevelFilter::WarnPlus));
+        assert_eq!(
+            pane.update(Message::Save),
+            Some(Action::Save("info loaded\nwarn careful\n".to_string()))
+        );
     }
 
     #[test]

@@ -9,7 +9,7 @@
 //! ```text
 //! offset  size  field
 //! 0       8     magic "RV64SNAP"
-//! 8       4     format version (u32 LE, currently 7; version 1
+//! 8       4     format version (u32 LE, currently 8; version 1
 //!               files still decode, with vector state zeroed;
 //!               version 3 files have 4 virtio slots, version 4
 //!               has 5 — net + rng — with the net pending-frame
@@ -17,7 +17,13 @@
 //!               sources and appends the PCI devices; version 6
 //!               appends the virtio-net MAC + backend per slot;
 //!               version 7 adds a 6th virtio slot (snd) and a
-//!               per-slot sound state block)
+//!               per-slot sound state block; version 8 adds a
+//!               7th virtio slot (console) with a per-slot
+//!               console state block, HSM state byte 2
+//!               (suspended), and the machine power state —
+//!               system suspend + hart suspends — so a
+//!               checkpoint of a sleeping guest restores
+//!               sleeping)
 //! 12      4     hart count (u32 LE)
 //! 16      8     RAM size in bytes (u64 LE)
 //! 24      8     payload length in bytes (u64 LE)
@@ -44,7 +50,10 @@
 //! net pending RX frames + the net MAC + backend; rng has no state
 //! to save — it fills from host entropy at drain time; snd saves
 //! its backend + stream parameters/state/counters, format
-//! version 7 onwards).
+//! version 7 onwards; console saves its pending host input and
+//! retained output history, and the machine power state saves
+//! the system-suspend and per-hart suspend records, format
+//! version 8 onwards).
 //!
 //! What is NOT saved, by design:
 //!
@@ -76,6 +85,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 
+use crate::bus::{HartSuspend, PowerSnapshot, SystemSuspend, WakeSource};
 use crate::pci::{MsixEntry, PciDeviceSnapshot};
 use crate::virtio::{
     GpuResource, InputEvent, NetBackend, SndStreamState, SoundBackend, VirtQueue, VirtioDeviceKind,
@@ -87,7 +97,7 @@ pub const SNAPSHOT_MAGIC: &[u8; 8] = b"RV64SNAP";
 /// Current snapshot format version. Bump on any payload layout
 /// change; the decoder stays able to read the previous version
 /// (see [`SNAPSHOT_FORMAT_VERSION_MIN`]).
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 7;
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 8;
 /// Oldest snapshot format version the decoder still reads.
 /// Version 1 snapshots decode with vector state zeroed (they
 /// predate RVV, so no guest state is lost by doing so) and
@@ -254,6 +264,15 @@ pub fn virtio_slot_snapshot(slot: &crate::virtio::VirtioMmio) -> VirtioSlotSnaps
             tx_dropped: s.tx_dropped,
             events_sent: s.events_sent,
         }),
+        // Console state: host input not yet delivered and the
+        // retained output history (the undrained queue is a
+        // subset of the history tail; restore leaves it empty
+        // so the frontend never sees the same bytes twice).
+        // The echo flag is host configuration, not saved.
+        console: slot.console.as_ref().map(|c| ConsoleSnapshot {
+            pending_rx: c.pending_rx.iter().copied().collect(),
+            tx_history: c.tx_history.clone(),
+        }),
     }
 }
 
@@ -351,6 +370,16 @@ pub fn restore_virtio_slot(slot: &mut crate::virtio::VirtioMmio, saved: &VirtioS
             }
         }
     }
+    // Console state comes back (v8 files only): pending host
+    // input and the output history; the undrained queue
+    // starts empty (its bytes are in the history the
+    // frontend shows). The echo flag is host configuration
+    // and is left as the live device has it.
+    if let (Some(c), Some(saved_con)) = (&mut slot.console, &saved.console) {
+        c.pending_rx = saved_con.pending_rx.iter().copied().collect();
+        c.tx_history = saved_con.tx_history.clone();
+        c.tx_output.clear();
+    }
 }
 
 /// One virtio-MMIO slot's state. The blk disk image bytes are
@@ -393,6 +422,21 @@ pub struct VirtioSlotSnapshot {
     /// decode with this `None` (the live sound slot keeps its
     /// defaults on a restore — see `restore_virtio_slot`).
     pub sound: Option<SoundSnapshot>,
+    /// The virtio-console state for this slot. `None` for
+    /// every non-console slot. Format version 8 onwards;
+    /// older files have no console slot at all.
+    pub console: Option<ConsoleSnapshot>,
+}
+
+/// virtio-console device state (format version 8 onwards).
+#[derive(Debug, Clone)]
+pub struct ConsoleSnapshot {
+    /// Host input queued for the guest, not yet delivered
+    /// into a receive buffer.
+    pub pending_rx: Vec<u8>,
+    /// Retained tail of guest output (the Console pane's
+    /// history after a restore).
+    pub tx_history: Vec<u8>,
 }
 
 /// virtio-snd device state (format version 7 onwards).
@@ -474,8 +518,13 @@ pub struct Snapshot {
     pub ram: Vec<u8>,
     pub hart_steps: Vec<u64>,
     pub mtime_base: u64,
-    /// HSM state per hart: 0 = Stopped, 1 = Started.
+    /// HSM state per hart: 0 = Stopped, 1 = Started,
+    /// 2 = Suspended (format version 8 onwards).
     pub hart_states: Vec<u8>,
+    /// Machine power state: system suspend + per-hart
+    /// suspend records. Format version 8 onwards; older
+    /// files decode with an empty record (awake).
+    pub power: PowerSnapshot,
     pub pending_starts: Vec<Option<(u64, u64)>>,
     pub reservations: Vec<Option<u64>>,
     pub msip_bits: u32,
@@ -505,9 +554,9 @@ pub struct Snapshot {
     pub fb_enabled: bool,
     pub fb_pixels: Vec<u8>,
     // virtio slots, in slot order (0 = blk, 1 = gpu, 2 = input,
-    // 3 = net, 4 = rng, 5 = snd; format version 6 and older had
-    // 5 slots, format version 3 and older had 4 slots with
-    // slot 3 unused).
+    // 3 = net, 4 = rng, 5 = snd, 6 = console; format version 7
+    // had 6 slots, version 6 and older had 5 slots, format
+    // version 3 and older had 4 slots with slot 3 unused).
     pub virtio: Vec<VirtioSlotSnapshot>,
     /// PCI virtio devices (net, blk), in slot order.
     /// Format version 5 onwards; older files decode with this
@@ -748,6 +797,7 @@ fn kind_to_u8(kind: VirtioDeviceKind) -> u8 {
         VirtioDeviceKind::Net => 4,
         VirtioDeviceKind::Rng => 5,
         VirtioDeviceKind::Sound => 6,
+        VirtioDeviceKind::Console => 7,
         VirtioDeviceKind::Unused => 3,
     }
 }
@@ -761,13 +811,15 @@ fn kind_from_u8(v: u8) -> Result<VirtioDeviceKind, SnapshotError> {
         4 => Ok(VirtioDeviceKind::Net),
         5 => Ok(VirtioDeviceKind::Rng),
         6 => Ok(VirtioDeviceKind::Sound),
+        7 => Ok(VirtioDeviceKind::Console),
         _ => Err(SnapshotError::Corrupt(format!("bad virtio kind {v}"))),
     }
 }
 
-/// The expected kind for a virtio slot index. Format version 7
-/// has 6 slots (0 = blk, 1 = gpu, 2 = input, 3 = net, 4 =
-/// rng, 5 = snd); version 4-6 files have 5 slots (no snd);
+/// The expected kind for a virtio slot index. Format version 8
+/// has 7 slots (0 = blk, 1 = gpu, 2 = input, 3 = net, 4 =
+/// rng, 5 = snd, 6 = console); version 7 files have 6 slots
+/// (no console); version 4-6 files have 5 slots (no snd);
 /// older files have 4 slots with slot 3 unused. Decode
 /// rejects a slot whose kind does not match its position.
 fn expected_kind(slot: usize, n_slots: usize) -> VirtioDeviceKind {
@@ -775,9 +827,10 @@ fn expected_kind(slot: usize, n_slots: usize) -> VirtioDeviceKind {
         (0, _) => VirtioDeviceKind::Block,
         (1, _) => VirtioDeviceKind::Gpu,
         (2, _) => VirtioDeviceKind::Input,
-        (3, 5) | (3, 6) => VirtioDeviceKind::Net,
-        (4, 5) | (4, 6) => VirtioDeviceKind::Rng,
-        (5, 6) => VirtioDeviceKind::Sound,
+        (3, 5..=7) => VirtioDeviceKind::Net,
+        (4, 5..=7) => VirtioDeviceKind::Rng,
+        (5, 6..=7) => VirtioDeviceKind::Sound,
+        (6, 7) => VirtioDeviceKind::Console,
         _ => VirtioDeviceKind::Unused,
     }
 }
@@ -804,14 +857,17 @@ fn snd_state_from_u8(v: u8) -> Result<SndStreamState, SnapshotError> {
 /// Encode the payload in the layout of `version`: version >= 4
 /// adds the per-slot net pending-frame list, version >= 5
 /// widens the PLIC to 96 sources and appends the PCI devices,
-/// version >= 6 adds the per-slot net MAC + backend, and version 7
-/// adds the per-slot sound state. The compatibility tests build
+/// version >= 6 adds the per-slot net MAC + backend, version 7
+/// adds the per-slot sound state, and version 8 adds the
+/// per-slot console state plus the machine power section after
+/// the PCI devices. The compatibility tests build
 /// old-version payloads with this (a v1/v2 file is a v1/v2-layout
 /// payload with the vector block / virt bool spliced out afterwards).
 fn encode_payload(s: &Snapshot, version: u32) -> Vec<u8> {
     let include_net_pending = version >= 4;
     let include_net_identity = version >= 6;
     let include_sound = version >= 7;
+    let include_console = version >= 8;
     let mut w = Writer::new();
     w.u32(s.harts as u32);
     w.u64(s.ram_size);
@@ -930,6 +986,7 @@ fn encode_payload(s: &Snapshot, version: u32) -> Vec<u8> {
             include_net_pending,
             include_net_identity,
             include_sound,
+            include_console,
         );
     }
     // Format version 5: the PCI virtio devices, appended at
@@ -972,7 +1029,35 @@ fn encode_payload(s: &Snapshot, version: u32) -> Vec<u8> {
             true,
             include_net_identity,
             include_sound,
+            include_console,
         );
+    }
+    // Format version 8: the machine power state, appended
+    // after the PCI devices (older files end above; decode
+    // reads this only for version >= 8 and defaults awake).
+    if version >= 8 {
+        match &s.power.system {
+            Some(susp) => {
+                w.bool(true);
+                w.u32(susp.hart as u32);
+                w.u64(susp.resume_addr);
+                w.u64(susp.opaque);
+            }
+            None => w.bool(false),
+        }
+        w.u8(s.power.wake.map(|wake| wake.to_u8()).unwrap_or(0));
+        w.u32(s.power.harts.len() as u32);
+        for h in &s.power.harts {
+            match h {
+                Some(hs) => {
+                    w.bool(true);
+                    w.bool(hs.non_retentive);
+                    w.u64(hs.resume_addr);
+                    w.u64(hs.opaque);
+                }
+                None => w.bool(false),
+            }
+        }
     }
     w.buf
 }
@@ -986,6 +1071,7 @@ fn encode_virtio_slot(
     include_net_pending: bool,
     include_net_identity: bool,
     include_sound: bool,
+    include_console: bool,
 ) {
     w.u8(kind_to_u8(slot.kind));
     w.u32(slot.device_id);
@@ -1106,6 +1192,19 @@ fn encode_virtio_slot(
             None => w.bool(false),
         }
     }
+    // Format version 8: the virtio-console state for this
+    // slot (pending host input + output history), appended
+    // after the sound block. Non-console slots write `false`.
+    if include_console {
+        match &slot.console {
+            Some(c) => {
+                w.bool(true);
+                w.bytes(&c.pending_rx);
+                w.bytes(&c.tx_history);
+            }
+            None => w.bool(false),
+        }
+    }
 }
 
 fn backend_to_u8(backend: NetBackend) -> u8 {
@@ -1138,12 +1237,14 @@ fn corrupt(msg: &str) -> SnapshotError {
 /// decode with the default MAC and the gateway backend.
 /// `include_sound` is true for format version >= 7 files
 /// (the per-slot sound state); older files decode with no
-/// sound state.
+/// sound state. `include_console` is true for format
+/// version >= 8 files (the per-slot console state).
 fn decode_virtio_slot(
     r: &mut Reader<'_>,
     include_net_pending: bool,
     include_net_identity: bool,
     include_sound: bool,
+    include_console: bool,
     n_slots: usize,
     slot_idx: usize,
 ) -> Result<VirtioSlotSnapshot, SnapshotError> {
@@ -1302,6 +1403,14 @@ fn decode_virtio_slot(
     } else {
         None
     };
+    let console = if include_console && r.bool()? {
+        Some(ConsoleSnapshot {
+            pending_rx: r.bytes()?,
+            tx_history: r.bytes()?,
+        })
+    } else {
+        None
+    };
     Ok(VirtioSlotSnapshot {
         kind,
         device_id,
@@ -1324,6 +1433,7 @@ fn decode_virtio_slot(
         net_mac,
         net_backend,
         sound,
+        console,
     })
 }
 
@@ -1434,7 +1544,10 @@ fn decode_payload(r: &mut Reader<'_>, header: SnapshotHeader) -> Result<Snapshot
     let mut hart_states = Vec::with_capacity(n_states);
     for _ in 0..n_states {
         let v = r.u8()?;
-        if v > 1 {
+        // 2 = Suspended arrived with format version 8; an
+        // older file carrying it is corrupt, not forward-
+        // compatible state we may guess at.
+        if v > 2 || (v == 2 && header.version < 8) {
             return Err(corrupt("bad HSM state byte"));
         }
         hart_states.push(v);
@@ -1538,12 +1651,12 @@ fn decode_payload(r: &mut Reader<'_>, header: SnapshotHeader) -> Result<Snapshot
         return Err(corrupt("framebuffer pixel length differs from dimensions"));
     }
     let n_slots = r.u32()? as usize;
-    // Format version 7 has 6 slots (snd is slot 5);
-    // version 4-6 files have 5 slots (net + rng); older files
-    // have 4 (slot 3 unused). The net pending-frame field is
-    // present per slot only in 5- and 6-slot files.
-    if n_slots != 4 && n_slots != 5 && n_slots != 6 {
-        return Err(corrupt("virtio slot count is not 4, 5 or 6"));
+    // Format version 8 has 7 slots (console is slot 6);
+    // version 7 has 6 slots (snd is slot 5); version 4-6
+    // files have 5 slots (net + rng); older files have 4
+    // (slot 3 unused).
+    if !(4..=7).contains(&n_slots) {
+        return Err(corrupt("virtio slot count is not 4, 5, 6 or 7"));
     }
     let mut virtio = Vec::with_capacity(n_slots);
     for slot_idx in 0..n_slots {
@@ -1552,6 +1665,7 @@ fn decode_payload(r: &mut Reader<'_>, header: SnapshotHeader) -> Result<Snapshot
             header.version >= 4,
             header.version >= 6,
             header.version >= 7,
+            header.version >= 8,
             n_slots,
             slot_idx,
         )?);
@@ -1606,6 +1720,7 @@ fn decode_payload(r: &mut Reader<'_>, header: SnapshotHeader) -> Result<Snapshot
                 true,
                 header.version >= 6,
                 header.version >= 7,
+                header.version >= 8,
                 5,
                 usize::MAX,
             )?;
@@ -1632,6 +1747,52 @@ fn decode_payload(r: &mut Reader<'_>, header: SnapshotHeader) -> Result<Snapshot
     } else {
         Vec::new()
     };
+    // Format version 8: the machine power state after the
+    // PCI devices. Older files decode awake (empty record).
+    let power = if header.version >= 8 {
+        let system = if r.bool()? {
+            let hart = r.u32()? as usize;
+            if hart >= harts {
+                return Err(corrupt("system suspend hart out of range"));
+            }
+            Some(SystemSuspend {
+                hart,
+                resume_addr: r.u64()?,
+                opaque: r.u64()?,
+            })
+        } else {
+            None
+        };
+        let wake_byte = r.u8()?;
+        let wake = if wake_byte == 0 {
+            None
+        } else {
+            Some(WakeSource::from_u8(wake_byte).ok_or_else(|| corrupt("bad wake source byte"))?)
+        };
+        let n_hs = r.u32()? as usize;
+        if n_hs != harts {
+            return Err(corrupt("hart suspend count differs from hart count"));
+        }
+        let mut hart_suspends = Vec::with_capacity(n_hs);
+        for _ in 0..n_hs {
+            if r.bool()? {
+                hart_suspends.push(Some(HartSuspend {
+                    non_retentive: r.bool()?,
+                    resume_addr: r.u64()?,
+                    opaque: r.u64()?,
+                }));
+            } else {
+                hart_suspends.push(None);
+            }
+        }
+        PowerSnapshot {
+            system,
+            wake,
+            harts: hart_suspends,
+        }
+    } else {
+        PowerSnapshot::default()
+    };
     Ok(Snapshot {
         harts,
         ram_size,
@@ -1644,6 +1805,7 @@ fn decode_payload(r: &mut Reader<'_>, header: SnapshotHeader) -> Result<Snapshot
         hart_steps,
         mtime_base,
         hart_states,
+        power,
         pending_starts,
         reservations,
         msip_bits,
@@ -1689,6 +1851,7 @@ mod tests {
             VirtioDeviceKind::Net,
             VirtioDeviceKind::Rng,
             VirtioDeviceKind::Sound,
+            VirtioDeviceKind::Console,
         ] {
             let mmio = VirtioMmio::new(kind);
             let gpu = mmio.gpu.as_ref().map(|g| GpuSnapshot {
@@ -1740,6 +1903,17 @@ mod tests {
             } else {
                 None
             };
+            // Pending host input + output history on the
+            // console slot, so the round trip proves console
+            // state survives.
+            let console = if kind == VirtioDeviceKind::Console {
+                Some(ConsoleSnapshot {
+                    pending_rx: b"typed ahead".to_vec(),
+                    tx_history: b"hvc0: hello\n".to_vec(),
+                })
+            } else {
+                None
+            };
             virtio.push(VirtioSlotSnapshot {
                 kind: mmio.kind,
                 device_id: mmio.device_id,
@@ -1762,6 +1936,7 @@ mod tests {
                 net_mac: VIRTIO_NET_DEFAULT_MAC,
                 net_backend: NetBackend::Gateway,
                 sound,
+                console,
             });
         }
         Snapshot {
@@ -1801,6 +1976,18 @@ mod tests {
             hart_steps: vec![42],
             mtime_base: 5,
             hart_states: vec![1],
+            // A sleeping guest: system-suspended on hart 0
+            // with a wake already recorded, so the round trip
+            // proves the power section survives.
+            power: PowerSnapshot {
+                system: Some(SystemSuspend {
+                    hart: 0,
+                    resume_addr: 0x8020_3000,
+                    opaque: 0x77,
+                }),
+                wake: Some(WakeSource::Timer),
+                harts: vec![None],
+            },
             pending_starts: vec![None],
             reservations: vec![Some(0x8020_1000)],
             msip_bits: 0,
@@ -1850,7 +2037,7 @@ mod tests {
         assert_eq!(back.disk_path.as_deref(), Some("/tmp/disk.img"));
         assert_eq!(back.uart_input, b"hi");
         assert_eq!(back.plic_pending, 1 << 10);
-        assert_eq!(back.virtio.len(), 6);
+        assert_eq!(back.virtio.len(), 7);
         assert_eq!(back.virtio[0].blk_capacity, Some(0));
         assert!(back.virtio[1].gpu.is_some());
         assert!(back.virtio[2].input.is_some());
@@ -1888,6 +2075,19 @@ mod tests {
         assert_eq!(snd.tx_frames, 512);
         assert_eq!(snd.tx_dropped, 1);
         assert_eq!(snd.events_sent, 2);
+        assert_eq!(back.virtio[6].kind, VirtioDeviceKind::Console);
+        assert_eq!(back.virtio[6].device_id, 3);
+        assert_eq!(back.virtio[6].queues.len(), 2);
+        let con = back.virtio[6].console.as_ref().expect("console state");
+        assert_eq!(con.pending_rx, b"typed ahead");
+        assert_eq!(con.tx_history, b"hvc0: hello\n");
+        assert!(back.virtio[5].console.is_none());
+        let susp = back.power.system.expect("system suspend survives");
+        assert_eq!(susp.hart, 0);
+        assert_eq!(susp.resume_addr, 0x8020_3000);
+        assert_eq!(susp.opaque, 0x77);
+        assert_eq!(back.power.wake, Some(WakeSource::Timer));
+        assert_eq!(back.power.harts, vec![None]);
         let header = peek_header(&bytes).expect("header peeks");
         assert_eq!(header.harts, 1);
         assert_eq!(header.ram_size, 16);
@@ -1934,6 +2134,29 @@ mod tests {
         assert_eq!(back.virtio.len(), 5);
         assert!(back.virtio.iter().all(|s| s.sound.is_none()));
         assert_eq!(back.cpus[0].pc, 0x8020_0000);
+    }
+
+    #[test]
+    fn version_7_file_decodes_without_console_or_power() {
+        // A version 7 file has 6 virtio slots, no per-slot
+        // console block and no power section: it decodes with
+        // no console state and an empty (awake) power record.
+        let mut snap = synthetic();
+        snap.virtio.truncate(6);
+        let payload = encode_payload(&snap, 7);
+        let mut v7 = Vec::with_capacity(SNAPSHOT_HEADER_LEN + payload.len() + 8);
+        v7.extend_from_slice(SNAPSHOT_MAGIC);
+        v7.extend_from_slice(&7u32.to_le_bytes());
+        v7.extend_from_slice(&(snap.harts as u32).to_le_bytes());
+        v7.extend_from_slice(&snap.ram_size.to_le_bytes());
+        v7.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        v7.extend_from_slice(&payload);
+        v7.extend_from_slice(&fnv1a(&payload).to_le_bytes());
+        let back = decode(&v7).expect("version 7 snapshot decodes");
+        assert_eq!(back.virtio.len(), 6);
+        assert!(back.virtio.iter().all(|s| s.console.is_none()));
+        assert_eq!(back.power, PowerSnapshot::default());
+        assert!(back.virtio[5].sound.is_some());
     }
 
     #[test]

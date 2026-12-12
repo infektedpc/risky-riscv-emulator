@@ -350,6 +350,11 @@ pub enum MachineState {
     Paused,
     /// Guest executing.
     Running,
+    /// Guest suspended itself to RAM (SBI SUSP, stage 7):
+    /// harts parked, RAM and devices preserved, wakes where
+    /// it left off. Distinct from Paused, which is the
+    /// emulator freezing a guest that never asked to sleep.
+    Sleeping,
     /// Guest exited / halted / faulted. Still loaded, so its
     /// final registers stay inspectable (pause-on-fault); Stop
     /// or Run (fresh boot) moves on from here.
@@ -362,6 +367,7 @@ impl MachineState {
             MachineState::PoweredOff => "powered off",
             MachineState::Paused => "paused",
             MachineState::Running => "running",
+            MachineState::Sleeping => "sleeping",
             MachineState::Finished => "finished",
         }
     }

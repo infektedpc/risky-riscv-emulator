@@ -27,6 +27,9 @@ pub enum Message {
     /// Send an ANSI arrow-key escape sequence (on-screen arrows).
     SendArrow(&'static str),
     Clear,
+    /// Save the terminal contents to a file (stage 7 leftover:
+    /// the shell owns the save dialog).
+    Save,
 }
 
 /// What the shell must do on the pane's behalf.
@@ -34,6 +37,8 @@ pub enum Message {
 pub enum Action {
     /// Forward these bytes to the guest UART.
     SendBytes(Vec<u8>),
+    /// Write this text to a file the user picks.
+    Save(String),
 }
 
 #[derive(Debug, Default)]
@@ -117,6 +122,7 @@ impl SerialPane {
                 self.terminal.clear();
                 None
             }
+            Message::Save => Some(Action::Save(self.terminal.clone())),
         }
     }
 
@@ -136,6 +142,7 @@ impl SerialPane {
                 .class(theme::text_color(theme::APP_MUTED))
                 .into(),
             widget::space::horizontal().into(),
+            widget::button::text("Save").on_press(Message::Save).into(),
             widget::button::text("Clear")
                 .on_press(Message::Clear)
                 .into(),
@@ -245,6 +252,16 @@ mod tests {
         assert_eq!(
             pane.update(Message::SendArrow("\x1b[A")),
             Some(Action::SendBytes(b"\x1b[A".to_vec()))
+        );
+    }
+
+    #[test]
+    fn save_hands_the_terminal_text_to_the_shell() {
+        let mut pane = SerialPane::new();
+        pane.push_output(b"boot log\n");
+        assert_eq!(
+            pane.update(Message::Save),
+            Some(Action::Save("boot log\n".to_string()))
         );
     }
 

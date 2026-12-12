@@ -21,9 +21,14 @@
 //! (RAM + UART + CLINT + PLIC + virtio). Guest UART output goes to
 //! this process's stdout, and host stdin is forwarded to the guest
 //! UART (type at the guest's prompt; the run stays headless when
-//! stdin is empty or ends). A bare-metal guest halts with the EBREAK
-//! convention (a0 = 0xdead, exit code in a1); a kernel runs until
-//! the step budget runs out (exit 124) or fails.
+//! stdin is empty or ends). Virtio-console (hvc0) output also goes
+//! to stdout; stdin still feeds the UART only. A bare-metal guest
+//! halts with the EBREAK convention (a0 = 0xdead, exit code in
+//! a1); a kernel runs until the step budget runs out (exit 124)
+//! or fails. Guest power calls are real: SBI SRST shutdown exits
+//! 0, SRST reboot reloads the boot image and runs again, and
+//! SBI SUSP suspend-to-RAM parks the run until a wake source
+//! (timer deadline, or stdin input) resumes it.
 //!
 //! Differential mode (`--expect-*`): instead of passing the guest's
 //! stdout/stderr through, the runner captures them and compares
@@ -788,6 +793,36 @@ fn finish_system_run(
                 ExitCode::from(1)
             }
         }
+        SystemOutcome::PoweredOff => {
+            eprintln!(
+                "rv64-emu: guest powered off (SBI SRST shutdown) after {} instructions",
+                result.steps
+            );
+            ExitCode::SUCCESS
+        }
+        SystemOutcome::Reboot { cold } => {
+            // The boot path reloads and reruns, so this arm is
+            // the restore path (no boot image to reload) and
+            // the GDB path: report plainly, never fake a reboot
+            // by restoring the snapshot again.
+            eprintln!(
+                "rv64-emu: guest requested a {} reboot after {} instructions; \
+                 no boot image to reload in this mode, exiting",
+                if cold { "cold" } else { "warm" },
+                result.steps
+            );
+            ExitCode::SUCCESS
+        }
+        SystemOutcome::Suspended => {
+            // The run loop parks and wakes, so this arm is the
+            // GDB path: the stub session ended on a sleeping
+            // guest.
+            eprintln!(
+                "rv64-emu: guest suspended to RAM (SBI SUSP) after {} instructions",
+                result.steps
+            );
+            ExitCode::SUCCESS
+        }
         SystemOutcome::Failed(msg) => {
             eprintln!(
                 "rv64-emu: guest failed: {msg} at {pcs} after {} steps",
@@ -821,6 +856,85 @@ fn finish_system_run(
         }
     }
     code
+}
+
+/// Run a system guest through its power transitions: SBI
+/// SUSP parks the run until a wake source fires (the timer
+/// deadline, advanced here in real time, or stdin input
+/// arriving through the UART drain thread), then resumes
+/// where it left off; SBI SRST reboot reloads the boot image
+/// through `reload` and runs again (`None` on the restore
+/// path, where there is no boot image — the reboot outcome
+/// then reaches `finish_system_run` and is reported, never
+/// faked). The step budget spans the whole sequence.
+type ReloadFn<'a> = &'a dyn Fn(&mut SystemEmulator) -> Result<(), String>;
+
+fn run_with_power(
+    emu: &mut SystemEmulator,
+    opts: SystemRunOptions,
+    reload: Option<ReloadFn<'_>>,
+) -> rv_devices::SystemRunResult {
+    let mut remaining = opts.max_steps;
+    let mut total_steps = 0u64;
+    loop {
+        let result = emu.run(SystemRunOptions {
+            max_steps: remaining,
+            trace: opts.trace,
+        });
+        total_steps += result.steps;
+        remaining = remaining.saturating_sub(result.steps);
+        match result.outcome {
+            SystemOutcome::Suspended => {
+                eprintln!("rv64-emu: guest suspended to RAM (SBI SUSP); waiting for a wake source");
+                loop {
+                    if let Some(source) = emu.poll_wake() {
+                        eprintln!("rv64-emu: guest woke ({})", source.label());
+                        break;
+                    }
+                    emu.advance_time(10_000);
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                if remaining == 0 {
+                    return rv_devices::SystemRunResult {
+                        outcome: SystemOutcome::MaxSteps,
+                        steps: total_steps,
+                    };
+                }
+            }
+            SystemOutcome::Reboot { cold } => match reload {
+                Some(reload) => {
+                    eprintln!(
+                        "rv64-emu: guest requested a {} reboot (SBI SRST); reloading",
+                        if cold { "cold" } else { "warm" }
+                    );
+                    if let Err(e) = reload(emu) {
+                        return rv_devices::SystemRunResult {
+                            outcome: SystemOutcome::Failed(format!("reboot reload failed: {e}")),
+                            steps: total_steps,
+                        };
+                    }
+                    if remaining == 0 {
+                        return rv_devices::SystemRunResult {
+                            outcome: SystemOutcome::MaxSteps,
+                            steps: total_steps,
+                        };
+                    }
+                }
+                None => {
+                    return rv_devices::SystemRunResult {
+                        outcome: result.outcome,
+                        steps: total_steps,
+                    };
+                }
+            },
+            outcome => {
+                return rv_devices::SystemRunResult {
+                    outcome,
+                    steps: total_steps,
+                };
+            }
+        }
+    }
 }
 
 /// System mode, restore path (`--snapshot-load`): rebuild the
@@ -893,6 +1007,7 @@ fn run_system_restore(args: &Args, path: &str) -> ExitCode {
         }
     }
     emu.set_uart_echo(true);
+    emu.set_console_echo(true);
     if args.parallel {
         emu.set_parallel(true);
     }
@@ -907,7 +1022,9 @@ fn run_system_restore(args: &Args, path: &str) -> ExitCode {
         // The stub starts detached and re-listens fresh: the
         // snapshot carries no GDB state (see snapshot.rs).
         Some(port) => emu.run_gdb(opts, port),
-        None => emu.run(opts),
+        // Suspend/wake works from a restore; reboot cannot
+        // (no boot image), and is reported as such.
+        None => run_with_power(&mut emu, opts, None),
     };
     finish_system_run(args, &emu, result)
 }
@@ -947,13 +1064,16 @@ fn run_system(args: &Args, bytes: &[u8]) -> ExitCode {
         emu.set_sound_backend(backend.clone());
     }
     emu.set_stdin_receiver(spawn_stdin_channel());
-    if args.system {
-        if let Err(e) = emu.load_elf(bytes) {
-            eprintln!("rv64-emu: cannot load {}: {e}", args.program);
-            return ExitCode::from(1);
-        }
+    // The boot image load is a closure so an SBI SRST reboot
+    // reloads exactly what booted: same ELF/kernel, initrd and
+    // bootargs, disk and device backends untouched (they live
+    // in the devices, not the load). RAM is rewritten where
+    // the image loads; it is not power-cycle zeroed, for cold
+    // or warm reboot alike.
+    let initrd: Option<Vec<u8>> = if args.system {
+        None
     } else {
-        let initrd = match &args.initrd {
+        match &args.initrd {
             Some(path) => match std::fs::read(path) {
                 Ok(b) => Some(b),
                 Err(e) => {
@@ -962,14 +1082,32 @@ fn run_system(args: &Args, bytes: &[u8]) -> ExitCode {
                 }
             },
             None => None,
-        };
-        let bootargs = args.bootargs.as_deref().unwrap_or("console=ttyS0");
-        if let Err(e) = emu.load_linux_kernel(bytes, initrd.as_deref(), bootargs) {
-            eprintln!("rv64-emu: cannot load kernel {}: {e}", args.program);
-            return ExitCode::from(1);
         }
+    };
+    let bootargs = args
+        .bootargs
+        .clone()
+        .unwrap_or_else(|| "console=ttyS0".to_string());
+    let system = args.system;
+    let load_boot = |emu: &mut SystemEmulator| -> Result<(), String> {
+        if system {
+            emu.load_elf(bytes).map(|_| ()).map_err(|e| e.to_string())
+        } else {
+            emu.load_linux_kernel(bytes, initrd.as_deref(), &bootargs)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }
+    };
+    if let Err(e) = load_boot(&mut emu) {
+        if args.system {
+            eprintln!("rv64-emu: cannot load {}: {e}", args.program);
+        } else {
+            eprintln!("rv64-emu: cannot load kernel {}: {e}", args.program);
+        }
+        return ExitCode::from(1);
     }
     emu.set_uart_echo(true);
+    emu.set_console_echo(true);
     if args.parallel {
         emu.set_parallel(true);
     }
@@ -991,7 +1129,7 @@ fn run_system(args: &Args, bytes: &[u8]) -> ExitCode {
     };
     let result = match args.gdb_port {
         Some(port) => emu.run_gdb(opts, port),
-        None => emu.run(opts),
+        None => run_with_power(&mut emu, opts, Some(&load_boot)),
     };
     finish_system_run(args, &emu, result)
 }

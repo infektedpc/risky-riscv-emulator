@@ -11,6 +11,10 @@
 //!
 //! Input events are returned to the shell as actions; the
 //! shell owns the emulator channel and the window itself.
+//! Stage 7 leftovers: Screenshot (the frame saved as a PPM
+//! image — hand-rolled, no image crate) and Fullscreen (the
+//! shell toggles the window mode of whichever window hosts
+//! this pane).
 
 use cosmic::iced::widget::image::Handle as ImageHandle;
 use cosmic::iced::{keyboard, Length, Point};
@@ -28,6 +32,10 @@ pub enum Message {
     ToggleKeyboard,
     /// Send Ctrl+Alt+Del to the guest via virtio-input.
     SendCtrlAltDel,
+    /// Save the current frame as an image file.
+    Screenshot,
+    /// Toggle fullscreen on the hosting window.
+    ToggleFullscreen,
 }
 
 /// What the shell must do on the pane's behalf.
@@ -37,11 +45,32 @@ pub enum Action {
     InputEvents(Vec<rv_devices::InputEvent>),
     /// Keyboard forwarding was armed/disarmed (for the note/log).
     KeyboardArmed(bool),
+    /// Write these PPM image bytes to a file the user picks.
+    SaveScreenshot(Vec<u8>),
+    /// Screenshot asked with no frame to save (the shell
+    /// notes it; never a blank fake image).
+    ScreenshotUnavailable,
+    /// Toggle fullscreen on the window hosting this pane.
+    ToggleFullscreen,
+}
+
+/// Encode an RGBA frame as a binary PPM (P6): header plus
+/// RGB bytes, alpha dropped. PPM because it needs no image
+/// crate and every viewer opens it.
+pub fn encode_ppm(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    let mut out = format!("P6\n{width} {height}\n255\n").into_bytes();
+    out.reserve(width as usize * height as usize * 3);
+    let (pixels, _) = rgba.as_chunks::<4>();
+    for px in pixels {
+        out.extend_from_slice(&px[..3]);
+    }
+    out
 }
 
 #[derive(Debug, Default)]
 pub struct DisplayPane {
-    frame: Option<(u32, u32, ImageHandle)>,
+    /// (width, height, image handle, raw RGBA for screenshots).
+    frame: Option<(u32, u32, ImageHandle, Vec<u8>)>,
     pressed: bool,
     last_point: Option<Point>,
     keyboard_armed: bool,
@@ -58,7 +87,8 @@ impl DisplayPane {
             height,
             rgba,
         } = frame;
-        self.frame = Some((width, height, ImageHandle::from_rgba(width, height, rgba)));
+        let handle = ImageHandle::from_rgba(width, height, rgba.clone());
+        self.frame = Some((width, height, handle, rgba));
     }
 
     /// Drop the frame and any in-progress press (Stop, load,
@@ -75,7 +105,7 @@ impl DisplayPane {
     }
 
     pub fn resolution(&self) -> Option<(u32, u32)> {
-        self.frame.as_ref().map(|(w, h, _)| (*w, *h))
+        self.frame.as_ref().map(|(w, h, _, _)| (*w, *h))
     }
 
     pub fn keyboard_armed(&self) -> bool {
@@ -149,6 +179,11 @@ impl DisplayPane {
                 events.push(rv_devices::InputEvent::syn());
                 Some(Action::InputEvents(events))
             }
+            Message::Screenshot => match &self.frame {
+                Some((w, h, _, rgba)) => Some(Action::SaveScreenshot(encode_ppm(*w, *h, rgba))),
+                None => Some(Action::ScreenshotUnavailable),
+            },
+            Message::ToggleFullscreen => Some(Action::ToggleFullscreen),
         }
     }
 
@@ -186,8 +221,9 @@ impl DisplayPane {
 
     /// The pane view, shared by the Display tab and the
     /// detached display window. `loaded_mode` picks the
-    /// no-frame placeholder.
-    pub fn view(&self, loaded_mode: Option<EmuMode>) -> Element<'_, Message> {
+    /// no-frame placeholder; `fullscreen` labels the
+    /// fullscreen toggle (the shell owns the window state).
+    pub fn view(&self, loaded_mode: Option<EmuMode>, fullscreen: bool) -> Element<'_, Message> {
         let head = widget::row(vec![
             widget::text("Display").size(15).into(),
             widget::text(match self.resolution() {
@@ -198,6 +234,16 @@ impl DisplayPane {
             .class(theme::text_color(theme::APP_MUTED))
             .into(),
             widget::space::horizontal().into(),
+            widget::button::text("Screenshot")
+                .on_press(Message::Screenshot)
+                .into(),
+            widget::button::text(if fullscreen {
+                "Exit fullscreen"
+            } else {
+                "Fullscreen"
+            })
+            .on_press(Message::ToggleFullscreen)
+            .into(),
             widget::button::text("Send Ctrl+Alt+Del")
                 .on_press(Message::SendCtrlAltDel)
                 .into(),
@@ -212,7 +258,7 @@ impl DisplayPane {
         .spacing(8)
         .align_y(cosmic::iced::Alignment::Center);
         let content: Element<'_, Message> = match &self.frame {
-            Some((_, _, handle)) => widget::mouse_area(
+            Some((_, _, handle, _)) => widget::mouse_area(
                 widget::image(handle.clone())
                     .width(Length::Fill)
                     .height(Length::Fill)
@@ -282,6 +328,30 @@ mod tests {
             matches!(action, Some(Action::InputEvents(ref evs)) if evs.len() == 3),
             "dx + dy + syn"
         );
+    }
+
+    #[test]
+    fn screenshot_encodes_ppm_and_refuses_without_frame() {
+        let mut pane = DisplayPane::new();
+        assert!(matches!(
+            pane.update(Message::Screenshot),
+            Some(Action::ScreenshotUnavailable)
+        ));
+        pane.set_frame(Frame {
+            width: 2,
+            height: 1,
+            rgba: vec![255, 0, 0, 255, 0, 255, 0, 128],
+        });
+        match pane.update(Message::Screenshot) {
+            Some(Action::SaveScreenshot(bytes)) => {
+                assert_eq!(bytes, b"P6\n2 1\n255\n\xff\x00\x00\x00\xff\x00");
+            }
+            other => panic!("expected screenshot bytes, got {other:?}"),
+        }
+        assert!(matches!(
+            pane.update(Message::ToggleFullscreen),
+            Some(Action::ToggleFullscreen)
+        ));
     }
 
     #[test]

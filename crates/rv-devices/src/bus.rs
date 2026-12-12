@@ -9,7 +9,7 @@
 //! * PLIC: 0x0C00_0000 (priorities, pending, enables, threshold/claim)
 //! * Framebuffer regs: 0x4000_0000; pixels: 0x4001_0000
 //! * Virtio-MMIO slots at 0x1000_1000 + slot*0x1000 (blk, gpu,
-//!   input, net, rng)
+//!   input, net, rng, snd, console)
 //!
 //! Unlike [`rv_core::FlatMemory`], this bus is a physical bus: RAM
 //! has no page permissions and multi-byte accesses are assembled
@@ -49,9 +49,9 @@ use crate::pci::{
 use crate::plic::Plic;
 use crate::uart::{Uart, UART_RBR_THR};
 use crate::virtio::{
-    process_blk_queue, process_gpu_queue, process_input_queue, process_net_queues,
-    process_rng_queue, process_snd_queues, InputEvent, NetBackend, SoundBackend, VirtioDeviceKind,
-    VirtioMmio,
+    process_blk_queue, process_console_queues, process_gpu_queue, process_input_queue,
+    process_net_queues, process_rng_queue, process_snd_queues, InputEvent, NetBackend,
+    SoundBackend, VirtioDeviceKind, VirtioMmio,
 };
 use crate::{
     CLINT_BASE, FB_BASE, FB_PIXEL_BASE, FB_PIXEL_END, PLIC_BASE, RAM_BASE, UART_BASE, VIRTIO_BASE,
@@ -72,10 +72,14 @@ const NO_START_REQUEST: u64 = u64::MAX;
 /// A hart's SBI HSM state: whether the system runner steps it.
 /// Hart 0 starts `Started`; secondaries start `Stopped` and are
 /// started by an SBI HSM `hart_start` call (see [`crate::sbi`]).
+/// `Suspended` is an SBI HSM `hart_suspend`: the hart is parked
+/// until a wake interrupt, then resumes (retentive: past the
+/// ECALL; non-retentive: at its resume address).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HartState {
     Started,
     Stopped,
+    Suspended,
 }
 
 impl HartState {
@@ -83,16 +87,126 @@ impl HartState {
         match self {
             HartState::Started => 1,
             HartState::Stopped => 0,
+            HartState::Suspended => 2,
         }
     }
 
     fn from_u8(v: u8) -> Self {
-        if v == 1 {
-            HartState::Started
-        } else {
-            HartState::Stopped
+        match v {
+            1 => HartState::Started,
+            2 => HartState::Suspended,
+            _ => HartState::Stopped,
         }
     }
+}
+
+/// A guest power request through SBI SRST (or the legacy
+/// shutdown extension): the guest asked the machine to power
+/// off or reboot. The runner turns this into a run outcome;
+/// the frontend decides what powering off / rebooting means
+/// for the machine (GUI: powered-off state / reload; CLI:
+/// exit / reload). Never a host-side kill dressed as graceful.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerRequest {
+    Shutdown,
+    ColdReboot,
+    WarmReboot,
+}
+
+/// What woke (or will wake) a system-suspended guest. Host
+/// input arrivals are platform wake events (the mockup's
+/// wake-by-click / wake-by-typing); the timer is the guest's
+/// own mtimecmp deadline expiring while asleep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WakeSource {
+    Timer,
+    UartInput,
+    ConsoleInput,
+    InputEvent,
+    /// The host frontend asked to wake (GUI Wake button).
+    HostRequest,
+    /// An enabled PLIC source is pending for the resume hart.
+    ExternalInterrupt,
+}
+
+impl WakeSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            WakeSource::Timer => "timer",
+            WakeSource::UartInput => "UART input",
+            WakeSource::ConsoleInput => "console input",
+            WakeSource::InputEvent => "input event",
+            WakeSource::HostRequest => "host wake request",
+            WakeSource::ExternalInterrupt => "external interrupt",
+        }
+    }
+
+    pub fn to_u8(self) -> u8 {
+        match self {
+            WakeSource::Timer => 1,
+            WakeSource::UartInput => 2,
+            WakeSource::ConsoleInput => 3,
+            WakeSource::InputEvent => 4,
+            WakeSource::HostRequest => 5,
+            WakeSource::ExternalInterrupt => 6,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(WakeSource::Timer),
+            2 => Some(WakeSource::UartInput),
+            3 => Some(WakeSource::ConsoleInput),
+            4 => Some(WakeSource::InputEvent),
+            5 => Some(WakeSource::HostRequest),
+            6 => Some(WakeSource::ExternalInterrupt),
+            _ => None,
+        }
+    }
+}
+
+/// A guest system suspend (SBI SUSP suspend-to-RAM): every
+/// other hart is HSM-stopped, RAM and device state are
+/// preserved, and `hart` resumes in S-mode at `resume_addr`
+/// with a0 = hartid, a1 = `opaque` on wake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SystemSuspend {
+    pub hart: usize,
+    pub resume_addr: u64,
+    pub opaque: u64,
+}
+
+/// One hart's SBI HSM `hart_suspend` record. Retentive
+/// suspends resume past the ECALL with registers intact;
+/// non-retentive resume at `resume_addr` like a hart start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HartSuspend {
+    pub non_retentive: bool,
+    pub resume_addr: u64,
+    pub opaque: u64,
+}
+
+/// The machine power state, as plain data for snapshots
+/// (format version 8 onwards). A snapshot of a sleeping
+/// guest carries exactly this, so a restore lands sleeping
+/// and wakes the same way — never silently awake or wrong.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PowerSnapshot {
+    pub system: Option<SystemSuspend>,
+    pub wake: Option<WakeSource>,
+    pub harts: Vec<Option<HartSuspend>>,
+}
+
+/// Live power state behind one mutex: power requests are
+/// rare, suspend/wake transitions must be atomic against
+/// host input arriving on another thread (the CLI stdin
+/// drain, GUI commands), and none of it is on the step path.
+#[derive(Default)]
+struct PowerInner {
+    request: Option<PowerRequest>,
+    system: Option<SystemSuspend>,
+    wake: Option<WakeSource>,
+    hart_suspend: Vec<Option<HartSuspend>>,
 }
 
 /// One per-hart step counter, padded to a cache line so harts
@@ -324,7 +438,7 @@ pub struct Devices {
     pub plic: Plic,
     pub fb: Framebuffer,
     /// Virtio-MMIO slots: 0 = blk, 1 = gpu, 2 = input, 3 = net,
-    /// 4 = rng, 5 = snd.
+    /// 4 = rng, 5 = snd, 6 = console.
     pub virtio: Vec<VirtioMmio>,
     /// PCI host bridge: virtio-pci net (bus 0 dev 1, PLIC IRQ 32)
     /// and virtio-pci blk (bus 0 dev 2, PLIC IRQ 33). The MMIO
@@ -345,6 +459,7 @@ impl Devices {
                 VirtioMmio::new(VirtioDeviceKind::Net),
                 VirtioMmio::new(VirtioDeviceKind::Rng),
                 VirtioMmio::new(VirtioDeviceKind::Sound),
+                VirtioMmio::new(VirtioDeviceKind::Console),
             ],
             pci: PciHost::new(),
         }
@@ -370,6 +485,9 @@ struct BusInner {
     mtime_base: AtomicU64,
     /// SBI HSM state per hart, by hart id.
     hart_states: Vec<AtomicU8>,
+    /// Machine power state (SRST requests, SUSP system
+    /// suspend, HSM hart suspends, pending wake).
+    power: Mutex<PowerInner>,
     /// Pending SBI HSM `hart_start` requests: start address per
     /// hart (`NO_START_REQUEST` = none), opaque value alongside.
     hart_start_addr: Vec<AtomicU64>,
@@ -428,6 +546,10 @@ impl SharedBus {
                 .collect(),
             mtime_base: AtomicU64::new(0),
             hart_states,
+            power: Mutex::new(PowerInner {
+                hart_suspend: vec![None; harts],
+                ..PowerInner::default()
+            }),
             hart_start_addr: (0..harts)
                 .map(|_| AtomicU64::new(NO_START_REQUEST))
                 .collect(),
@@ -720,6 +842,7 @@ impl SharedBus {
         for a in self.0.hart_start_addr.iter() {
             a.store(NO_START_REQUEST, Ordering::Release);
         }
+        self.reset_power();
     }
 
     /// Is there a queued-but-not-yet-applied HSM start request for
@@ -750,7 +873,9 @@ impl SharedBus {
 
     /// Queue an SBI HSM `hart_start` for `hart`: mark it Started
     /// and record (start address, opaque). Fails (returns false)
-    /// when the hart does not exist or is already Started — the
+    /// when the hart does not exist or is not Stopped (already
+    /// Started, or Suspended — a suspended hart wakes through
+    /// its wake interrupt, never through hart_start) — the
     /// caller reports SBI_ERR_ALREADY_STARTED / NOT_SUPPORTED.
     /// The state change and the request write are one atomic step
     /// under the coordination lock, so two harts racing to start
@@ -760,7 +885,7 @@ impl SharedBus {
             return false;
         }
         let _g = self.lock_atomics();
-        if self.hart_state(hart) == HartState::Started {
+        if self.hart_state(hart) != HartState::Stopped {
             return false;
         }
         self.set_hart_state(hart, HartState::Started);
@@ -780,6 +905,164 @@ impl SharedBus {
     /// itself).
     pub fn stop_hart(&self, hart: usize) {
         self.set_hart_state(hart, HartState::Stopped);
+        let mut p = self.0.power.lock().unwrap();
+        if let Some(slot) = p.hart_suspend.get_mut(hart) {
+            *slot = None;
+        }
+    }
+
+    // -- power (SRST / SUSP / HSM suspend) ------------------------
+
+    /// Record a guest power request (SBI SRST / legacy
+    /// shutdown). The runner observes it after the ECALL and
+    /// ends the run with the matching outcome.
+    pub fn request_power(&self, req: PowerRequest) {
+        self.0.power.lock().unwrap().request = Some(req);
+    }
+
+    /// The pending guest power request, if any (peeked by the
+    /// runner after each ECALL; taken when acted on).
+    pub fn power_request(&self) -> Option<PowerRequest> {
+        self.0.power.lock().unwrap().request
+    }
+
+    /// Take the pending guest power request out.
+    pub fn take_power_request(&self) -> Option<PowerRequest> {
+        self.0.power.lock().unwrap().request.take()
+    }
+
+    /// Try to enter system suspend (SBI SUSP suspend-to-RAM):
+    /// every hart other than `hart` must be HSM-Stopped, per
+    /// the SBI spec — the caller reports SBI_ERR_INVALID_STATE
+    /// when this returns false. On success the suspend record
+    /// is stored and any stale wake is cleared; the runner
+    /// parks the machine until a wake source fires.
+    pub fn try_system_suspend(&self, hart: usize, resume_addr: u64, opaque: u64) -> bool {
+        for h in 0..self.0.harts {
+            if h != hart && self.hart_state(h) != HartState::Stopped {
+                return false;
+            }
+        }
+        let mut p = self.0.power.lock().unwrap();
+        p.system = Some(SystemSuspend {
+            hart,
+            resume_addr,
+            opaque,
+        });
+        p.wake = None;
+        true
+    }
+
+    /// The active system suspend record, if the guest is asleep.
+    pub fn system_suspend(&self) -> Option<SystemSuspend> {
+        self.0.power.lock().unwrap().system
+    }
+
+    /// Note a wake event: recorded only while system-suspended
+    /// and only the first one (the source that actually woke
+    /// the guest). Host input arrivals call this; while the
+    /// guest is awake it is a no-op.
+    pub fn note_wake(&self, source: WakeSource) {
+        let mut p = self.0.power.lock().unwrap();
+        if p.system.is_some() && p.wake.is_none() {
+            p.wake = Some(source);
+        }
+    }
+
+    /// The recorded wake source, if a wake event has arrived
+    /// for the suspended guest.
+    pub fn wake_pending(&self) -> Option<WakeSource> {
+        self.0.power.lock().unwrap().wake
+    }
+
+    /// Clear the system suspend record and pending wake (the
+    /// runner calls this as it applies the resume).
+    pub fn clear_system_suspend(&self) {
+        let mut p = self.0.power.lock().unwrap();
+        p.system = None;
+        p.wake = None;
+    }
+
+    /// Suspend `hart` (SBI HSM `hart_suspend`): record how it
+    /// resumes and mark it Suspended so the runner parks it
+    /// until a wake interrupt.
+    pub fn suspend_hart(&self, hart: usize, suspend: HartSuspend) {
+        {
+            let mut p = self.0.power.lock().unwrap();
+            if let Some(slot) = p.hart_suspend.get_mut(hart) {
+                *slot = Some(suspend);
+            }
+        }
+        self.set_hart_state(hart, HartState::Suspended);
+    }
+
+    /// `hart`'s suspend record, if it is HSM-suspended.
+    pub fn hart_suspend(&self, hart: usize) -> Option<HartSuspend> {
+        self.0
+            .power
+            .lock()
+            .unwrap()
+            .hart_suspend
+            .get(hart)
+            .copied()
+            .flatten()
+    }
+
+    /// Wake `hart` from HSM suspend: clear its record and mark
+    /// it Started. Returns the record so the runner can apply
+    /// the resume (retentive: nothing; non-retentive: the
+    /// hart-start handoff at the resume address).
+    pub fn wake_hart(&self, hart: usize) -> Option<HartSuspend> {
+        let record = {
+            let mut p = self.0.power.lock().unwrap();
+            p.hart_suspend.get_mut(hart).and_then(|s| s.take())
+        };
+        if record.is_some() {
+            self.set_hart_state(hart, HartState::Started);
+        }
+        record
+    }
+
+    /// Mark `hart` Started (system-suspend resume: the resume
+    /// hart was Started when it suspended and stays the one
+    /// hart that runs on wake).
+    pub fn resume_hart(&self, hart: usize) {
+        self.set_hart_state(hart, HartState::Started);
+    }
+
+    /// The whole power state as plain data (snapshot save).
+    pub fn power_snapshot(&self) -> PowerSnapshot {
+        let p = self.0.power.lock().unwrap();
+        PowerSnapshot {
+            system: p.system,
+            wake: p.wake,
+            harts: p.hart_suspend.clone(),
+        }
+    }
+
+    /// Restore the power state from a snapshot. Hart HSM
+    /// states themselves ride the snapshot's hart-state bytes;
+    /// this restores the suspend records that interpret them.
+    pub fn restore_power(&self, snap: &PowerSnapshot) {
+        let mut p = self.0.power.lock().unwrap();
+        p.request = None;
+        p.system = snap.system;
+        p.wake = snap.wake;
+        p.hart_suspend = (0..self.0.harts)
+            .map(|h| snap.harts.get(h).copied().flatten())
+            .collect();
+    }
+
+    /// Clear all power state (a fresh load never inherits the
+    /// previous guest's suspend or power request).
+    pub fn reset_power(&self) {
+        let mut p = self.0.power.lock().unwrap();
+        p.request = None;
+        p.system = None;
+        p.wake = None;
+        for slot in p.hart_suspend.iter_mut() {
+            *slot = None;
+        }
     }
 
     // -- reservations (LR/SC) -------------------------------------
@@ -932,6 +1215,7 @@ impl SharedBus {
 
     /// Feed a byte to the guest UART (keyboard / terminal input).
     /// Raises PLIC IRQ 10 (UART0) while input is waiting.
+    /// Typing also wakes a system-suspended guest.
     pub fn push_input(&self, b: u8) {
         {
             let mut d = self.lock_devices();
@@ -939,6 +1223,7 @@ impl SharedBus {
             d.plic.set_pending(10, true);
         }
         self.bump_plic_generation();
+        self.note_wake(WakeSource::UartInput);
     }
 
     /// Write one byte to the guest UART output (SBI putchar/DBCN).
@@ -1131,6 +1416,9 @@ impl SharedBus {
             }
             self.process_virtio_locked(&mut d, 2);
         }
+        // A click or keypress wakes a system-suspended guest
+        // (the mockup's wake-by-clicking-Display).
+        self.note_wake(WakeSource::InputEvent);
     }
 
     /// Deliver any pending virtio-input events (called when an
@@ -1171,6 +1459,64 @@ impl SharedBus {
         self.process_virtio(5);
     }
 
+    /// Drain the virtio-console queues (slot 6) without a
+    /// guest notify.
+    pub fn pump_console(&self) {
+        self.process_virtio(6);
+    }
+
+    /// Feed host bytes to the guest virtio-console (slot 6,
+    /// hvc0). Returns how many bytes were accepted (the
+    /// device queue is bounded). Delivers into posted receive
+    /// buffers immediately, and typing wakes a
+    /// system-suspended guest.
+    pub fn push_console_input(&self, bytes: &[u8]) -> usize {
+        let accepted;
+        {
+            let mut d = self.lock_devices();
+            accepted = match d.virtio[6].console.as_mut() {
+                Some(con) => con.push_rx(bytes),
+                None => 0,
+            };
+            if accepted > 0 {
+                self.process_virtio_locked(&mut d, 6);
+            }
+        }
+        if accepted > 0 {
+            self.note_wake(WakeSource::ConsoleInput);
+        }
+        accepted
+    }
+
+    /// Take the guest virtio-console output waiting for the
+    /// host frontend.
+    pub fn drain_console_output(&self) -> Vec<u8> {
+        let mut d = self.lock_devices();
+        match d.virtio[6].console.as_mut() {
+            Some(con) => con.drain_tx(),
+            None => Vec::new(),
+        }
+    }
+
+    /// The retained tail of guest virtio-console output
+    /// (checkpoint restore shows it, like UART history).
+    pub fn console_output(&self) -> Vec<u8> {
+        let d = self.lock_devices();
+        match &d.virtio[6].console {
+            Some(con) => con.tx_history.clone(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Mirror guest console output to host stdout (the CLI
+    /// enables this; the GUI drains instead).
+    pub fn set_console_echo(&self, echo: bool) {
+        let mut d = self.lock_devices();
+        if let Some(con) = d.virtio[6].console.as_mut() {
+            con.echo_stdout = echo;
+        }
+    }
+
     /// Drain a virtio slot's queues after a queue_notify. The
     /// caller must hold the device lock.
     fn process_virtio_locked(&self, devices: &mut Devices, slot: usize) {
@@ -1203,10 +1549,15 @@ impl SharedBus {
                 let (ram, virtio) = (&self.0.ram, &mut devices.virtio[slot]);
                 process_snd_queues(ram, virtio);
             }
+            VirtioDeviceKind::Console => {
+                let (ram, virtio) = (&self.0.ram, &mut devices.virtio[slot]);
+                process_console_queues(ram, virtio);
+            }
             VirtioDeviceKind::Unused => {}
         }
         // A completed queue raises the slot's PLIC line (blk = irq 1,
-        // gpu = 2, input = 3, net = 4, rng = 5, snd = 6, per the DTB) while
+        // gpu = 2, input = 3, net = 4, rng = 5, snd = 6, console = 7,
+        // per the DTB) while
         // the device's InterruptStatus is set — level-triggered,
         // like QEMU's virtio-mmio IRQ line. Without it the guest
         // never runs its virtio interrupt handler and a completion

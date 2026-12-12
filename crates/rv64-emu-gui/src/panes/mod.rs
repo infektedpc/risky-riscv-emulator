@@ -11,10 +11,11 @@
 //! window renders the same `view` and routes the same messages.
 //!
 //! The two tab strips are data: [`TITLE_TABS`] (detachable,
-//! stage 2) and [`MAIN_TABS`] (never detach). Later stages add
-//! entries, not surgery — Console prepends to the title strip
-//! in stage 7 when virtio-console exists; Snapshots and
-//! Performance appended to the main strip in stages 5 and 6.
+//! stage 2) and [`MAIN_TABS`] (never detach). Later stages
+//! added entries, not surgery — Snapshots and Performance
+//! appended to the main strip in stages 5 and 6, and Console
+//! prepended to the title strip in stage 7 when the core
+//! gained virtio-console.
 //!
 //! Stage 2 adds [`PaneHomes`], the pure detach/dock state
 //! model: every title-bar pane has exactly one home at a time
@@ -23,6 +24,7 @@
 //! strip shows, and where the main area falls back to when
 //! the visible pane tears off.
 
+pub mod console;
 pub mod debug;
 pub mod display;
 pub mod hardware;
@@ -35,6 +37,7 @@ pub mod snapshots;
 /// both tab strips select from this set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaneId {
+    Console,
     Display,
     Serial,
     Log,
@@ -48,6 +51,7 @@ impl PaneId {
     /// Tab label, as the mockup names them.
     pub fn label(self) -> &'static str {
         match self {
+            PaneId::Console => "Console",
             PaneId::Display => "Display",
             PaneId::Serial => "Serial / UART",
             PaneId::Log => "Emulator Log",
@@ -73,11 +77,15 @@ pub struct TabDef {
     pub id: PaneId,
 }
 
-/// Title-bar tabs (detachable from stage 2). Console joins at
-/// the front in stage 7, when the core has virtio-console —
-/// until then the tab does not exist, because a tab with no
-/// device behind it would be a dead control.
+/// Title-bar tabs (detachable from stage 2), in mockup order.
+/// Console joined at the front in stage 7, when the core
+/// gained virtio-console — before that the tab did not exist,
+/// because a tab with no device behind it would be a dead
+/// control.
 pub const TITLE_TABS: &[TabDef] = &[
+    TabDef {
+        id: PaneId::Console,
+    },
     TabDef {
         id: PaneId::Display,
     },
@@ -229,6 +237,7 @@ mod tests {
             "no pane may appear in both strips or twice in one"
         );
         for id in [
+            PaneId::Console,
             PaneId::Display,
             PaneId::Serial,
             PaneId::Log,
@@ -247,14 +256,20 @@ mod tests {
         let mut homes = PaneHomes::new();
         assert_eq!(
             homes.docked_title_tabs(),
-            vec![PaneId::Display, PaneId::Serial, PaneId::Log, PaneId::Debug]
+            vec![
+                PaneId::Console,
+                PaneId::Display,
+                PaneId::Serial,
+                PaneId::Log,
+                PaneId::Debug
+            ]
         );
         // Detach removes the tab; the rest keep their order.
         assert!(homes.detach(PaneId::Serial));
         assert!(homes.is_detached(PaneId::Serial));
         assert_eq!(
             homes.docked_title_tabs(),
-            vec![PaneId::Display, PaneId::Log, PaneId::Debug]
+            vec![PaneId::Console, PaneId::Display, PaneId::Log, PaneId::Debug]
         );
         // Detaching again is a no-op: one pane, one window.
         assert!(!homes.detach(PaneId::Serial));
@@ -264,7 +279,13 @@ mod tests {
         assert!(!homes.is_detached(PaneId::Serial));
         assert_eq!(
             homes.docked_title_tabs(),
-            vec![PaneId::Display, PaneId::Serial, PaneId::Log, PaneId::Debug]
+            vec![
+                PaneId::Console,
+                PaneId::Display,
+                PaneId::Serial,
+                PaneId::Log,
+                PaneId::Debug
+            ]
         );
         // Docking a docked pane is a no-op.
         assert!(!homes.dock(PaneId::Serial));
@@ -292,13 +313,15 @@ mod tests {
         assert_eq!(homes.detached_panes(), &[PaneId::Display]);
         assert_eq!(
             homes.docked_title_tabs(),
-            vec![PaneId::Serial, PaneId::Log, PaneId::Debug]
+            vec![PaneId::Console, PaneId::Serial, PaneId::Log, PaneId::Debug]
         );
     }
 
     #[test]
     fn fallback_view_walks_docked_tabs_then_hardware() {
         let mut homes = PaneHomes::startup();
+        assert_eq!(homes.fallback_view(), PaneId::Console);
+        homes.detach(PaneId::Console);
         assert_eq!(homes.fallback_view(), PaneId::Serial);
         homes.detach(PaneId::Serial);
         assert_eq!(homes.fallback_view(), PaneId::Log);
@@ -310,7 +333,13 @@ mod tests {
         // the panes tore off.
         assert_eq!(
             homes.detached_panes(),
-            &[PaneId::Display, PaneId::Serial, PaneId::Log, PaneId::Debug]
+            &[
+                PaneId::Console,
+                PaneId::Display,
+                PaneId::Serial,
+                PaneId::Log,
+                PaneId::Debug
+            ]
         );
         homes.dock(PaneId::Debug);
         assert_eq!(homes.fallback_view(), PaneId::Debug);
@@ -318,12 +347,18 @@ mod tests {
 
     #[test]
     fn strip_membership_matches_the_plan() {
-        // Title strip: the four detachable panes. No Console
-        // yet (stage 7).
+        // Title strip: the five detachable panes, Console
+        // first (stage 7, mockup order).
         let title: Vec<PaneId> = TITLE_TABS.iter().map(|t| t.id).collect();
         assert_eq!(
             title,
-            vec![PaneId::Display, PaneId::Serial, PaneId::Log, PaneId::Debug]
+            vec![
+                PaneId::Console,
+                PaneId::Display,
+                PaneId::Serial,
+                PaneId::Log,
+                PaneId::Debug
+            ]
         );
         let main: Vec<PaneId> = MAIN_TABS.iter().map(|t| t.id).collect();
         assert_eq!(

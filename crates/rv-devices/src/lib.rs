@@ -12,7 +12,7 @@
 //!   ([`fb`])
 //! * virtio-MMIO slots at 0x1000_1000 (blk), 0x1000_2000 (gpu),
 //!   0x1000_3000 (input), 0x1000_4000 (net), 0x1000_5000 (rng),
-//!   0x1000_6000 (snd)
+//!   0x1000_6000 (snd), 0x1000_7000 (console)
 //!   ([`virtio`])
 //! * PCI host bridge (ECAM 0x3000_0000, PIO 0x0300_0000, high
 //!   MMIO 0x4_0000_0000) with virtio-pci net (bus 0 dev 1, PLIC
@@ -41,7 +41,9 @@ pub mod system;
 pub mod uart;
 pub mod virtio;
 
-pub use bus::{HartState, SharedBus};
+pub use bus::{
+    HartState, HartSuspend, PowerRequest, PowerSnapshot, SharedBus, SystemSuspend, WakeSource,
+};
 pub use clint::Clint;
 pub use fb::{FbFormat, Framebuffer};
 pub use gdb::{GdbServer, GdbTarget, GDB_REG_COUNT, GDB_REG_FCSR, GDB_REG_PC};
@@ -86,7 +88,7 @@ pub const VIRTIO_BASE: u64 = 0x1000_1000;
 /// Virtio-MMIO slot size (0x1000 per slot).
 pub const VIRTIO_SLOT_SIZE: u64 = 0x1000;
 /// Virtio-MMIO slot count: 0 = blk, 1 = gpu, 2 = input,
-/// 3 = net, 4 = rng, 5 = snd.
-pub const VIRTIO_SLOT_COUNT: usize = 6;
+/// 3 = net, 4 = rng, 5 = snd, 6 = console.
+pub const VIRTIO_SLOT_COUNT: usize = 7;
 /// Where the generated DTB is placed: 1 MiB below the top of RAM.
 pub const DTB_OFFSET_FROM_TOP: u64 = 1024 * 1024;

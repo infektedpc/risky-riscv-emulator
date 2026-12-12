@@ -68,11 +68,11 @@ use std::time::Duration;
 
 use rv_core::{
     pmp_entries_from_csrs, Cpu, CsrFile, MemoryBus, PrivilegeMode, PteWalk, StepOutcome,
-    Sv39Memory, TrapKind, CSR_FCSR, CSR_MIP, CSR_MISA, CSR_MSTATUS, CSR_MTVEC, CSR_SATP, MIP_MEIP,
-    MIP_MSIP, MIP_MTIP, MIP_SEIP, MIP_SSIP, MIP_STIP, MSTATUS_MXR, MSTATUS_SUM,
+    Sv39Memory, TrapKind, CSR_FCSR, CSR_MIE, CSR_MIP, CSR_MISA, CSR_MSTATUS, CSR_MTVEC, CSR_SATP,
+    MIP_MEIP, MIP_MSIP, MIP_MTIP, MIP_SEIP, MIP_SSIP, MIP_STIP, MSTATUS_MXR, MSTATUS_SUM,
 };
 
-use crate::bus::{HartState, SharedBus};
+use crate::bus::{HartState, PowerRequest, SharedBus, WakeSource};
 use crate::gdb::{
     GdbServer, GdbTarget, CSR_REGS, GDB_REG_COUNT, GDB_REG_CSR_BASE, GDB_REG_FCSR, GDB_REG_PC,
 };
@@ -273,6 +273,21 @@ pub enum SystemOutcome {
     /// uninstalled handler, ECALL from M-mode, ...). The message
     /// names the failure.
     Failed(String),
+    /// The guest powered itself off (SBI SRST shutdown or the
+    /// legacy shutdown extension — Linux `poweroff` lands here).
+    /// A clean end, not a failure: the frontend lands the
+    /// machine in its powered-off state.
+    PoweredOff,
+    /// The guest asked to reboot (SBI SRST cold/warm reboot —
+    /// Linux `reboot` lands here). The frontend reloads the
+    /// boot image; `cold` distinguishes the SRST reset type
+    /// the guest asked for.
+    Reboot { cold: bool },
+    /// The guest suspended the system to RAM (SBI SUSP): all
+    /// harts parked, RAM and device state preserved. The
+    /// frontend polls [`SystemEmulator::poll_wake`] (advancing
+    /// time meanwhile) and resumes the run on wake.
+    Suspended,
 }
 
 /// Result of [`SystemEmulator::run`].
@@ -513,6 +528,23 @@ fn handle_step_outcome(
                         // the ECALL, MPP = the caller). Advance
                         // past it and return to the caller.
                         cpu.return_from_ecall();
+                        // Power calls recorded a request instead
+                        // of completing: the guest never resumes
+                        // past a successful SRST/SUSP call, so
+                        // the run ends with the matching outcome
+                        // (the pc advance above only keeps the
+                        // inspectable state sane).
+                        let bus = cpu.bus.inner();
+                        if let Some(req) = bus.take_power_request() {
+                            return Some(match req {
+                                PowerRequest::Shutdown => SystemOutcome::PoweredOff,
+                                PowerRequest::ColdReboot => SystemOutcome::Reboot { cold: true },
+                                PowerRequest::WarmReboot => SystemOutcome::Reboot { cold: false },
+                            });
+                        }
+                        if bus.system_suspend().is_some() {
+                            return Some(SystemOutcome::Suspended);
+                        }
                         None
                     } else {
                         Some(SystemOutcome::Failed("SBI call not handled".to_string()))
@@ -691,18 +723,36 @@ fn refresh_interrupts(cpu: &mut SystemCpu, shared: &HartShared, last_plic_gen: &
 /// waiting hart to decide whether to advance the time base (the
 /// all-waiting advance): with nobody stepping, the clock would
 /// otherwise never move and a timer could never wake a sleeper.
+/// HSM-suspended harts count as waiting participants: if every
+/// hart is suspended or WFI-waiting, time still advances so a
+/// suspended hart's timer wake can fire.
 fn all_running_waiting(shared: &HartShared) -> bool {
     let n = shared.waiting.len();
-    let mut any_started = false;
+    let mut any_alive = false;
     for hart in 0..n {
-        if shared.bus.hart_state(hart) == HartState::Started {
-            any_started = true;
-            if !shared.waiting[hart].load(Ordering::Relaxed) {
-                return false;
+        match shared.bus.hart_state(hart) {
+            HartState::Started => {
+                any_alive = true;
+                if !shared.waiting[hart].load(Ordering::Relaxed) {
+                    return false;
+                }
             }
+            HartState::Suspended => {
+                any_alive = true;
+            }
+            HartState::Stopped => {}
         }
     }
-    any_started
+    any_alive
+}
+
+/// Is a wake interrupt pending for an HSM-suspended hart?
+/// The SBI hart_suspend wake condition mirrors WFI: an
+/// interrupt that is both pending and enabled (mip & mie),
+/// regardless of the global interrupt-enable bits. The
+/// caller refreshes mip first (pump / refresh_interrupts).
+fn hart_wake_pending(cpu: &SystemCpu) -> bool {
+    cpu.csrs.raw(CSR_MIP) & cpu.csrs.raw(CSR_MIE) != 0
 }
 
 /// Claim a batch of shared steps for one hart thread: the
@@ -757,6 +807,41 @@ fn hart_thread_loop(
             let mtime = shared.bus.mtime();
             let ram_size = shared.bus.ram_size();
             apply_start(cpu, hart, start_addr, opaque, mtime, ram_size);
+        }
+        if shared.bus.hart_state(hart) == HartState::Suspended {
+            // HSM-suspended: park until a wake interrupt
+            // (mip & mie), refreshing mip in slices. Counts
+            // as waiting so the all-waiting advance moves
+            // time toward a timer wake. No budget is claimed
+            // while parked.
+            shared.waiting[hart].store(true, Ordering::Relaxed);
+            refresh_interrupts(cpu, shared, &mut last_plic_gen);
+            if hart_wake_pending(cpu) {
+                if let Some(record) = shared.bus.wake_hart(hart) {
+                    if record.non_retentive {
+                        let mtime = shared.bus.mtime();
+                        let ram_size = shared.bus.ram_size();
+                        apply_start(
+                            cpu,
+                            hart,
+                            record.resume_addr,
+                            record.opaque,
+                            mtime,
+                            ram_size,
+                        );
+                    }
+                }
+                shared.waiting[hart].store(false, Ordering::Relaxed);
+                cpu.cycles = shared.bus.mtime();
+                continue;
+            }
+            if all_running_waiting(shared) {
+                if let Ok(_guard) = shared.advance_lock.try_lock() {
+                    shared.bus.advance_time(10_000);
+                }
+            }
+            std::thread::sleep(Duration::from_micros(100));
+            continue;
         }
         if shared.bus.hart_state(hart) != HartState::Started {
             // Not started yet (or stopped by the guest): idle
@@ -1334,6 +1419,116 @@ impl SystemEmulator {
         self.shared.bus.uart_output()
     }
 
+    /// Feed host bytes to the guest virtio-console (slot 6,
+    /// hvc0). Returns how many bytes were accepted (the device
+    /// queue is bounded); typing wakes a suspended guest.
+    pub fn push_console_input(&mut self, bytes: &[u8]) -> usize {
+        self.shared.bus.push_console_input(bytes)
+    }
+
+    /// Take the guest virtio-console output waiting for the
+    /// host frontend (the GUI Console pane drains this).
+    pub fn drain_console_output(&mut self) -> Vec<u8> {
+        self.shared.bus.drain_console_output()
+    }
+
+    /// The retained tail of guest virtio-console output
+    /// (checkpoint restore shows it, like UART history).
+    pub fn console_output(&mut self) -> Vec<u8> {
+        self.shared.bus.console_output()
+    }
+
+    /// Mirror guest console output to host stdout (the CLI
+    /// enables this; the GUI drains instead).
+    pub fn set_console_echo(&mut self, echo: bool) {
+        self.shared.bus.set_console_echo(echo);
+    }
+
+    /// Is the guest system-suspended (SBI SUSP suspend-to-RAM)?
+    pub fn is_system_suspended(&self) -> bool {
+        self.shared.bus.system_suspend().is_some()
+    }
+
+    /// Ask to wake a system-suspended guest (the GUI Wake
+    /// button). A no-op while the guest is awake; the wake
+    /// itself is applied by [`SystemEmulator::poll_wake`].
+    pub fn request_wake(&self) {
+        self.shared.bus.note_wake(WakeSource::HostRequest);
+    }
+
+    /// Advance the machine clock by `ticks` while the guest
+    /// is suspended, so a timer wake deadline can expire.
+    /// The frontend calls this at its run pacing rate.
+    pub fn advance_time(&self, ticks: u64) {
+        self.shared.bus.advance_time(ticks);
+    }
+
+    /// If the guest is system-suspended and a wake source has
+    /// fired — a recorded host-input/host-request wake, the
+    /// resume hart's timer deadline, or a pending PLIC source
+    /// for it — apply the resume (S-mode at the suspend
+    /// record's resume address, a0 = hartid, a1 = opaque,
+    /// satp cleared by the fresh CSR file) and return the
+    /// source. `None` while still asleep or not suspended.
+    /// The caller then resumes the run where it left off.
+    pub fn poll_wake(&mut self) -> Option<WakeSource> {
+        let susp = self.shared.bus.system_suspend()?;
+        let source = self.shared.bus.wake_pending().or_else(|| {
+            if self.shared.bus.timer_pending(susp.hart) {
+                Some(WakeSource::Timer)
+            } else if self.shared.bus.plic_irq_pending_both(susp.hart).1 {
+                Some(WakeSource::ExternalInterrupt)
+            } else {
+                None
+            }
+        })?;
+        self.shared.bus.clear_system_suspend();
+        self.shared.bus.resume_hart(susp.hart);
+        let mtime = self.shared.bus.mtime();
+        let ram_size = self.ram_size;
+        let cpu = self.cpu_for(susp.hart);
+        apply_start(
+            cpu,
+            susp.hart,
+            susp.resume_addr,
+            susp.opaque,
+            mtime,
+            ram_size,
+        );
+        Some(source)
+    }
+
+    /// Wake an HSM-suspended hart if a wake interrupt is
+    /// pending for it (mip & mie, refreshed by the pump).
+    /// Retentive suspends resume past the ECALL with registers
+    /// intact; non-retentive apply the hart-start handoff at
+    /// the resume address. Returns true when it woke.
+    fn try_wake_hart(&mut self, hart: usize) -> bool {
+        if self.hart_state(hart) != HartState::Suspended {
+            return false;
+        }
+        if !hart_wake_pending(self.cpu_for(hart)) {
+            return false;
+        }
+        let Some(record) = self.shared.bus.wake_hart(hart) else {
+            return false;
+        };
+        if record.non_retentive {
+            let mtime = self.shared.bus.mtime();
+            let ram_size = self.ram_size;
+            let cpu = self.cpu_for(hart);
+            apply_start(
+                cpu,
+                hart,
+                record.resume_addr,
+                record.opaque,
+                mtime,
+                ram_size,
+            );
+        }
+        true
+    }
+
     /// Arm a snapshot checkpoint: when the sequential run's total
     /// retired-instruction count reaches `at`, the run saves a
     /// snapshot to `path` and stops with
@@ -1433,8 +1628,10 @@ impl SystemEmulator {
                 .map(|s| match s {
                     HartState::Started => 1,
                     HartState::Stopped => 0,
+                    HartState::Suspended => 2,
                 })
                 .collect(),
+            power: bus.power_snapshot(),
             pending_starts,
             reservations: bus.reservation_state(),
             msip_bits,
@@ -1575,15 +1772,16 @@ impl SystemEmulator {
         let states: Vec<HartState> = snap
             .hart_states
             .iter()
-            .map(|&v| {
-                if v == 1 {
-                    HartState::Started
-                } else {
-                    HartState::Stopped
-                }
+            .map(|&v| match v {
+                1 => HartState::Started,
+                2 => HartState::Suspended,
+                _ => HartState::Stopped,
             })
             .collect();
         bus.restore_hsm(&states, &snap.pending_starts);
+        // Power state (format v8+; older snapshots decode with
+        // an empty record): a sleeping guest restores sleeping.
+        bus.restore_power(&snap.power);
         bus.restore_reservations(&snap.reservations);
         bus.clint().restore_state(snap.msip_bits, &snap.mtimecmp);
         bus.set_plic_generation(snap.plic_generation);
@@ -1607,6 +1805,14 @@ impl SystemEmulator {
             d.fb.pixels = snap.fb_pixels.clone();
             for (slot, saved) in d.virtio.iter_mut().zip(snap.virtio.iter()) {
                 restore_virtio_slot(slot, saved);
+            }
+            // Slots the snapshot predates (an older format with
+            // fewer slots — e.g. no console before v8) reset to
+            // a fresh device: restoring into a reused emulator
+            // must not leave the previous guest's device state
+            // (typed console input, sound stream) behind.
+            for slot in d.virtio.iter_mut().skip(snap.virtio.len()) {
+                *slot = crate::virtio::VirtioMmio::new(slot.kind);
             }
         });
         // PCI restore is a separate step so a device-count or
@@ -1763,7 +1969,9 @@ impl SystemEmulator {
     /// an `Arc` clone + drop per retired instruction is measurable
     /// there (it was ~a third of the sequential path's time).
     fn step_hart_with_bus(&mut self, hart: usize, bus: &SharedBus) -> StepOutcome {
-        if self.hart_state(hart) == HartState::Stopped {
+        if self.hart_state(hart) != HartState::Started {
+            // Stopped harts never step; HSM-suspended harts park
+            // until the runner's wake check resumes them.
             return StepOutcome::Waiting;
         }
         if bus.has_pending_start(hart) {
@@ -1839,6 +2047,19 @@ impl SystemEmulator {
             let mut all_waiting = true;
             for hart in 0..harts {
                 if self.hart_state(hart) == HartState::Stopped {
+                    continue;
+                }
+                if self.hart_state(hart) == HartState::Suspended {
+                    // HSM-suspended: park until a wake interrupt
+                    // (the pump refreshed mip). Counts as a
+                    // waiting round like WFI, so the all-waiting
+                    // advance moves time toward a timer wake and
+                    // the step budget still bounds the run.
+                    if self.try_wake_hart(hart) {
+                        all_waiting = false;
+                    } else {
+                        steps += 1;
+                    }
                     continue;
                 }
                 if opts.trace {
@@ -2008,7 +2229,14 @@ impl SystemEmulator {
                 // call that would start another one, so the run
                 // ends (as MaxSteps, like the sequential runner
                 // spinning to its budget with every hart stopped).
-                if !(0..harts).any(|h| shared.bus.hart_state(h) == HartState::Started) {
+                // An HSM-suspended hart still counts as alive: a
+                // wake interrupt can resume it.
+                if !(0..harts).any(|h| {
+                    matches!(
+                        shared.bus.hart_state(h),
+                        HartState::Started | HartState::Suspended
+                    )
+                }) {
                     shared.stop.store(true, Ordering::Relaxed);
                     break;
                 }
@@ -2336,6 +2564,12 @@ impl SystemEmulator {
     /// outcome handling, all-waiting time advance). Returns
     /// (`Some(outcome)`, retired) when the run ended.
     pub fn gdb_step_round(&mut self) -> (Option<SystemOutcome>, u64) {
+        // A system-suspended guest cannot be stepped: report
+        // the suspend so the stub session ends honestly
+        // instead of spinning on a parked machine.
+        if self.is_system_suspended() {
+            return (Some(SystemOutcome::Suspended), 0);
+        }
         self.apply_hart_start_requests();
         self.pump();
         let harts = self.hart_count();
@@ -2345,6 +2579,12 @@ impl SystemEmulator {
         let mut retired_total = 0u64;
         for hart in 0..harts {
             if self.hart_state(hart) == HartState::Stopped {
+                continue;
+            }
+            if self.hart_state(hart) == HartState::Suspended {
+                if self.try_wake_hart(hart) {
+                    all_waiting = false;
+                }
                 continue;
             }
             let wfi = self.cpu_for(hart).wfi;
@@ -2382,7 +2622,10 @@ impl SystemEmulator {
     /// restored afterwards. Returns (`Some(outcome)`, retired)
     /// when the run ended.
     pub fn gdb_step_single(&mut self, hart: usize, blocks: bool) -> (Option<SystemOutcome>, u64) {
-        if hart >= self.hart_count() || self.hart_state(hart) == HartState::Stopped {
+        if self.is_system_suspended() {
+            return (Some(SystemOutcome::Suspended), 0);
+        }
+        if hart >= self.hart_count() || self.hart_state(hart) != HartState::Started {
             return (None, 0);
         }
         self.apply_hart_start_requests();
@@ -2539,6 +2782,282 @@ mod tests {
             emu.uart_output(),
             b"hello from rv64emu\r\nsbi: hello\r\ndbcn: hello\r\n"
         );
+    }
+
+    // -- GUI stage 7 power guests (hand-assembled, S-mode) ----
+    //
+    // Tiny encoders for the synthetic power guests below.
+    // Registers: t0=5, t1=6, t2=7, a0=10, a1=11, a2=12,
+    // a6=16, a7=17.
+    fn enc_addi(rd: u32, rs1: u32, imm: i32) -> u32 {
+        ((imm as u32 & 0xfff) << 20) | (rs1 << 15) | (rd << 7) | 0x13
+    }
+    fn enc_lui(rd: u32, imm20: u32) -> u32 {
+        (imm20 << 12) | (rd << 7) | 0x37
+    }
+    fn enc_auipc(rd: u32, imm20: u32) -> u32 {
+        (imm20 << 12) | (rd << 7) | 0x17
+    }
+    fn enc_add(rd: u32, rs1: u32, rs2: u32) -> u32 {
+        (rs2 << 20) | (rs1 << 15) | (rd << 7) | 0x33
+    }
+    fn enc_csrr(rd: u32, csr: u32) -> u32 {
+        (csr << 20) | (2 << 12) | (rd << 7) | 0x73
+    }
+    fn enc_csrw(csr: u32, rs1: u32) -> u32 {
+        (csr << 20) | (rs1 << 15) | (1 << 12) | 0x73
+    }
+    fn enc_sd(rs2: u32, rs1: u32, imm: i32) -> u32 {
+        let imm = imm as u32;
+        ((imm >> 5) << 25) | (rs2 << 20) | (rs1 << 15) | (3 << 12) | ((imm & 0x1f) << 7) | 0x23
+    }
+    fn enc_sb(rs2: u32, rs1: u32, imm: i32) -> u32 {
+        let imm = imm as u32;
+        ((imm >> 5) << 25) | (rs2 << 20) | (rs1 << 15) | ((imm & 0x1f) << 7) | 0x23
+    }
+    fn enc_bne(rs1: u32, rs2: u32, imm: i32) -> u32 {
+        let imm = imm as u32;
+        (((imm >> 12) & 1) << 31)
+            | (((imm >> 5) & 0x3f) << 25)
+            | (rs2 << 20)
+            | (rs1 << 15)
+            | (1 << 12)
+            | (((imm >> 1) & 0xf) << 8)
+            | (((imm >> 11) & 1) << 7)
+            | 0x63
+    }
+    fn put32(buf: &mut [u8], off: usize, w: u32) {
+        buf[off..off + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    /// Halt sequence at `off`: a0 = 0xdead, a1 = code, ebreak.
+    fn put_halt(buf: &mut [u8], off: usize, code: i32) {
+        put32(buf, off, enc_lui(10, 0xe));
+        put32(buf, off + 4, enc_addi(10, 10, -0x153));
+        put32(buf, off + 8, enc_addi(11, 0, code));
+        put32(buf, off + 12, 0x0010_0073); // ebreak
+    }
+    /// Write one byte to the UART at `off`.
+    fn put_uart(buf: &mut [u8], off: usize, byte: u8) {
+        put32(buf, off, enc_lui(5, 0x10000)); // t0 = UART
+        put32(buf, off + 4, enc_addi(6, 0, byte as i32));
+        put32(buf, off + 8, enc_sb(6, 5, 0));
+    }
+    /// Arm hart 0's mtimecmp `ticks` in the future at `off`
+    /// (7 instructions). CLINT mtimecmp hart 0 = 0x2004000.
+    fn put_arm_timer(buf: &mut [u8], off: usize, ticks: u32) {
+        put32(buf, off, enc_csrr(6, 0xc01)); // t1 = time
+        put32(buf, off + 4, enc_lui(7, ticks >> 12)); // t2 = ticks hi
+        put32(buf, off + 8, enc_addi(7, 7, (ticks & 0xfff) as i32));
+        put32(buf, off + 12, enc_add(6, 6, 7)); // t1 += t2
+        put32(buf, off + 16, enc_lui(5, 0x2004)); // t0 = mtimecmp
+        put32(buf, off + 20, enc_sd(6, 5, 0));
+    }
+    /// Load a power guest at RAM_BASE in S-mode (the Linux
+    /// boot shape: risky is the firmware, ECALL-S is SBI).
+    fn power_guest(blob: &[u8]) -> SystemEmulator {
+        let mut emu = SystemEmulator::with_default_ram();
+        assert!(emu.load_binary(blob, RAM_BASE));
+        emu.cpu.pc = RAM_BASE;
+        emu.cpu.privilege = PrivilegeMode::Supervisor;
+        // Firmware handoff state, as load_linux_kernel leaves
+        // it: S-level interrupts delegated to S-mode and the
+        // PMP grant in place.
+        emu.cpu.csrs.apply_handoff_delegation();
+        emu.cpu.csrs.apply_firmware_pmp();
+        emu
+    }
+    /// SBI SUSP guest: arm the timer, suspend-to-RAM with
+    /// resume at +0x100 and opaque 0x77; the resume entry
+    /// checks a0 = hartid / a1 = opaque, writes 'W', halts 0.
+    /// Falling through the ECALL (suspend returned) halts 9.
+    fn susp_guest(timer_ticks: u32) -> Vec<u8> {
+        let mut blob = vec![0u8; 0x200];
+        put_arm_timer(&mut blob, 0x00, timer_ticks);
+        // a7 = SUSP (0x53555350), a6 = 0, a0 = 0 (to RAM),
+        // a1 = resume (+0x100), a2 = 0x77.
+        put32(&mut blob, 0x18, enc_lui(17, 0x53555));
+        put32(&mut blob, 0x1c, enc_addi(17, 17, 0x350));
+        put32(&mut blob, 0x20, enc_addi(16, 0, 0));
+        put32(&mut blob, 0x24, enc_addi(10, 0, 0));
+        put32(&mut blob, 0x28, enc_auipc(11, 0));
+        put32(&mut blob, 0x2c, enc_addi(11, 11, 0x100 - 0x28));
+        put32(&mut blob, 0x30, enc_addi(12, 0, 0x77));
+        put32(&mut blob, 0x34, 0x0000_0073); // ecall
+        put_halt(&mut blob, 0x38, 9);
+        // Resume entry at +0x100.
+        put32(&mut blob, 0x100, enc_bne(10, 0, 0x28)); // a0 != 0 -> fail
+        put32(&mut blob, 0x104, enc_addi(5, 0, 0x77));
+        put32(&mut blob, 0x108, enc_bne(11, 5, 0x20)); // a1 != 0x77 -> fail
+        put_uart(&mut blob, 0x10c, b'W');
+        put_halt(&mut blob, 0x118, 0);
+        put_halt(&mut blob, 0x128, 3); // fail
+        blob
+    }
+
+    #[test]
+    fn susp_guest_sleeps_and_wakes_on_timer() {
+        let mut emu = power_guest(&susp_guest(50_000));
+        let result = emu.run(SystemRunOptions {
+            max_steps: 100_000,
+            trace: false,
+        });
+        assert_eq!(result.outcome, SystemOutcome::Suspended);
+        assert!(emu.is_system_suspended());
+        assert!(emu.uart_output().is_empty());
+        // Deadline not reached: still asleep.
+        assert_eq!(emu.poll_wake(), None);
+        // Time passes while asleep; the timer wake fires.
+        emu.advance_time(60_000);
+        assert_eq!(emu.poll_wake(), Some(WakeSource::Timer));
+        assert!(!emu.is_system_suspended());
+        let result = emu.run(SystemRunOptions {
+            max_steps: 100_000,
+            trace: false,
+        });
+        assert_eq!(result.outcome, SystemOutcome::Halted(0));
+        assert_eq!(emu.uart_output(), b"W");
+    }
+
+    #[test]
+    fn susp_guest_wakes_on_uart_input() {
+        // Timer effectively never: only the typing wakes it.
+        let mut emu = power_guest(&susp_guest(0x9890_0000));
+        let result = emu.run(SystemRunOptions {
+            max_steps: 100_000,
+            trace: false,
+        });
+        assert_eq!(result.outcome, SystemOutcome::Suspended);
+        assert_eq!(emu.poll_wake(), None);
+        emu.push_input(b'x');
+        assert_eq!(emu.poll_wake(), Some(WakeSource::UartInput));
+        let result = emu.run(SystemRunOptions {
+            max_steps: 100_000,
+            trace: false,
+        });
+        assert_eq!(result.outcome, SystemOutcome::Halted(0));
+        assert_eq!(emu.uart_output(), b"W");
+    }
+
+    #[test]
+    fn srst_guest_powers_off_and_reboots() {
+        for (reset_type, want) in [
+            (0, SystemOutcome::PoweredOff),
+            (1, SystemOutcome::Reboot { cold: true }),
+            (2, SystemOutcome::Reboot { cold: false }),
+        ] {
+            let mut blob = vec![0u8; 0x100];
+            // a7 = SRST (0x53525354), a6 = 0, a0 = type, a1 = 0.
+            put32(&mut blob, 0x00, enc_lui(17, 0x53525));
+            put32(&mut blob, 0x04, enc_addi(17, 17, 0x354));
+            put32(&mut blob, 0x08, enc_addi(16, 0, 0));
+            put32(&mut blob, 0x0c, enc_addi(10, 0, reset_type));
+            put32(&mut blob, 0x10, enc_addi(11, 0, 0));
+            put32(&mut blob, 0x14, 0x0000_0073); // ecall
+            put_halt(&mut blob, 0x18, 9); // returned: failure
+            let mut emu = power_guest(&blob);
+            let result = emu.run(SystemRunOptions {
+                max_steps: 100_000,
+                trace: false,
+            });
+            assert_eq!(result.outcome, want, "reset_type {reset_type}");
+        }
+    }
+
+    #[test]
+    fn hsm_hart_suspend_retentive_wakes_on_timer() {
+        let mut blob = vec![0u8; 0x200];
+        // Enable STIE (sie bit 5) so the timer is a wake source.
+        put32(&mut blob, 0x00, enc_addi(5, 0, 0x20));
+        put32(&mut blob, 0x04, enc_csrw(0x104, 5)); // csrw sie, t0
+        put_arm_timer(&mut blob, 0x08, 50_000);
+        // a7 = HSM (0x48534d), a6 = 3, a0 = 0 (retentive).
+        put32(&mut blob, 0x20, enc_lui(17, 0x485));
+        put32(&mut blob, 0x24, enc_addi(17, 17, 0x34d));
+        put32(&mut blob, 0x28, enc_addi(16, 0, 3));
+        put32(&mut blob, 0x2c, enc_addi(10, 0, 0));
+        put32(&mut blob, 0x30, 0x0000_0073); // ecall (parks here)
+                                             // Resume past the ECALL with a0 = 0.
+        put32(&mut blob, 0x34, enc_bne(10, 0, 0x20));
+        put_uart(&mut blob, 0x38, b'H');
+        put_halt(&mut blob, 0x44, 0);
+        put_halt(&mut blob, 0x54, 3); // fail
+        let mut emu = power_guest(&blob);
+        let result = emu.run(SystemRunOptions {
+            max_steps: 1_000_000,
+            trace: false,
+        });
+        assert_eq!(result.outcome, SystemOutcome::Halted(0));
+        assert_eq!(emu.uart_output(), b"H");
+        assert_eq!(emu.hart_state(0), HartState::Started);
+    }
+
+    #[test]
+    fn hsm_hart_suspend_non_retentive_resumes_at_address() {
+        let mut blob = vec![0u8; 0x200];
+        put32(&mut blob, 0x00, enc_addi(5, 0, 0x20));
+        put32(&mut blob, 0x04, enc_csrw(0x104, 5)); // csrw sie, t0
+        put_arm_timer(&mut blob, 0x08, 50_000);
+        // a7 = HSM, a6 = 3, a0 = 1 (non-retentive),
+        // a1 = resume (+0x100), a2 = 0x55.
+        put32(&mut blob, 0x20, enc_lui(17, 0x485));
+        put32(&mut blob, 0x24, enc_addi(17, 17, 0x34d));
+        put32(&mut blob, 0x28, enc_addi(16, 0, 3));
+        put32(&mut blob, 0x2c, enc_addi(10, 0, 1));
+        put32(&mut blob, 0x30, enc_auipc(11, 0));
+        put32(&mut blob, 0x34, enc_addi(11, 11, 0x100 - 0x30));
+        put32(&mut blob, 0x38, enc_addi(12, 0, 0x55));
+        put32(&mut blob, 0x3c, 0x0000_0073); // ecall (parks here)
+        put_halt(&mut blob, 0x40, 9); // fell through: failure
+                                      // Resume entry: a0 = hartid, a1 = opaque.
+        put32(&mut blob, 0x100, enc_bne(10, 0, 0x28));
+        put32(&mut blob, 0x104, enc_addi(5, 0, 0x55));
+        put32(&mut blob, 0x108, enc_bne(11, 5, 0x20));
+        put_uart(&mut blob, 0x10c, b'N');
+        put_halt(&mut blob, 0x118, 0);
+        put_halt(&mut blob, 0x128, 3); // fail
+        let mut emu = power_guest(&blob);
+        let result = emu.run(SystemRunOptions {
+            max_steps: 1_000_000,
+            trace: false,
+        });
+        assert_eq!(result.outcome, SystemOutcome::Halted(0));
+        assert_eq!(emu.uart_output(), b"N");
+    }
+
+    #[test]
+    fn snapshot_of_sleeping_guest_restores_sleeping() {
+        let mut emu = power_guest(&susp_guest(0x9890_0000));
+        let result = emu.run(SystemRunOptions {
+            max_steps: 100_000,
+            trace: false,
+        });
+        assert_eq!(result.outcome, SystemOutcome::Suspended);
+        // Console input typed while asleep: queued in the
+        // device and recorded as the wake source. Both must
+        // survive the snapshot.
+        assert_eq!(emu.push_console_input(b"hi"), 2);
+        let bytes = emu.save_snapshot_bytes();
+        let decoded = crate::snapshot::decode(&bytes).expect("snapshot decodes");
+        assert_eq!(decoded.virtio.len(), 7);
+        let con = decoded.virtio[6]
+            .console
+            .as_ref()
+            .expect("console state saved");
+        assert_eq!(con.pending_rx, b"hi");
+        assert!(decoded.power.system.is_some());
+        // Restore into a fresh emulator: lands sleeping, the
+        // recorded console wake fires, the guest resumes.
+        let mut emu2 = SystemEmulator::with_default_ram();
+        emu2.restore_snapshot_bytes(&bytes, None)
+            .expect("snapshot restores");
+        assert!(emu2.is_system_suspended());
+        assert_eq!(emu2.poll_wake(), Some(WakeSource::ConsoleInput));
+        let result = emu2.run(SystemRunOptions {
+            max_steps: 100_000,
+            trace: false,
+        });
+        assert_eq!(result.outcome, SystemOutcome::Halted(0));
+        assert_eq!(emu2.uart_output(), b"W");
     }
 
     #[test]

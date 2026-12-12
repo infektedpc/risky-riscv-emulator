@@ -8,7 +8,8 @@
 //! (blk), virtio@10002000 (gpu), virtio@10003000 (input),
 //! virtio@10004000 (net, device 1, gateway backend by default),
 //! virtio@10005000 (rng, device 4), virtio@10006000 (snd,
-//! device 25, sink backend by default), clint@2000000,
+//! device 25, sink backend by default), virtio@10007000
+//! (console, device 3, single port), clint@2000000,
 //! plic@c000000 (96 sources), and pci@30000000 (ECAM host
 //! bridge, virtio-pci net dev 1 / PLIC IRQ 32 and virtio-pci
 //! blk dev 2 / PLIC IRQ 33, INTx only — no `msi-parent`, see
@@ -345,6 +346,17 @@ pub fn build_dtb_multi(
     b.prop_u32("interrupts", &[6]);
     b.prop_u32("interrupt-parent", &[2]);
     b.end_node();
+    // virtio console (device 3, GUI stage 7): single port, no
+    // SIZE/MULTIPORT/EMERG_WRITE features. Linux with
+    // CONFIG_VIRTIO_CONSOLE exposes it as hvc0; the chosen
+    // stdout-path stays the UART, so bootargs decide which
+    // console the guest actually uses.
+    b.begin_node("virtio@10007000");
+    b.prop_str("compatible", "virtio,mmio");
+    b.prop_u64("reg", &[0x1000_7000, 0x1000]);
+    b.prop_u32("interrupts", &[7]);
+    b.prop_u32("interrupt-parent", &[2]);
+    b.end_node();
     // clint: one (phandle, irq) pair per hart for MSI (3) and MTI (7).
     b.begin_node("clint@2000000");
     b.prop_str("compatible", "riscv,clint0");
@@ -568,12 +580,14 @@ mod tests {
         // entry in the list (see above).
         assert_eq!(count(&dtb, b"v\0zvl128b\0"), 1);
         assert_eq!(count(&dtb, b"\0h\0"), 0);
-        // virtio-net (slot 3), virtio-rng (slot 4) and
-        // virtio-snd (slot 5) nodes; no slot 6 exists.
+        // virtio-net (slot 3), virtio-rng (slot 4), virtio-snd
+        // (slot 5) and virtio-console (slot 6) nodes; no
+        // slot 7 exists.
         assert_eq!(count(&dtb, b"virtio@10004000\0"), 1);
         assert_eq!(count(&dtb, b"virtio@10005000\0"), 1);
         assert_eq!(count(&dtb, b"virtio@10006000\0"), 1);
-        assert_eq!(count(&dtb, b"virtio@10007000\0"), 0);
+        assert_eq!(count(&dtb, b"virtio@10007000\0"), 1);
+        assert_eq!(count(&dtb, b"virtio@10008000\0"), 0);
         // CBO block sizes are advertised (64 bytes).
         assert_eq!(count(&dtb, b"riscv,cbom-block-size\0"), 1);
         assert_eq!(count(&dtb, b"riscv,cboz-block-size\0"), 1);

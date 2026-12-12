@@ -32,6 +32,18 @@
 //! * The frame is a snapshot of the guest framebuffer (preferred:
 //!   virtio-gpu scanout when a scanout is active, else the
 //!   memory-mapped framebuffer), converted XRGB8888 -> RGBA.
+//! * Power (stage 7): a guest that powers itself off (SBI SRST
+//!   shutdown) lands powered-off but still loaded/inspectable;
+//!   a reboot request is reported to the shell, which reloads
+//!   the machine config fresh (this thread cannot reboot a
+//!   restored checkpoint — it has no boot image); a system
+//!   suspend (SBI SUSP) parks the thread in a sleeping loop
+//!   that advances guest time at the run pacing rate and polls
+//!   wake sources (timer, UART/console/input arrivals, the
+//!   shell's Wake command). Sleep/Power Off buttons send the
+//!   guest virtio-input KEY_SLEEP / KEY_POWER events — the
+//!   guest decides what they mean; nothing here kills a guest
+//!   and calls it graceful.
 
 use std::collections::HashSet;
 use std::net::TcpListener;
@@ -88,6 +100,7 @@ pub struct DeviceState {
     pub blk: bool,
     pub kbd: bool,
     pub snd: bool,
+    pub console: bool,
 }
 
 /// A snapshot of the guest CPU for the status line (step 2) and the
@@ -105,6 +118,11 @@ pub struct DeviceState {
 pub struct StatusSnapshot {
     pub loaded: bool,
     pub running: bool,
+    /// Guest system-suspended (SBI SUSP): parked, RAM kept.
+    pub sleeping: bool,
+    /// Guest powered itself off (SBI SRST shutdown): still
+    /// loaded and inspectable, Run boots fresh.
+    pub powered_off: bool,
     pub pc: u64,
     pub privilege: String,
     pub hart_instret: Vec<u64>,
@@ -120,6 +138,8 @@ impl StatusSnapshot {
         Self {
             loaded: false,
             running: false,
+            sleeping: false,
+            powered_off: false,
             pc: 0,
             privilege: "—".to_string(),
             hart_instret: Vec::new(),
@@ -232,9 +252,24 @@ pub enum Command {
     SetBudget(Option<u64>),
     /// Terminal input bytes. System mode: pushed to the UART.
     /// User mode: not wired (see module docs) — yields a Note.
+    /// Typing wakes a sleeping guest.
     InputBytes(Vec<u8>),
+    /// Stage 7: Console pane input bytes. System mode: pushed
+    /// to the virtio-console (hvc0). User mode has no console
+    /// device — yields a Note. Typing wakes a sleeping guest.
+    ConsoleInput(Vec<u8>),
     /// A virtio-input event (keyboard / touch). System mode only.
+    /// A click/keypress wakes a sleeping guest.
     InputEvent(InputEvent),
+    /// Stage 7: the Sleep / Power Off toolbar buttons. Sends
+    /// the guest a virtio-input power/sleep key press; the
+    /// guest decides what it means (logind suspends/powers
+    /// off, a guest with no handler ignores it). Never a
+    /// host-side kill dressed as graceful.
+    PowerKey(PowerKeyKind),
+    /// Stage 7: wake a sleeping guest (the Run/Pause toggle
+    /// reading Wake). A no-op note when not sleeping.
+    Wake,
     /// These two are protocol affordances exercised by the tests
     /// (and available to future UI buttons); the UI currently gets
     /// status/frames streamed, so it does not construct them.
@@ -308,6 +343,31 @@ pub enum Command {
     DetachGdb,
 }
 
+/// Which power key the toolbar sends (stage 7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerKeyKind {
+    /// evdev KEY_POWER (116): graceful shutdown request.
+    Power,
+    /// evdev KEY_SLEEP (142): suspend request.
+    Sleep,
+}
+
+impl PowerKeyKind {
+    pub fn key_code(self) -> u16 {
+        match self {
+            PowerKeyKind::Power => 116,
+            PowerKeyKind::Sleep => 142,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PowerKeyKind::Power => "power",
+            PowerKeyKind::Sleep => "sleep",
+        }
+    }
+}
+
 /// Stage 5: what a checkpoint save captured, for the shell's
 /// index record.
 #[derive(Debug, Clone)]
@@ -321,6 +381,9 @@ pub struct CheckpointSaveInfo {
     pub mode: CheckpointMode,
     /// The guest was running and has been resumed.
     pub resumed: bool,
+    /// The guest was sleeping and stays sleeping (stage 7:
+    /// checkpoints of a sleeping guest restore sleeping).
+    pub sleeping: bool,
 }
 
 /// Stage 5: what a checkpoint restore landed, for the shell.
@@ -336,6 +399,12 @@ pub struct CheckpointRestoreInfo {
     /// the guest as of the checkpoint, not the abandoned
     /// timeline.
     pub uart_output: Vec<u8>,
+    /// Restored virtio-console output history, likewise for
+    /// the Console pane (stage 7).
+    pub console_output: Vec<u8>,
+    /// The checkpoint was taken sleeping: the restore lands
+    /// sleeping, not paused (stage 7).
+    pub sleeping: bool,
 }
 
 /// Events from the emulator thread to the UI thread.
@@ -349,6 +418,8 @@ pub enum Event {
     Status(Box<StatusSnapshot>),
     /// New guest output bytes (user stdout/stderr, system UART).
     Output(Vec<u8>),
+    /// Stage 7: new guest virtio-console output bytes.
+    ConsoleOutput(Vec<u8>),
     Frame(Frame),
     /// A load or command failed; the previous state is kept.
     Error(String),
@@ -359,6 +430,23 @@ pub enum Event {
     Finished {
         code: Option<i64>,
         reason: String,
+    },
+    /// Stage 7: the guest powered itself off (SBI SRST
+    /// shutdown). Still loaded/inspectable; Run boots fresh.
+    PoweredOff,
+    /// Stage 7: the guest asked to reboot (SBI SRST). The
+    /// shell reloads the machine config fresh and re-runs if
+    /// it was running — this thread holds no boot image for
+    /// a restored checkpoint, so it never fakes the reboot.
+    Rebooted {
+        cold: bool,
+        was_running: bool,
+    },
+    /// Stage 7: the guest suspended to RAM (SBI SUSP).
+    Sleeping,
+    /// Stage 7: the sleeping guest woke; execution resumed.
+    Woke {
+        source: String,
     },
     /// Reply to `Command::Stop`: the guest is halted and unloaded.
     /// The UI clears its terminal / frame / loaded state when it
@@ -463,9 +551,22 @@ impl LoadSpec {
     }
 }
 
+// One Loaded exists at a time on the emulator thread; boxing
+// the system variant would churn every match for no gain.
+#[allow(clippy::large_enum_variant)]
 enum Loaded {
     User(UserEmulator),
     System(SystemEmulator),
+}
+
+/// How one run chunk ended (stage 7 adds the power outcomes
+/// beside the old finished/still-running pair).
+enum ChunkOutcome {
+    Running,
+    Finished(Option<i64>, String),
+    PoweredOff,
+    Reboot { cold: bool },
+    Suspended,
 }
 
 impl Loaded {
@@ -477,11 +578,13 @@ impl Loaded {
         }
     }
 
-    fn status(&mut self, running: bool) -> StatusSnapshot {
+    fn status(&mut self, running: bool, sleeping: bool, powered_off: bool) -> StatusSnapshot {
         match self {
             Loaded::User(e) => StatusSnapshot {
                 loaded: true,
                 running,
+                sleeping: false,
+                powered_off: false,
                 pc: e.cpu.pc,
                 privilege: format!("{:?}", e.cpu.privilege),
                 hart_instret: vec![e.cpu.instret],
@@ -494,6 +597,8 @@ impl Loaded {
             Loaded::System(e) => StatusSnapshot {
                 loaded: true,
                 running,
+                sleeping,
+                powered_off,
                 pc: e.cpu.pc,
                 privilege: format!("{:?}", e.cpu.privilege),
                 hart_instret: std::iter::once(e.cpu.instret)
@@ -508,9 +613,8 @@ impl Loaded {
         }
     }
 
-    /// Run at most `max_steps` instructions. Returns
-    /// `Some((code, reason))` when the guest finished, else `None`.
-    fn run_chunk(&mut self, max_steps: u64) -> Option<(Option<i64>, String)> {
+    /// Run at most `max_steps` instructions.
+    fn run_chunk(&mut self, max_steps: u64) -> ChunkOutcome {
         match self {
             Loaded::User(e) => {
                 let r = e.run(RunOptions {
@@ -519,13 +623,14 @@ impl Loaded {
                 });
                 match r.outcome {
                     RunOutcome::Exited(code) => {
-                        Some((Some(code as i64), format!("exited ({code})")))
+                        ChunkOutcome::Finished(Some(code as i64), format!("exited ({code})"))
                     }
-                    RunOutcome::Trapped(t) => {
-                        Some((None, format!("trapped: {:?} at {:#x}", t.kind, t.tval)))
-                    }
-                    RunOutcome::Ebreak => Some((None, "ebreak".to_string())),
-                    RunOutcome::MaxSteps => None,
+                    RunOutcome::Trapped(t) => ChunkOutcome::Finished(
+                        None,
+                        format!("trapped: {:?} at {:#x}", t.kind, t.tval),
+                    ),
+                    RunOutcome::Ebreak => ChunkOutcome::Finished(None, "ebreak".to_string()),
+                    RunOutcome::MaxSteps => ChunkOutcome::Running,
                 }
             }
             Loaded::System(e) => {
@@ -534,15 +639,22 @@ impl Loaded {
                     trace: false,
                 });
                 match r.outcome {
-                    SystemOutcome::Halted(code) => Some((Some(code), format!("halted ({code})"))),
-                    SystemOutcome::Failed(msg) => Some((None, format!("failed: {msg}"))),
-                    SystemOutcome::MaxSteps => None,
+                    SystemOutcome::Halted(code) => {
+                        ChunkOutcome::Finished(Some(code), format!("halted ({code})"))
+                    }
+                    SystemOutcome::Failed(msg) => {
+                        ChunkOutcome::Finished(None, format!("failed: {msg}"))
+                    }
+                    SystemOutcome::PoweredOff => ChunkOutcome::PoweredOff,
+                    SystemOutcome::Reboot { cold } => ChunkOutcome::Reboot { cold },
+                    SystemOutcome::Suspended => ChunkOutcome::Suspended,
+                    SystemOutcome::MaxSteps => ChunkOutcome::Running,
                     // The GUI never arms a snapshot checkpoint, so
                     // this cannot happen; treat it as still running.
-                    SystemOutcome::Snapshotted => None,
+                    SystemOutcome::Snapshotted => ChunkOutcome::Running,
                     // The GUI never arms a tohost watchpoint either;
                     // treat it the same way.
-                    SystemOutcome::Tohost(_) => None,
+                    SystemOutcome::Tohost(_) => ChunkOutcome::Running,
                 }
             }
         }
@@ -601,7 +713,7 @@ impl Loaded {
 }
 
 /// Attached-device state read from the bus (see [`DeviceState`]).
-/// Slots: 0 blk, 1 gpu, 2 input, 3 net, 4 rng, 5 snd.
+/// Slots: 0 blk, 1 gpu, 2 input, 3 net, 4 rng, 5 snd, 6 console.
 fn device_state(emu: &mut SystemEmulator) -> DeviceState {
     emu.cpu.bus.inner().with_devices(|d| DeviceState {
         uart: true,
@@ -614,6 +726,7 @@ fn device_state(emu: &mut SystemEmulator) -> DeviceState {
             .is_some_and(|b| b.capacity_sectors > 0),
         kbd: d.virtio.get(2).is_some_and(|v| v.input.is_some()),
         snd: d.virtio.get(5).is_some_and(|v| v.snd.is_some()),
+        console: d.virtio.get(6).is_some_and(|v| v.console.is_some()),
     })
 }
 
@@ -669,6 +782,11 @@ struct ThreadState {
     loaded: Option<Loaded>,
     last_load: Option<LoadSpec>,
     running: bool,
+    /// Stage 7: guest system-suspended; the thread loop
+    /// advances guest time and polls wake sources.
+    sleeping: bool,
+    /// Stage 7: guest powered itself off; still loaded.
+    powered_off: bool,
     speed: u64,
     parallel: bool,
     budget: Option<u64>,
@@ -694,6 +812,8 @@ impl ThreadState {
             loaded: None,
             last_load: None,
             running: false,
+            sleeping: false,
+            powered_off: false,
             speed: 1_000_000,
             parallel: false,
             budget: None,
@@ -711,7 +831,7 @@ impl ThreadState {
 
     fn send_status(&mut self, tx: &Sender<Event>) {
         let snap = match &mut self.loaded {
-            Some(e) => e.status(self.running),
+            Some(e) => e.status(self.running, self.sleeping, self.powered_off),
             None => StatusSnapshot::unloaded(),
         };
         let _ = tx.send(Event::Status(Box::new(snap)));
@@ -722,6 +842,94 @@ impl ThreadState {
             let fresh = e.drain_output(&mut self.out_cursor, &mut self.err_cursor);
             if !fresh.is_empty() {
                 let _ = tx.send(Event::Output(fresh));
+            }
+            if let Loaded::System(emu) = e {
+                let console = emu.drain_console_output();
+                if !console.is_empty() {
+                    let _ = tx.send(Event::ConsoleOutput(console));
+                }
+            }
+        }
+    }
+
+    /// Stage 7: if the guest is sleeping and a wake source
+    /// has fired, resume it and tell the shell. Returns true
+    /// when it woke. Called after input arrivals, on the
+    /// Wake command, and from the sleeping loop after
+    /// advancing guest time.
+    fn poll_wake_now(&mut self, tx: &Sender<Event>) -> bool {
+        if !self.sleeping {
+            return false;
+        }
+        let Some(Loaded::System(emu)) = &mut self.loaded else {
+            self.sleeping = false;
+            return false;
+        };
+        match emu.poll_wake() {
+            Some(source) => {
+                self.sleeping = false;
+                self.running = true;
+                self.drain_output(tx);
+                self.send_status(tx);
+                self.maybe_frame(tx, true);
+                let _ = tx.send(Event::Woke {
+                    source: source.label().to_string(),
+                });
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Stage 7: land a power outcome from any run path
+    /// (bulk, debug-armed, single-step, GDB). `was_running`
+    /// is the execution state the chunk started in, for the
+    /// reboot report. Returns true when the guest is no
+    /// longer executing normally.
+    fn land_chunk_outcome(
+        &mut self,
+        outcome: ChunkOutcome,
+        was_running: bool,
+        tx: &Sender<Event>,
+    ) -> bool {
+        match outcome {
+            ChunkOutcome::Running => false,
+            ChunkOutcome::Finished(code, reason) => {
+                self.finish(code, reason, tx);
+                true
+            }
+            ChunkOutcome::PoweredOff => {
+                self.running = false;
+                self.sleeping = false;
+                self.powered_off = true;
+                self.run_until = None;
+                self.drain_output(tx);
+                self.send_status(tx);
+                self.maybe_frame(tx, true);
+                let _ = tx.send(Event::PoweredOff);
+                true
+            }
+            ChunkOutcome::Suspended => {
+                self.running = false;
+                self.sleeping = true;
+                self.powered_off = false;
+                self.run_until = None;
+                self.drain_output(tx);
+                self.send_status(tx);
+                self.maybe_frame(tx, true);
+                let _ = tx.send(Event::Sleeping);
+                true
+            }
+            ChunkOutcome::Reboot { cold } => {
+                self.running = false;
+                self.sleeping = false;
+                self.powered_off = true;
+                self.run_until = None;
+                self.drain_output(tx);
+                self.send_status(tx);
+                self.maybe_frame(tx, true);
+                let _ = tx.send(Event::Rebooted { cold, was_running });
+                true
             }
         }
     }
@@ -812,6 +1020,8 @@ impl ThreadState {
             disk_capacity_sectors,
             steps_at_save: info.steps_at_save,
             uart_output: emu.uart_output(),
+            console_output: emu.console_output(),
+            sleeping: emu.is_system_suspended(),
         };
         Ok((Loaded::System(emu), restore))
     }
@@ -870,6 +1080,7 @@ impl ThreadState {
                 steps_at_save,
                 mode,
                 resumed: was_running,
+                sleeping: self.sleeping,
             })
         })();
         self.running = was_running && self.loaded.is_some();
@@ -926,6 +1137,10 @@ impl ThreadState {
                     mode,
                 });
                 self.running = false;
+                // A checkpoint taken sleeping restores
+                // sleeping (stage 7), never silently awake.
+                self.sleeping = info.sleeping;
+                self.powered_off = false;
                 self.run_until = None;
                 // The shell replaces the Serial pane with the
                 // restored UART history; the drain cursor starts
@@ -950,6 +1165,7 @@ impl ThreadState {
 
     fn do_load(&mut self, spec: LoadSpec, tx: &Sender<Event>) {
         let mode = spec.mode();
+        let mut checkpoint_info: Option<CheckpointRestoreInfo> = None;
         let loaded = match &spec {
             LoadSpec::User { bytes, argv } => {
                 let mut emu = UserEmulator::new();
@@ -999,7 +1215,10 @@ impl ThreadState {
                 settings,
                 mode,
             } => match self.build_checkpoint(path, disk, disk_path, settings, *mode) {
-                Ok((loaded, _info)) => Some(loaded),
+                Ok((loaded, info)) => {
+                    checkpoint_info = Some(info);
+                    Some(loaded)
+                }
                 Err(e) => {
                     let _ = tx.send(Event::Error(e));
                     None
@@ -1011,6 +1230,8 @@ impl ThreadState {
             self.loaded = Some(loaded);
             self.last_load = Some(spec);
             self.running = false;
+            self.sleeping = checkpoint_info.as_ref().is_some_and(|info| info.sleeping);
+            self.powered_off = false;
             self.run_until = None;
             self.out_cursor = 0;
             self.err_cursor = 0;
@@ -1018,6 +1239,21 @@ impl ThreadState {
             // addresses are how you debug a reboot.
             self.install_watchpoints();
             let _ = tx.send(Event::Loaded { mode, entry });
+            if let Some(info) = checkpoint_info {
+                // A checkpoint load shows the restored UART /
+                // console history (the shell cleared both
+                // panes on Loaded) and drains past it.
+                self.out_cursor = info.uart_output.len();
+                if !info.uart_output.is_empty() {
+                    let _ = tx.send(Event::Output(info.uart_output));
+                }
+                if !info.console_output.is_empty() {
+                    let _ = tx.send(Event::ConsoleOutput(info.console_output));
+                }
+                if info.sleeping {
+                    let _ = tx.send(Event::Sleeping);
+                }
+            }
             self.send_status(tx);
             self.maybe_frame(tx, true);
         }
@@ -1051,6 +1287,7 @@ impl ThreadState {
     /// The guest finished: shared tail of every run path.
     fn finish(&mut self, code: Option<i64>, reason: String, tx: &Sender<Event>) {
         self.running = false;
+        self.sleeping = false;
         self.run_until = None;
         self.drain_output(tx);
         self.send_status(tx);
@@ -1086,22 +1323,19 @@ impl ThreadState {
         if self.debug_armed() && matches!(self.loaded, Some(Loaded::System(_))) {
             return self.debug_run_chunk(max_steps, tx);
         }
+        let was_running = self.running;
         let Some(loaded) = &mut self.loaded else {
             return false;
         };
-        let finished = loaded.run_chunk(max_steps);
-        match finished {
-            Some((code, reason)) => {
-                self.finish(code, reason, tx);
-                true
-            }
-            None => {
-                self.drain_output(tx);
-                self.send_status(tx);
-                self.maybe_frame(tx, false);
-                self.budget_pause(tx);
-                false
-            }
+        let outcome = loaded.run_chunk(max_steps);
+        if self.land_chunk_outcome(outcome, was_running, tx) {
+            true
+        } else {
+            self.drain_output(tx);
+            self.send_status(tx);
+            self.maybe_frame(tx, false);
+            self.budget_pause(tx);
+            false
         }
     }
 
@@ -1138,12 +1372,20 @@ impl ThreadState {
             // chunk forever (time still advances per round).
             retired_total += retired.max(1);
             if let Some(outcome) = outcome {
-                let (code, reason) = match outcome {
-                    SystemOutcome::Halted(code) => (Some(code), format!("halted ({code})")),
-                    SystemOutcome::Failed(msg) => (None, format!("failed: {msg}")),
-                    _ => (None, "finished".to_string()),
+                let chunk = match outcome {
+                    SystemOutcome::Halted(code) => {
+                        ChunkOutcome::Finished(Some(code), format!("halted ({code})"))
+                    }
+                    SystemOutcome::Failed(msg) => {
+                        ChunkOutcome::Finished(None, format!("failed: {msg}"))
+                    }
+                    SystemOutcome::PoweredOff => ChunkOutcome::PoweredOff,
+                    SystemOutcome::Reboot { cold } => ChunkOutcome::Reboot { cold },
+                    SystemOutcome::Suspended => ChunkOutcome::Suspended,
+                    _ => ChunkOutcome::Finished(None, "finished".to_string()),
                 };
-                self.finish(code, reason, tx);
+                let was_running = self.running;
+                self.land_chunk_outcome(chunk, was_running, tx);
                 return true;
             }
             if let Some((hart, hit)) = emu.gdb_watch_hit() {
@@ -1560,6 +1802,11 @@ impl ThreadState {
                 }
                 SystemOutcome::Failed(msg) => format!("GDB session ended: {msg}"),
                 SystemOutcome::Halted(code) => format!("guest halted ({code}) under GDB"),
+                SystemOutcome::PoweredOff => "guest powered itself off under GDB".to_string(),
+                SystemOutcome::Suspended => {
+                    "guest suspended to RAM under GDB — Wake to resume".to_string()
+                }
+                SystemOutcome::Reboot { .. } => "guest requested a reboot under GDB".to_string(),
                 _ => "GDB session ended".to_string(),
             }
         };
@@ -1569,6 +1816,15 @@ impl ThreadState {
             }
             SystemOutcome::Failed(msg) if !host_detached && msg.contains("killed") => {
                 self.finish(None, format!("failed: {msg}"), tx);
+            }
+            SystemOutcome::PoweredOff => {
+                self.land_chunk_outcome(ChunkOutcome::PoweredOff, false, tx);
+            }
+            SystemOutcome::Suspended => {
+                self.land_chunk_outcome(ChunkOutcome::Suspended, false, tx);
+            }
+            SystemOutcome::Reboot { cold } => {
+                self.land_chunk_outcome(ChunkOutcome::Reboot { cold }, false, tx);
             }
             _ => {
                 self.drain_output(tx);
@@ -1642,6 +1898,16 @@ impl ThreadState {
                     let _ = tx.send(Event::Error(
                         "GDB stub is listening — detach it before running from the GUI".into(),
                     ));
+                } else if self.sleeping {
+                    // Run while sleeping is Wake.
+                    if let Some(Loaded::System(emu)) = &mut self.loaded {
+                        emu.request_wake();
+                    }
+                    self.poll_wake_now(tx);
+                } else if self.powered_off {
+                    let _ = tx.send(Event::Error(
+                        "guest powered itself off — boot it fresh to run again".into(),
+                    ));
                 } else if self.loaded.is_some() {
                     self.running = true;
                     self.send_status(tx);
@@ -1650,11 +1916,25 @@ impl ThreadState {
                 }
             }
             Command::Pause => {
+                if self.sleeping {
+                    let _ = tx.send(Event::Note(
+                        "guest is sleeping (suspended to RAM), not paused — Wake resumes it"
+                            .to_string(),
+                    ));
+                }
                 self.running = false;
                 self.send_status(tx);
             }
             Command::Step => {
-                if self.loaded.is_some() {
+                if self.sleeping {
+                    let _ = tx.send(Event::Error(
+                        "guest is sleeping — Wake it before stepping".into(),
+                    ));
+                } else if self.powered_off {
+                    let _ = tx.send(Event::Error(
+                        "guest powered itself off — boot it fresh to step".into(),
+                    ));
+                } else if self.loaded.is_some() {
                     self.running = false;
                     self.run_some(1, tx);
                 } else {
@@ -1677,6 +1957,8 @@ impl ThreadState {
                 // Always replies, even with nothing loaded, so a
                 // second Stop is a safe no-op.
                 self.running = false;
+                self.sleeping = false;
+                self.powered_off = false;
                 self.loaded = None;
                 self.last_load = None;
                 self.run_until = None;
@@ -1739,6 +2021,7 @@ impl ThreadState {
                     for b in bytes {
                         e.push_input(b);
                     }
+                    self.poll_wake_now(tx);
                 }
                 Some(Loaded::User(_)) => {
                     let _ = tx.send(Event::Note(
@@ -1751,9 +2034,75 @@ impl ThreadState {
                     let _ = tx.send(Event::Error("nothing loaded — input dropped".into()));
                 }
             },
+            Command::ConsoleInput(bytes) => match &mut self.loaded {
+                Some(Loaded::System(e)) => {
+                    let accepted = e.push_console_input(&bytes);
+                    if accepted < bytes.len() {
+                        let _ = tx.send(Event::Note(format!(
+                            "console input queue full — {} of {} bytes accepted",
+                            accepted,
+                            bytes.len()
+                        )));
+                    }
+                    self.poll_wake_now(tx);
+                }
+                Some(Loaded::User(_)) => {
+                    let _ = tx.send(Event::Note(
+                        "virtio-console only exists in system mode — input dropped".to_string(),
+                    ));
+                }
+                None => {
+                    let _ = tx.send(Event::Error("nothing loaded — input dropped".into()));
+                }
+            },
+            Command::PowerKey(kind) => match &mut self.loaded {
+                Some(Loaded::System(e)) => {
+                    if self.powered_off {
+                        let _ = tx.send(Event::Note(
+                            "guest is powered off — Run boots it fresh".to_string(),
+                        ));
+                    } else {
+                        for ev in [
+                            InputEvent::key(kind.key_code(), true),
+                            InputEvent::key(kind.key_code(), false),
+                            InputEvent::syn(),
+                        ] {
+                            e.cpu.bus.inner().push_input_event(ev);
+                        }
+                        let _ = tx.send(Event::Note(format!(
+                            "{} key sent to the guest (virtio-input) — the guest decides                              what it means; Stop is the plug-pull if it ignores it",
+                            kind.label()
+                        )));
+                        self.poll_wake_now(tx);
+                    }
+                }
+                Some(Loaded::User(_)) => {
+                    let _ = tx.send(Event::Note(
+                        "power keys need a system-mode guest — request dropped".to_string(),
+                    ));
+                }
+                None => {
+                    let _ = tx.send(Event::Error(
+                        "nothing loaded — power request dropped".into(),
+                    ));
+                }
+            },
+            Command::Wake => {
+                if self.sleeping {
+                    if let Some(Loaded::System(emu)) = &mut self.loaded {
+                        emu.request_wake();
+                    }
+                    self.poll_wake_now(tx);
+                } else {
+                    let _ = tx.send(Event::Note(
+                        "guest is not sleeping — nothing to wake".to_string(),
+                    ));
+                }
+            }
             Command::InputEvent(ev) => match &mut self.loaded {
                 Some(Loaded::System(e)) => {
                     e.cpu.bus.inner().push_input_event(ev);
+                    self.poll_wake_now(tx);
                 }
                 Some(Loaded::User(_)) => {
                     let _ = tx.send(Event::Note(
@@ -1776,7 +2125,15 @@ impl ThreadState {
             }
             Command::DebugRunUntil(addr) => match &self.loaded {
                 Some(Loaded::System(_)) => {
-                    if self.gdb_listener.is_some() {
+                    if self.sleeping {
+                        let _ = tx.send(Event::Error(
+                            "guest is sleeping — Wake it before running".into(),
+                        ));
+                    } else if self.powered_off {
+                        let _ = tx.send(Event::Error(
+                            "guest powered itself off — boot it fresh to run".into(),
+                        ));
+                    } else if self.gdb_listener.is_some() {
                         let _ = tx.send(Event::Error(
                             "GDB stub is listening — detach it before running from the GUI".into(),
                         ));
@@ -1798,7 +2155,15 @@ impl ThreadState {
             },
             Command::DebugStep { hart } => match &mut self.loaded {
                 Some(Loaded::System(emu)) => {
-                    if self.gdb_listener.is_some() {
+                    if self.sleeping {
+                        let _ = tx.send(Event::Error(
+                            "guest is sleeping — Wake it before stepping".into(),
+                        ));
+                    } else if self.powered_off {
+                        let _ = tx.send(Event::Error(
+                            "guest powered itself off — boot it fresh to step".into(),
+                        ));
+                    } else if self.gdb_listener.is_some() {
                         let _ = tx.send(Event::Error(
                             "GDB stub is listening — detach it before stepping from the GUI".into(),
                         ));
@@ -1821,14 +2186,19 @@ impl ThreadState {
                             None
                         };
                         if let Some(outcome) = outcome {
-                            let (code, reason) = match outcome {
+                            let chunk = match outcome {
                                 SystemOutcome::Halted(code) => {
-                                    (Some(code), format!("halted ({code})"))
+                                    ChunkOutcome::Finished(Some(code), format!("halted ({code})"))
                                 }
-                                SystemOutcome::Failed(msg) => (None, format!("failed: {msg}")),
-                                _ => (None, "finished".to_string()),
+                                SystemOutcome::Failed(msg) => {
+                                    ChunkOutcome::Finished(None, format!("failed: {msg}"))
+                                }
+                                SystemOutcome::PoweredOff => ChunkOutcome::PoweredOff,
+                                SystemOutcome::Reboot { cold } => ChunkOutcome::Reboot { cold },
+                                SystemOutcome::Suspended => ChunkOutcome::Suspended,
+                                _ => ChunkOutcome::Finished(None, "finished".to_string()),
                             };
-                            self.finish(code, reason, tx);
+                            self.land_chunk_outcome(chunk, false, tx);
                         } else {
                             self.drain_output(tx);
                             self.send_status(tx);
@@ -1955,6 +2325,32 @@ fn thread_main(cmd_rx: Receiver<Command>, evt_tx: Sender<Event>, gdb_detach: Arc
                 if elapsed < Duration::from_millis(50) {
                     std::thread::sleep(Duration::from_millis(50) - elapsed);
                 }
+            }
+        } else if state.sleeping {
+            // Sleeping: poll commands, advance guest time at
+            // the run pacing rate so a timer wake deadline
+            // expires in step with the speed setting, and
+            // check wake sources (input arrivals also wake
+            // immediately in the command handlers).
+            match cmd_rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(cmd) => {
+                    if !state.handle(cmd, &evt_tx) {
+                        return;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+            if state.sleeping {
+                let ticks = if state.speed == 0 {
+                    1_000_000
+                } else {
+                    (state.speed / 20).max(1_000)
+                };
+                if let Some(Loaded::System(emu)) = &mut state.loaded {
+                    emu.advance_time(ticks);
+                }
+                state.poll_wake_now(&evt_tx);
             }
         } else if state.gdb_listener.is_some() {
             // Paused with the GDB stub listening: poll commands
@@ -2632,6 +3028,7 @@ mod tests {
                 blk: true,
                 kbd: true,
                 snd: true,
+                console: true,
             }
         );
         // Without a disk the blk indicator is off; the rest of
@@ -2645,7 +3042,7 @@ mod tests {
         };
         assert!(!s.devices.blk, "no disk = blk indicator off");
         assert!(s.devices.uart && s.devices.gpu && s.devices.net);
-        assert!(s.devices.kbd && s.devices.snd);
+        assert!(s.devices.kbd && s.devices.snd && s.devices.console);
     }
 
     #[test]
@@ -3367,6 +3764,319 @@ mod tests {
         let sel = snap.selected.expect("selected hart");
         assert_eq!(sel.pc, entry + 0x10, "guest never rewound");
         assert_eq!(sel.regs[11], 43, "guest state untouched");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Stage 7 synthetic power guest: M-mode setup drops to
+    /// S-mode (mideleg + PMP grant, like a firmware handoff),
+    /// then `s_body` runs in S-mode so its ECALLs reach the
+    /// SBI layer. `resume_body` is placed after the S body;
+    /// the suspend body points resume_addr at it.
+    fn power_guest_elf(s_body: &[u32], resume_body: &[u32]) -> Vec<u8> {
+        use testelf::{addi, auipc, csrrw, lui, A0, A1, A2, A6, A7, T0, T1};
+        let base = 0x8000_0000u64;
+        let entry = base + testelf::header_size(1);
+        // M setup is 13 words; S entry follows it.
+        let s_off = 13 * 4;
+        let mut words: Vec<u32> = vec![
+            auipc(T0, 0),
+            addi(T0, T0, s_off),
+            csrrw(0, 0x341, T0), // mepc
+            addi(T0, 0, 2047),
+            addi(T0, T0, 1), // mstatus.MPP = S (0x800)
+            csrrw(0, 0x300, T0),
+            addi(T0, 0, 0x222), // mideleg SSIP/STIP/SEIP
+            csrrw(0, 0x303, T0),
+            addi(T0, 0, -1),
+            csrrw(0, 0x3b0, T0), // pmpaddr0 = all
+            addi(T0, 0, 0x1f),   // pmpcfg0 NAPOT RWX
+            csrrw(0, 0x3a0, T0),
+            0x3020_0073, // mret
+        ];
+        assert_eq!(words.len() * 4, s_off as usize);
+        words.extend_from_slice(s_body);
+        words.extend_from_slice(resume_body);
+        let _ = (lui, A0, A1, A2, A6, A7, T1);
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        testelf::build_elf(
+            entry,
+            &[testelf::SegmentSpec {
+                vaddr: base,
+                flags: 7,
+                data: code,
+                memsz: 0x4000,
+            }],
+        )
+    }
+
+    fn halt_words(code: i32) -> Vec<u32> {
+        use testelf::{addi, lui, A0, A1};
+        vec![
+            lui(A0, 0xe),
+            addi(A0, A0, -0x153), // a0 = 0xdead
+            addi(A1, 0, code),
+            0x0010_0073, // ebreak
+        ]
+    }
+
+    /// S body: arm mtimecmp far away, SBI SUSP suspend-to-RAM
+    /// resuming at the resume body, halt(3) if it returns.
+    /// Resume body: UART 'W', halt(0).
+    fn suspend_guest_elf() -> Vec<u8> {
+        use testelf::{addi, auipc, lui, s_type, A0, A1, A2, A6, A7, T0, T1};
+        // Resume body offset from the auipc below: count the
+        // words between it and the resume body.
+        let mut s_body: Vec<u32> = vec![
+            lui(T1, 0x2004), // t1 = CLINT mtimecmp hart 0
+            addi(T0, 0, -1),
+            testelf::sd(T0, T1, 0), // far-future deadline
+        ];
+        s_body.extend(testelf::li32(A7, 0x5355_5350)); // SUSP
+        s_body.push(addi(A6, 0, 0)); // fid 0
+        s_body.push(addi(A0, 0, 0)); // sleep_type 0 = suspend to RAM
+        let auipc_at = s_body.len();
+        s_body.push(auipc(A1, 0));
+        s_body.push(addi(A1, A1, 0)); // patched below
+        s_body.push(addi(A2, 0, 0x77)); // opaque
+        s_body.push(testelf::ecall());
+        s_body.extend(halt_words(3));
+        let resume_at = s_body.len();
+        let delta = ((resume_at - auipc_at) * 4) as i32;
+        s_body[auipc_at + 1] = addi(A1, A1, delta);
+        let mut resume: Vec<u32> = vec![
+            lui(T0, 0x10000), // UART
+            addi(T1, 0, b'W' as i32),
+            s_type(0, T1, T0, 0, 0x23), // sb t1, 0(t0)
+        ];
+        resume.extend(halt_words(0));
+        power_guest_elf(&s_body, &resume)
+    }
+
+    /// S body: SBI SRST with the given reset type, halt(3)
+    /// if it ever returns.
+    fn srst_guest_elf(reset_type: i32) -> Vec<u8> {
+        use testelf::{addi, A0, A1, A6, A7};
+        let mut s_body: Vec<u32> = testelf::li32(A7, 0x5352_5354); // SRST
+        s_body.push(addi(A6, 0, 0));
+        s_body.push(addi(A0, 0, reset_type));
+        s_body.push(addi(A1, 0, 0)); // reason: no reason
+        s_body.push(testelf::ecall());
+        s_body.extend(halt_words(3));
+        power_guest_elf(&s_body, &[])
+    }
+
+    fn load_power_guest(tx: &Sender<Command>, rx: &Receiver<Event>, elf: Vec<u8>) {
+        tx.send(Command::LoadSystem {
+            bytes: elf,
+            disk: None,
+            settings: MachineSettings {
+                ram_size: 16 * 1024 * 1024,
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        let loaded = collect_until(rx, Duration::from_secs(5), |e| {
+            matches!(e, Event::Loaded { .. } | Event::Error(_))
+        });
+        assert!(
+            loaded.iter().any(|e| matches!(e, Event::Loaded { .. })),
+            "power guest must load: {loaded:?}"
+        );
+    }
+
+    #[test]
+    fn suspend_guest_sleeps_wakes_and_halts() {
+        let (tx, rx) = spawn_emulator();
+        load_power_guest(&tx, &rx, suspend_guest_elf());
+        tx.send(Command::Run).unwrap();
+        let events = collect_until(&rx, Duration::from_secs(10), |e| {
+            matches!(
+                e,
+                Event::Sleeping | Event::Finished { .. } | Event::Error(_)
+            )
+        });
+        assert!(
+            events.iter().any(|e| matches!(e, Event::Sleeping)),
+            "guest must suspend: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::Status(s) if s.sleeping && !s.running)),
+            "status must report sleeping: {events:?}"
+        );
+        // Stepping a sleeping guest is refused, not faked.
+        tx.send(Command::Step).unwrap();
+        let events = collect_until(&rx, Duration::from_secs(5), |e| {
+            matches!(e, Event::Error(_))
+        });
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::Error(m) if m.contains("sleeping")
+            )),
+            "step while sleeping must refuse: {events:?}"
+        );
+        // Wake resumes where it left off: 'W' then halt(0).
+        tx.send(Command::Wake).unwrap();
+        let events = collect_until(&rx, Duration::from_secs(10), |e| {
+            matches!(e, Event::Finished { .. })
+        });
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::Woke { source } if source.contains("host")
+            )),
+            "wake source must narrate: {events:?}"
+        );
+        assert!(has_finished_with_code(&events, 0), "{events:?}");
+        assert!(output_text(&events).contains(&b'W'), "{events:?}");
+    }
+
+    #[test]
+    fn poweroff_guest_lands_powered_off_and_run_refused() {
+        let (tx, rx) = spawn_emulator();
+        load_power_guest(&tx, &rx, srst_guest_elf(0));
+        tx.send(Command::Run).unwrap();
+        let events = collect_until(&rx, Duration::from_secs(10), |e| {
+            matches!(e, Event::PoweredOff | Event::Finished { .. })
+        });
+        assert!(
+            events.iter().any(|e| matches!(e, Event::PoweredOff)),
+            "SRST shutdown must land powered-off: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::Status(s) if s.powered_off && s.loaded)),
+            "powered-off guest stays loaded/inspectable: {events:?}"
+        );
+        // Run must not resume past the shutdown.
+        tx.send(Command::Run).unwrap();
+        let events = collect_until(&rx, Duration::from_secs(5), |e| {
+            matches!(e, Event::Error(_))
+        });
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::Error(m) if m.contains("powered itself off")
+            )),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn reboot_guest_reports_rebooted() {
+        let (tx, rx) = spawn_emulator();
+        load_power_guest(&tx, &rx, srst_guest_elf(1));
+        tx.send(Command::Run).unwrap();
+        let events = collect_until(&rx, Duration::from_secs(10), |e| {
+            matches!(e, Event::Rebooted { .. } | Event::Finished { .. })
+        });
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::Rebooted {
+                    cold: true,
+                    was_running: true
+                }
+            )),
+            "SRST cold reboot must report: {events:?}"
+        );
+    }
+
+    #[test]
+    fn console_input_queues_and_power_key_notes() {
+        let (tx, rx) = spawn_emulator();
+        tx.send(system_cmd(demo_hello_bytes(), None)).unwrap();
+        collect_until(&rx, Duration::from_secs(5), |e| {
+            matches!(e, Event::Loaded { .. })
+        });
+        // No console driver in the demo guest: input queues
+        // in the device, no error, no fake consumption.
+        tx.send(Command::ConsoleInput(b"hi\n".to_vec())).unwrap();
+        tx.send(Command::PowerKey(PowerKeyKind::Sleep)).unwrap();
+        let events = collect_until(&rx, Duration::from_secs(5), |e| matches!(e, Event::Note(_)));
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::Note(m) if m.contains("sleep key sent")
+            )),
+            "power key must narrate the honest request: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(e, Event::Error(_))),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn checkpoint_of_sleeping_guest_restores_sleeping() {
+        let (tx, rx) = spawn_emulator();
+        load_power_guest(&tx, &rx, suspend_guest_elf());
+        tx.send(Command::Run).unwrap();
+        collect_until(&rx, Duration::from_secs(10), |e| {
+            matches!(e, Event::Sleeping)
+        });
+        let dir =
+            std::env::temp_dir().join(format!("rv64-emu-gui-sleep-ckpt-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("sleeping.snap");
+        tx.send(Command::SaveCheckpoint {
+            path: path.display().to_string(),
+        })
+        .unwrap();
+        let events = collect_until(&rx, Duration::from_secs(10), |e| {
+            matches!(
+                e,
+                Event::CheckpointSaved(_) | Event::CheckpointSaveFailed { .. }
+            )
+        });
+        let info = events
+            .iter()
+            .find_map(|e| match e {
+                Event::CheckpointSaved(info) => Some(info.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("sleeping checkpoint must save: {events:?}"));
+        assert!(info.sleeping, "save info must say sleeping");
+        assert!(!info.resumed, "sleeping guest is not resumed by saving");
+        tx.send(Command::Stop).unwrap();
+        collect_until(&rx, Duration::from_secs(5), |e| matches!(e, Event::Stopped));
+        tx.send(Command::RestoreCheckpoint {
+            path: path.display().to_string(),
+            disk: None,
+            disk_path: None,
+            settings: MachineSettings {
+                ram_size: 16 * 1024 * 1024,
+                ..Default::default()
+            },
+            mode: CheckpointMode::System,
+        })
+        .unwrap();
+        let events = collect_until(&rx, Duration::from_secs(10), |e| {
+            matches!(
+                e,
+                Event::CheckpointRestored(_) | Event::CheckpointRestoreFailed { .. }
+            )
+        });
+        let info = events
+            .iter()
+            .find_map(|e| match e {
+                Event::CheckpointRestored(info) => Some(info.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("sleeping checkpoint must restore: {events:?}"));
+        assert!(
+            info.sleeping,
+            "restore must land sleeping, never silently awake"
+        );
+        // And it wakes and finishes from the checkpoint.
+        tx.send(Command::Wake).unwrap();
+        let events = collect_until(&rx, Duration::from_secs(10), |e| {
+            matches!(e, Event::Finished { .. })
+        });
+        assert!(has_finished_with_code(&events, 0), "{events:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

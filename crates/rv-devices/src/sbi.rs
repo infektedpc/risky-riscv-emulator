@@ -9,34 +9,57 @@
 //! never reaches M — it is a syscall to the S-mode kernel, and the
 //! runner leaves it alone; see `SystemEmulator::run`.)
 //!
-//! Handled extensions: legacy putchar (0x01) / getchar (0x02), DBCN
-//! (0x4442434E: write/read/write-byte), TIME set_timer
-//! (0x54494D45), BASE (0x10: spec version 2.0, impl id, probe),
-//! HSM hart_get_status, IPI/RFNC no-op returning 0. Unknown EIDs
-//! and fids return SBI_ERR_NOT_SUPPORTED (-2) in a0 (a1 = 0), never
-//! trap. DBCN console reads/writes go through the CPU's bus, so
+//! Handled extensions: legacy putchar (0x01) / getchar (0x02) /
+//! shutdown (0x08), DBCN (0x4442434E: write/read/write-byte),
+//! TIME set_timer (0x54494D45), BASE (0x10: spec version 2.0,
+//! impl id, probe), HSM (hart_start/stop/get_status/suspend),
+//! SRST system reset (0x53525354: shutdown / cold / warm
+//! reboot), SUSP system suspend (0x53555350: suspend-to-RAM),
+//! IPI, RFNC no-op returning 0. Unknown EIDs and fids return
+//! SBI_ERR_NOT_SUPPORTED (-2) in a0 (a1 = 0), never trap.
+//! DBCN console reads/writes go through the CPU's bus, so
 //! they translate under Sv39 like any other guest access.
+//!
+//! Power calls (SRST, SUSP, legacy shutdown) do not complete
+//! here: they record the request in the bus power state and
+//! the system runner ends the run with the matching outcome
+//! (powered off / reboot / suspended) — the guest never
+//! resumes past a successful call, exactly as the spec says
+//! a return from these calls implies an error. HSM
+//! hart_suspend parks the calling hart until a wake
+//! interrupt; the runner applies the resume.
 
 use rv_core::{
     Cpu, MemoryBus, PrivilegeMode, Sv39Memory, CSR_MSTATUS, CSR_STIMECMP, MIP_STIP,
     MSTATUS_MPP_MASK, MSTATUS_MPP_SHIFT,
 };
 
-use crate::bus::{HartState, SharedBus};
+use crate::bus::{HartState, HartSuspend, PowerRequest, SharedBus};
 
 pub const SBI_LEGACY_PUTCHAR: u64 = 0x01;
 pub const SBI_LEGACY_GETCHAR: u64 = 0x02;
+pub const SBI_LEGACY_SHUTDOWN: u64 = 0x08;
 pub const SBI_DBCN: u64 = 0x4442_434e; // "DBCN"
 pub const SBI_TIME: u64 = 0x5449_4d45; // "TIME"
 pub const SBI_BASE: u64 = 0x10;
 pub const SBI_HSM: u64 = 0x0048_534d; // "HSM"
 pub const SBI_IPI: u64 = 0x0073_5049; // "sPI"
 pub const SBI_RFNC: u64 = 0x5246_4e43; // "RFNC"
-/// SBI error values (spec 5.2): success (0), not supported (-2),
-/// invalid parameter (-3), already started (-5).
+pub const SBI_SRST: u64 = 0x5352_5354; // "SRST"
+pub const SBI_SUSP: u64 = 0x5355_5350; // "SUSP"
+/// SBI error values (spec table 3): success (0), failed (-1),
+/// not supported (-2), invalid parameter (-3), invalid
+/// address (-5), already started (-7), invalid state (-10).
+/// (GUI stage 7 corrected ALREADY_STARTED from -5 — that
+/// value is INVALID_ADDRESS in the spec; no guest could have
+/// depended on the wrong code, since hart_start failure is
+/// reported the same way either way.)
+pub const SBI_ERR_FAILED: i64 = -1;
 pub const SBI_ERR_NOT_SUPPORTED: i64 = -2;
 pub const SBI_ERR_INVALID_PARAM: i64 = -3;
-pub const SBI_ERR_ALREADY_STARTED: i64 = -5;
+pub const SBI_ERR_INVALID_ADDRESS: i64 = -5;
+pub const SBI_ERR_ALREADY_STARTED: i64 = -7;
+pub const SBI_ERR_INVALID_STATE: i64 = -10;
 
 /// The CPU type the system runner uses: a core over Sv39 translation
 /// over the physical [`SystemBus`].
@@ -85,6 +108,14 @@ pub fn handle_sbi(cpu: &mut SystemCpu) -> bool {
                 .map(|b| b as i64)
                 .unwrap_or(-1);
             cpu.set_reg(10, v as u64);
+            true
+        }
+        SBI_LEGACY_SHUTDOWN => {
+            // Legacy shutdown: the guest powers itself off.
+            // Recorded for the runner, which ends the run as
+            // powered off; the call never returns to the guest.
+            cpu.bus.inner().request_power(PowerRequest::Shutdown);
+            cpu.set_reg(10, 0);
             true
         }
         SBI_DBCN => {
@@ -190,7 +221,14 @@ pub fn handle_sbi(cpu: &mut SystemCpu) -> bool {
                     let ext = cpu.reg(10);
                     let present = matches!(
                         ext,
-                        SBI_DBCN | SBI_TIME | SBI_BASE | SBI_HSM | SBI_IPI | SBI_RFNC
+                        SBI_DBCN
+                            | SBI_TIME
+                            | SBI_BASE
+                            | SBI_HSM
+                            | SBI_IPI
+                            | SBI_RFNC
+                            | SBI_SRST
+                            | SBI_SUSP
                     );
                     cpu.set_reg(10, present as u64);
                     cpu.set_reg(11, 0);
@@ -229,7 +267,10 @@ pub fn handle_sbi(cpu: &mut SystemCpu) -> bool {
                     let bus = cpu.bus.inner();
                     let result = if target >= bus.hart_count() {
                         SBI_ERR_NOT_SUPPORTED as u64
-                    } else if bus.hart_state(target) == HartState::Started {
+                    } else if bus.hart_state(target) != HartState::Stopped {
+                        // Started or Suspended: neither can be
+                        // hart_start-ed (a suspended hart wakes
+                        // through its wake interrupt).
                         SBI_ERR_ALREADY_STARTED as u64
                     } else if bus.queue_hart_start(target, start_addr, opaque) {
                         0
@@ -250,7 +291,10 @@ pub fn handle_sbi(cpu: &mut SystemCpu) -> bool {
                     true
                 }
                 2 => {
-                    // hart_get_status: 0 = started, 1 = stopped.
+                    // hart_get_status: 0 = started, 1 = stopped,
+                    // 4 = suspended (the pending states 2/3/5/6
+                    // are never observable here — transitions
+                    // are applied by the runner between steps).
                     let target = cpu.reg(10) as usize;
                     let bus = cpu.bus.inner();
                     let result = if target >= bus.hart_count() {
@@ -259,15 +303,64 @@ pub fn handle_sbi(cpu: &mut SystemCpu) -> bool {
                         match bus.hart_state(target) {
                             HartState::Started => 0,
                             HartState::Stopped => 1,
+                            HartState::Suspended => 4,
                         }
                     };
                     cpu.set_reg(10, result);
                     cpu.set_reg(11, 0);
                     true
                 }
+                3 => {
+                    // hart_suspend: a0 = suspend_type,
+                    // a1 = resume_addr, a2 = opaque. Type 0 =
+                    // default retentive (resume past this ECALL,
+                    // registers intact), 1 = default
+                    // non-retentive (resume at resume_addr like
+                    // a hart start). Reserved/platform types
+                    // are not implemented: INVALID_PARAM. The
+                    // runner parks the hart until a wake
+                    // interrupt (mip & mie), WFI-style; on wake
+                    // a0 reads 0 (success), set here now so the
+                    // retentive resume sees it.
+                    let suspend_type = cpu.reg(10);
+                    let resume_addr = cpu.reg(11);
+                    let opaque = cpu.reg(12);
+                    let bus = cpu.bus.inner();
+                    let (ram_base, ram_end) = bus.ram_range();
+                    let result = match suspend_type {
+                        0 => {
+                            bus.suspend_hart(
+                                cpu.hart_id,
+                                HartSuspend {
+                                    non_retentive: false,
+                                    resume_addr: 0,
+                                    opaque: 0,
+                                },
+                            );
+                            0
+                        }
+                        1 => {
+                            if resume_addr < ram_base || resume_addr >= ram_end {
+                                SBI_ERR_INVALID_ADDRESS as u64
+                            } else {
+                                bus.suspend_hart(
+                                    cpu.hart_id,
+                                    HartSuspend {
+                                        non_retentive: true,
+                                        resume_addr,
+                                        opaque,
+                                    },
+                                );
+                                0
+                            }
+                        }
+                        _ => SBI_ERR_INVALID_PARAM as u64,
+                    };
+                    cpu.set_reg(10, result);
+                    cpu.set_reg(11, 0);
+                    true
+                }
                 _ => {
-                    // hart_suspend (fid 3) and anything else:
-                    // unsupported.
                     cpu.set_reg(10, SBI_ERR_NOT_SUPPORTED as u64);
                     cpu.set_reg(11, 0);
                     true
@@ -313,6 +406,76 @@ pub fn handle_sbi(cpu: &mut SystemCpu) -> bool {
         SBI_RFNC => {
             // Remote fence: single hart, nothing to fence.
             cpu.set_reg(10, 0);
+            cpu.set_reg(11, 0);
+            true
+        }
+        SBI_SRST => {
+            // System reset: fid 0, a0 = reset_type
+            // (0 = shutdown, 1 = cold reboot, 2 = warm
+            // reboot), a1 = reset_reason (0 = no reason,
+            // 1 = system failure). Reserved types/reasons and
+            // unimplemented platform-specific values return
+            // INVALID_PARAM per the spec. On success the
+            // request is recorded for the runner and the call
+            // never returns to the guest (Linux poweroff /
+            // reboot lands here).
+            if a6 != 0 {
+                cpu.set_reg(10, SBI_ERR_NOT_SUPPORTED as u64);
+                cpu.set_reg(11, 0);
+                return true;
+            }
+            let reset_type = cpu.reg(10);
+            let reset_reason = cpu.reg(11);
+            let request = match (reset_type, reset_reason) {
+                (0, 0 | 1) => Some(PowerRequest::Shutdown),
+                (1, 0 | 1) => Some(PowerRequest::ColdReboot),
+                (2, 0 | 1) => Some(PowerRequest::WarmReboot),
+                _ => None,
+            };
+            match request {
+                Some(req) => {
+                    cpu.bus.inner().request_power(req);
+                    cpu.set_reg(10, 0);
+                }
+                None => cpu.set_reg(10, SBI_ERR_INVALID_PARAM as u64),
+            }
+            cpu.set_reg(11, 0);
+            true
+        }
+        SBI_SUSP => {
+            // System suspend: fid 0, a0 = sleep_type
+            // (0 = suspend-to-RAM, the only type this platform
+            // implements), a1 = resume_addr, a2 = opaque.
+            // Reserved/platform sleep types return
+            // INVALID_PARAM; a resume address outside RAM
+            // returns INVALID_ADDRESS; another hart not
+            // HSM-stopped returns INVALID_STATE (the spec
+            // requires the caller to stop the others first —
+            // Linux's CPU hotplug suspend path does). On
+            // success the runner parks the whole machine with
+            // RAM preserved; wake resumes this hart in S-mode
+            // at resume_addr, a0 = hartid, a1 = opaque. A
+            // return from this call implies an error.
+            if a6 != 0 {
+                cpu.set_reg(10, SBI_ERR_NOT_SUPPORTED as u64);
+                cpu.set_reg(11, 0);
+                return true;
+            }
+            let sleep_type = cpu.reg(10);
+            let resume_addr = cpu.reg(11);
+            let opaque = cpu.reg(12);
+            let bus = cpu.bus.inner();
+            let (ram_base, ram_end) = bus.ram_range();
+            let result = if sleep_type != 0 {
+                SBI_ERR_INVALID_PARAM as u64
+            } else if resume_addr < ram_base || resume_addr >= ram_end {
+                SBI_ERR_INVALID_ADDRESS as u64
+            } else if bus.try_system_suspend(cpu.hart_id, resume_addr, opaque) {
+                0
+            } else {
+                SBI_ERR_INVALID_STATE as u64
+            };
+            cpu.set_reg(10, result);
             cpu.set_reg(11, 0);
             true
         }
@@ -503,7 +666,7 @@ mod tests {
             assert_eq!(bus.hart_state(1), HartState::Started);
             assert_eq!(bus.take_hart_start_req(1), Some((0x8020_0000, 0x8700_0000)));
         }
-        // Starting it again: already started (-5).
+        // Starting it again: already started (-7 per spec).
         sbi_call(&mut cpu, SBI_HSM, 0, 1, 0x8020_0000);
         assert!(handle_sbi(&mut cpu));
         assert_eq!(cpu.reg(10), SBI_ERR_ALREADY_STARTED as u64);
@@ -511,10 +674,12 @@ mod tests {
         sbi_call(&mut cpu, SBI_HSM, 2, 1, 0);
         assert!(handle_sbi(&mut cpu));
         assert_eq!(cpu.reg(10), 0);
-        // hart_suspend is unsupported.
+        // hart_suspend non-retentive with a resume address
+        // outside RAM: INVALID_ADDRESS (suspend itself is
+        // supported since GUI stage 7).
         sbi_call(&mut cpu, SBI_HSM, 3, 1, 0);
         assert!(handle_sbi(&mut cpu));
-        assert_eq!(cpu.reg(10), SBI_ERR_NOT_SUPPORTED as u64);
+        assert_eq!(cpu.reg(10), SBI_ERR_INVALID_ADDRESS as u64);
     }
 
     #[test]
@@ -546,6 +711,129 @@ mod tests {
         assert_eq!(bus.clint().msip(1), 0);
         assert_eq!(bus.clint().msip(2), 0);
         assert_eq!(bus.clint().msip(3), 1);
+    }
+
+    #[test]
+    fn srst_records_power_requests_and_rejects_reserved() {
+        let mut cpu = test_cpu();
+        // Shutdown (type 0), cold reboot (1), warm reboot (2),
+        // reasons 0/1: each records the matching request.
+        for (ty, reason, want) in [
+            (0, 0, PowerRequest::Shutdown),
+            (0, 1, PowerRequest::Shutdown),
+            (1, 0, PowerRequest::ColdReboot),
+            (2, 1, PowerRequest::WarmReboot),
+        ] {
+            sbi_call(&mut cpu, SBI_SRST, 0, ty, reason);
+            assert!(handle_sbi(&mut cpu));
+            assert_eq!(cpu.reg(10), 0);
+            assert_eq!(cpu.bus.inner().take_power_request(), Some(want));
+        }
+        // Reserved type, reserved reason, platform type: all
+        // INVALID_PARAM, nothing recorded.
+        for (ty, reason) in [(3, 0), (0, 2), (0x8000_0000, 0)] {
+            sbi_call(&mut cpu, SBI_SRST, 0, ty, reason);
+            assert!(handle_sbi(&mut cpu));
+            assert_eq!(cpu.reg(10), SBI_ERR_INVALID_PARAM as u64);
+            assert_eq!(cpu.bus.inner().power_request(), None);
+        }
+        // Unknown fid: NOT_SUPPORTED.
+        sbi_call(&mut cpu, SBI_SRST, 1, 0, 0);
+        assert!(handle_sbi(&mut cpu));
+        assert_eq!(cpu.reg(10), SBI_ERR_NOT_SUPPORTED as u64);
+    }
+
+    #[test]
+    fn legacy_shutdown_records_power_off() {
+        let mut cpu = test_cpu();
+        sbi_call(&mut cpu, SBI_LEGACY_SHUTDOWN, 0, 0, 0);
+        assert!(handle_sbi(&mut cpu));
+        assert_eq!(
+            cpu.bus.inner().take_power_request(),
+            Some(PowerRequest::Shutdown)
+        );
+    }
+
+    #[test]
+    fn susp_records_system_suspend_and_validates() {
+        // Two harts: hart 1 starts Stopped, so suspend is legal.
+        let mut cpu = test_cpu_harts(2);
+        cpu.set_reg(12, 0x1234); // opaque
+        sbi_call(&mut cpu, SBI_SUSP, 0, 0, RAM_BASE + 0x2000);
+        assert!(handle_sbi(&mut cpu));
+        assert_eq!(cpu.reg(10), 0);
+        let susp = cpu.bus.inner().system_suspend().unwrap();
+        assert_eq!(susp.hart, 0);
+        assert_eq!(susp.resume_addr, RAM_BASE + 0x2000);
+        assert_eq!(susp.opaque, 0x1234);
+        cpu.bus.inner().clear_system_suspend();
+        // Reserved and platform sleep types: INVALID_PARAM.
+        for ty in [1u64, 0x8000_0000] {
+            sbi_call(&mut cpu, SBI_SUSP, 0, ty, RAM_BASE + 0x2000);
+            assert!(handle_sbi(&mut cpu));
+            assert_eq!(cpu.reg(10), SBI_ERR_INVALID_PARAM as u64);
+            assert!(cpu.bus.inner().system_suspend().is_none());
+        }
+        // Resume address outside RAM: INVALID_ADDRESS.
+        sbi_call(&mut cpu, SBI_SUSP, 0, 0, 0x1000_0000);
+        assert!(handle_sbi(&mut cpu));
+        assert_eq!(cpu.reg(10), SBI_ERR_INVALID_ADDRESS as u64);
+        // Another hart Started: INVALID_STATE.
+        assert!(cpu.bus.inner().queue_hart_start(1, RAM_BASE, 0));
+        sbi_call(&mut cpu, SBI_SUSP, 0, 0, RAM_BASE + 0x2000);
+        assert!(handle_sbi(&mut cpu));
+        assert_eq!(cpu.reg(10), SBI_ERR_INVALID_STATE as u64);
+        assert!(cpu.bus.inner().system_suspend().is_none());
+    }
+
+    #[test]
+    fn hsm_hart_suspend_parks_and_reports_status() {
+        let mut cpu = test_cpu_harts(2);
+        // Retentive (type 0): parked, status reads 4.
+        sbi_call(&mut cpu, SBI_HSM, 3, 0, 0);
+        assert!(handle_sbi(&mut cpu));
+        assert_eq!(cpu.reg(10), 0);
+        assert_eq!(cpu.bus.inner().hart_state(0), HartState::Suspended);
+        sbi_call(&mut cpu, SBI_HSM, 2, 0, 0);
+        assert!(handle_sbi(&mut cpu));
+        assert_eq!(cpu.reg(10), 4);
+        // A suspended hart cannot be hart_start-ed.
+        sbi_call(&mut cpu, SBI_HSM, 0, 0, RAM_BASE);
+        assert!(handle_sbi(&mut cpu));
+        assert_eq!(cpu.reg(10), SBI_ERR_ALREADY_STARTED as u64);
+        assert_eq!(SBI_ERR_ALREADY_STARTED, -7);
+        // Wake clears the record and marks it Started.
+        let rec = cpu.bus.inner().wake_hart(0).unwrap();
+        assert!(!rec.non_retentive);
+        assert_eq!(cpu.bus.inner().hart_state(0), HartState::Started);
+        // Non-retentive (type 1) records resume addr/opaque.
+        cpu.set_reg(12, 0x99);
+        sbi_call(&mut cpu, SBI_HSM, 3, 1, RAM_BASE + 0x3000);
+        assert!(handle_sbi(&mut cpu));
+        assert_eq!(cpu.reg(10), 0);
+        let rec = cpu.bus.inner().hart_suspend(0).unwrap();
+        assert!(rec.non_retentive);
+        assert_eq!(rec.resume_addr, RAM_BASE + 0x3000);
+        assert_eq!(rec.opaque, 0x99);
+        cpu.bus.inner().wake_hart(0);
+        // Bad resume address and reserved type.
+        sbi_call(&mut cpu, SBI_HSM, 3, 1, 0x1000);
+        assert!(handle_sbi(&mut cpu));
+        assert_eq!(cpu.reg(10), SBI_ERR_INVALID_ADDRESS as u64);
+        sbi_call(&mut cpu, SBI_HSM, 3, 2, 0);
+        assert!(handle_sbi(&mut cpu));
+        assert_eq!(cpu.reg(10), SBI_ERR_INVALID_PARAM as u64);
+        assert_eq!(cpu.bus.inner().hart_state(0), HartState::Started);
+    }
+
+    #[test]
+    fn probe_reports_srst_and_susp() {
+        let mut cpu = test_cpu();
+        for ext in [SBI_SRST, SBI_SUSP] {
+            sbi_call(&mut cpu, SBI_BASE, 2, ext, 0);
+            assert!(handle_sbi(&mut cpu));
+            assert_eq!(cpu.reg(10), 1, "extension {ext:#x} probed present");
+        }
     }
 
     #[test]

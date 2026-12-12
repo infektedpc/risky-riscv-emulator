@@ -53,6 +53,10 @@ pub const AMBER_BORDER: Color = hex(0x6b4d1a);
 pub const DOCK_BG: Color = hex(0x241b0e);
 pub const RED: Color = hex(0xe0655a);
 pub const BLUE: Color = hex(0x5aa9e6);
+/// Sleeping state (mockup sleep blue, lightened so it reads
+/// apart from the Finished blue; the label always rides
+/// alongside the dot).
+pub const SLEEP_BLUE: Color = hex(0xa9c8f5);
 
 /// Text class in an exact palette color. (iced's
 /// `Text::color` needs a `From<StyleFn>` impl libcosmic's
@@ -217,6 +221,7 @@ pub fn state_color(state: crate::machine::MachineState) -> Color {
     match state {
         MachineState::Running => TEAL,
         MachineState::Paused => AMBER,
+        MachineState::Sleeping => SLEEP_BLUE,
         MachineState::Finished => BLUE,
         MachineState::PoweredOff => RED,
     }
