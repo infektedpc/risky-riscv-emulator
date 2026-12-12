@@ -4040,6 +4040,110 @@ here — the unit test drives the same framing/ack
 exchange over a real TCP socket. Nothing pushed or
 committed; local only, HEAD still 950a87e.
 
+## GDB stub: qXfer offsets/lengths are hex, not decimal (2026-12-10)
+
+On-box, after the `vMustReplyEmpty` fix, gdb-multiarch
+got one step further and then failed loading the target
+description:
+
+```
+warning: while parsing target description: not well-formed (invalid token)
+warning: while parsing target description (at line 5): Parsing "riscv-64bit-cpu.xml" failed
+warning: Could not load XML target description; ignoring
+Remote 'g' packet reply is too long (expected 264 bytes, got 800 bytes)
+```
+
+Root cause: the `qXfer:features:read:` handler in
+`crates/rv-devices/src/gdb.rs` parsed the offset and
+length with `str::parse` — decimal — but the remote
+protocol sends them in HEX. gdb asks for its usual
+0x1000-byte chunk (`...:0,1000`); the stub read that
+as 1000 bytes, and the next offset `3e8` (1000 in hex)
+did not parse as decimal at all and fell back to 0.
+So gdb reassembled the first 1000 bytes twice and the
+file parsed as malformed XML. With the description
+unloaded gdb fell back to its default 33-register set
+(33 x 8 = 264 bytes) while the stub's `g` reply
+correctly sends all 100 registers (800 bytes) — the
+`g` error was a consequence, not a second bug, and
+the `g` layout is unchanged at 100 registers.
+
+Ruled out with evidence, not guesses: the three XML
+consts are well-formed (checked with a real parser,
+Python xml.etree, during development), the DOCTYPE
+lines and the XInclude `href` form are the standard
+ones, `csr_xml()` output is well-formed, and the
+`m`/`l` chunk prefixes and the past-the-end `l` reply
+already follow the protocol. Only the chunked
+delivery was broken — and only for files over 1000
+bytes (target.xml at 302 bytes always fitted in one
+chunk, which is why it parsed and the first
+`xi:include` at line 5 was where the failure showed).
+
+Fix: the handler now parses offset and length with
+`usize::from_str_radix(s, 16)`, and the end is
+computed with `saturating_add` so a huge hex length
+cannot overflow the addition. The earlier test that
+fetched `csr.xml:0,100` / `100,4096` still passes —
+under hex those are 0x100-byte chunks — but its
+comment now says so explicitly.
+
+**Verification.** Two new tests in gdb.rs:
+`qxfer_hex_offsets_reassemble_all_feature_files`
+fetches all four files the way gdb does (hex offsets,
+0x1000 and 0x100 chunk sizes, following `m` replies)
+and compares byte-for-byte with the originals — it
+failed before the fix with a visibly scrambled
+reassembly of target.xml (repeated prefixes) and
+passes after; `gdb_feature_xml_is_well_formed_and_
+regnums_contiguous` checks all four documents with a
+stack-based well-formedness check, the XInclude hrefs
+in target.xml, and that regnums are contiguous
+0..=32 cpu, 33..=65 fpu, 66..=99 csr. Full workspace:
+**519 passed, 4 failed** (baseline 517/4 — the +2
+are the new tests; the 4 are the known hello.elf
+false positives). `cargo fmt --check` clean. `cargo
+clippy -p rv-devices --all-targets -- -D warnings`
+still fails only on the pre-existing doc nit in
+untouched code (`clippy::doc-lazy-continuation` at
+`crates/rv-core/src/mmu.rs:980`). No real gdb in
+this sandbox, so no end-to-end gdb-multiarch check
+here — the unit tests drive the real handler over a
+TCP socket. Nothing pushed or committed; local only,
+HEAD still 950a87e.
+
+## 2026-12-10 — GDB `m`/`M`/`X` lengths are hex, not decimal (on-box `dump memory` failure)
+
+**Symptom.** On Joel's box, after the qXfer and fcsr fixes, gdb-multiarch
+connected and `x/16gx $sp` worked, but `dump memory /tmp/logbuf.bin
+0xffffffff81c5dbe8 0xffffffff81c7dbe8` (the 128KB printk log buffer, to read
+the panic message) failed at once: `Cannot access memory at address
+0xffffffff81c5dbe8`.
+
+**Root cause.** The `m`/`M`/`X` packet handlers in
+`crates/rv-devices/src/gdb.rs` parsed the length with decimal
+`str::parse`, but the GDB remote protocol sends it in hex — the same bug
+family as the qXfer offsets fixed just before. With `PacketSize=4096`,
+gdb asks for 0x1000-byte chunks; the stub read "1000" as decimal 1000 and
+returned short, and gdb's re-request of the remainder (0xc18) did not
+parse at all (hex letter) and got `E01`. The `x/16gx` read only worked by
+accident: its remainders (0x30, 0x12, 6) are all decimal-parseable, so
+gdb's re-request loop converged. All earlier tests used single-digit
+lengths ("m1000,4"), where hex and decimal coincide, so the bug never
+showed.
+
+**Fix.** `m`, `M`, and `X` handlers now parse the length with
+`usize::from_str_radix(len, 16)`. The `monitor phys` length is untouched
+— that one is human-typed, decimal by its own usage text. New assertions
+in the memory test: `m1010,10` returns 16 bytes, `m1010,c` 12 bytes,
+`m1010,ff` 255 bytes, and an `M1010,10:` write with a hex length reads
+back correctly.
+
+**Verification.** rv-devices lib **135 passed / 2 failed** (the 2 are the
+known hello.elf false positives); `cargo fmt --check -p rv-devices`
+clean. Not yet on Joel's box — patched in place there next, then the
+`dump memory` retry reads the panic message out of `__log_buf`.
+
 ## Stage 4 — virtio-snd (MMIO) (2026-12-10)
 
 Virtio-sound (device 25) on the existing MMIO virtio

@@ -272,7 +272,7 @@ pub const FPU_XML: &str = r#"<?xml version="1.0"?>
 <reg name="f29" bitsize="64" type="ieee_double" regnum="62"/>
 <reg name="f30" bitsize="64" type="ieee_double" regnum="63"/>
 <reg name="f31" bitsize="64" type="ieee_double" regnum="64"/>
-<reg name="fcsr" bitsize="32" type="int" regnum="65"/>
+<reg name="fcsr" bitsize="64" type="int" regnum="65"/>
 </feature>
 "#;
 
@@ -409,10 +409,13 @@ pub fn parse_hex_u64(s: &str) -> Option<u64> {
     u64::from_str_radix(s, 16).ok()
 }
 
-/// Encode the 66 registers as one `g`-packet payload: each
-/// register little-endian, 8 bytes (`fcsr` is 32 bits in the
-/// target description but is sent as 8 bytes — GDB reads the
-/// low 4; QEMU does the same).
+/// Encode the registers as one `g`-packet payload: each
+/// register little-endian, 8 bytes. `fcsr` is declared 64-bit
+/// in the target description (it is architecturally 32-bit,
+/// upper bits zero) so the `g` total matches the 8-bytes-per
+/// register layout: gdb-multiarch rejects the reply outright
+/// when the totals differ (it expected 796 bytes with a
+/// 32-bit `fcsr` against the 800 the stub sends).
 pub fn regs_to_hex(regs: &[u64]) -> String {
     let mut out = String::with_capacity(regs.len() * 16);
     for &r in regs {
@@ -786,7 +789,13 @@ impl GdbServer {
             return reply("OK");
         }
         if let Some(rest) = packet.strip_prefix("qXfer:features:read:") {
-            // `file:offset,length`. The target description is
+            // `file:offset,length` — both HEX, per the remote
+            // protocol (gdb sends e.g. `0,1000` for offset 0,
+            // length 0x1000). Parsing them as decimal used to
+            // return 1000-byte first chunks, and an offset like
+            // `3e8` did not parse at all and fell back to 0, so
+            // gdb reassembled duplicated chunks and the file
+            // parsed as malformed XML. The target description is
             // split into `target.xml` (which includes the three
             // feature files) plus `riscv-64bit-cpu.xml`,
             // `riscv-64bit-fpu.xml`, and `riscv-64bit-csr.xml`
@@ -797,8 +806,14 @@ impl GdbServer {
                 return reply("E01");
             };
             let mut it = rest.split(',');
-            let offset: usize = it.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-            let len: usize = it.next().and_then(|s| s.parse().ok()).unwrap_or(4096);
+            let offset: usize = it
+                .next()
+                .and_then(|s| usize::from_str_radix(s, 16).ok())
+                .unwrap_or(0);
+            let len: usize = it
+                .next()
+                .and_then(|s| usize::from_str_radix(s, 16).ok())
+                .unwrap_or(4096);
             let content: String = match file {
                 "target.xml" => TARGET_XML.to_string(),
                 "riscv-64bit-cpu.xml" => CPU_XML.to_string(),
@@ -809,7 +824,9 @@ impl GdbServer {
             if offset >= content.len() {
                 return reply("l");
             }
-            let end = (offset + len).min(content.len());
+            // Saturating: a huge hex length must not overflow
+            // the addition (the min clamps it to the file end).
+            let end = offset.saturating_add(len).min(content.len());
             let chunk = &content[offset..end];
             if end < content.len() {
                 return reply(&format!("m{chunk}"));
@@ -891,7 +908,15 @@ impl GdbServer {
             let Some((addr, len)) = rest.split_once(',') else {
                 return reply("E01");
             };
-            let (Some(addr), Some(len)) = (parse_hex_u64(addr), len.parse::<usize>().ok()) else {
+            // Length is HEX, per the remote protocol — the
+            // same decimal-parse bug as qXfer (fixed earlier)
+            // used to live here: gdb's 0x1000-byte chunks came
+            // back short, and a remainder length with a hex
+            // letter (e.g. 0xc18) did not parse at all, so a
+            // 128KB `dump memory` failed at the start address.
+            let (Some(addr), Some(len)) =
+                (parse_hex_u64(addr), usize::from_str_radix(len, 16).ok())
+            else {
                 return reply("E01");
             };
             if len > 65536 {
@@ -909,7 +934,11 @@ impl GdbServer {
             let Some((addr, len)) = head.split_once(',') else {
                 return reply("E01");
             };
-            let (Some(addr), Some(len)) = (parse_hex_u64(addr), len.parse::<usize>().ok()) else {
+            // Length is HEX, per the remote protocol (see the
+            // `m` handler above — same decimal-parse bug).
+            let (Some(addr), Some(len)) =
+                (parse_hex_u64(addr), usize::from_str_radix(len, 16).ok())
+            else {
                 return reply("E01");
             };
             let Some(bytes) = hex_decode(data) else {
@@ -1147,7 +1176,10 @@ impl GdbServer {
         let Some((addr, len)) = head.split_once(',') else {
             return reply("E01");
         };
-        let (Some(addr), Some(len)) = (parse_hex_u64(addr), len.parse::<usize>().ok()) else {
+        // Length is HEX, per the remote protocol (see the
+        // `m` handler above — same decimal-parse bug).
+        let (Some(addr), Some(len)) = (parse_hex_u64(addr), usize::from_str_radix(len, 16).ok())
+        else {
             return reply("E01");
         };
         if len > 65536 {
@@ -1703,6 +1735,21 @@ mod tests {
         assert_eq!(client.send("M1000,4:deadbeef"), "OK");
         assert_eq!(client.send("m1000,4"), "deadbeef");
         assert_eq!(client.send("m9000,4"), "E01");
+        // Memory lengths are HEX, per the remote protocol:
+        // "10" is 16 bytes, "c" is 12, "ff" is 255. The stub
+        // used to parse them as decimal, so gdb's 0x1000-byte
+        // chunks came back short and a remainder length with a
+        // hex letter (e.g. 0xc18) failed outright — a 128KB
+        // `dump memory` died at the start address. Fake mem at
+        // 0x1010 is untouched 0x11 fill.
+        assert_eq!(client.send("m1010,10"), "11".repeat(16));
+        assert_eq!(client.send("m1010,c"), "11".repeat(12));
+        assert_eq!(client.send("m1010,ff").len(), 255 * 2);
+        assert_eq!(
+            client.send("M1010,10:22222222222222222222222222222222"),
+            "OK"
+        );
+        assert_eq!(client.send("m1010,10"), "22".repeat(16));
         // Monitor: physical read + PTE walk.
         let rcmd = format!("qRcmd,{}", hex_encode(b"phys 1000 4"));
         let reply = client.send(&rcmd);
@@ -1805,8 +1852,10 @@ mod tests {
             "{fpu}"
         );
         assert!(fpu.contains("reg name=\"fcsr\""), "{fpu}");
-        // Chunking: a 100-byte first chunk is "more follows",
-        // and the chunks reassemble to the whole CSR file.
+        // Chunking: offsets/lengths are HEX (see the qXfer
+        // handler) — a 0x100-byte first chunk is "more
+        // follows", and the chunks reassemble to the whole
+        // CSR file.
         let first = client.send("qXfer:features:read:riscv-64bit-csr.xml:0,100");
         assert!(first.starts_with('m'), "{first}");
         let rest = client.send("qXfer:features:read:riscv-64bit-csr.xml:100,4096");
@@ -1832,6 +1881,196 @@ mod tests {
         assert_eq!(client.send("p64"), "E01"); // reg 100 does not exist
         let _ = client.send("k");
         let _ = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+
+    /// Fetch a feature file the way gdb does: `qXfer` offsets
+    /// and lengths are HEX, following `m` (more) replies with
+    /// the next offset until the `l` (last) reply. Bounded so
+    /// a stub that repeats chunks fails fast instead of
+    /// looping forever.
+    fn fetch_xfer(client: &mut TestClient, file: &str, chunk_hex: &str) -> String {
+        let mut out = String::new();
+        let mut offset = 0usize;
+        for _ in 0..64 {
+            let reply = client.send(&format!(
+                "qXfer:features:read:{file}:{offset:x},{chunk_hex}"
+            ));
+            let (prefix, chunk) = reply.split_at(1);
+            out.push_str(chunk);
+            match prefix {
+                "m" => offset += chunk.len(),
+                "l" => return out,
+                other => panic!("{file}: unexpected qXfer prefix {other:?}: {reply}"),
+            }
+        }
+        panic!("{file}: qXfer did not finish in 64 chunks (stub repeating chunks?)");
+    }
+
+    #[test]
+    fn qxfer_hex_offsets_reassemble_all_feature_files() {
+        // Regression test for the on-box gdb-multiarch failure:
+        // gdb sends qXfer offsets/lengths in HEX (remote
+        // protocol), but the stub parsed them as decimal. With
+        // gdb's usual 0x1000 chunk, "1000" parsed as 1000
+        // bytes, and the next offset "3e8" did not parse at all
+        // and fell back to 0 — so gdb reassembled the first
+        // 1000 bytes twice and the file parsed as malformed
+        // XML ("Parsing riscv-64bit-cpu.xml failed"); with the
+        // description unloaded gdb fell back to its 33-register
+        // set and the stub's 100-register `g` reply then looked
+        // too long. That `g` error was a consequence, not a
+        // second bug — the `g` layout stays at 100 registers.
+        let files = [
+            ("target.xml", TARGET_XML.to_string()),
+            ("riscv-64bit-cpu.xml", CPU_XML.to_string()),
+            ("riscv-64bit-fpu.xml", FPU_XML.to_string()),
+            ("riscv-64bit-csr.xml", csr_xml()),
+        ];
+        let (port, rx) = run_server();
+        let mut client = TestClient::connect(port);
+        for (name, original) in &files {
+            // gdb's chunk (0x1000) and a small chunk (0x100)
+            // that forces several rounds on every file.
+            for chunk_hex in ["1000", "100"] {
+                let got = fetch_xfer(&mut client, name, chunk_hex);
+                assert_eq!(got, *original, "{name} with chunk 0x{chunk_hex}");
+            }
+        }
+        let _ = client.send("k");
+        let _ = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+
+    /// Minimal XML well-formedness check (no XML parser is
+    /// available offline and none is added for this): balanced
+    /// tags, quote-balanced attributes, matched open/close
+    /// names. The three consts were also checked with a real
+    /// parser (Python xml.etree) during development.
+    fn assert_xml_well_formed(doc: &str, what: &str) {
+        assert!(doc.starts_with("<?xml"), "{what}: missing xml declaration");
+        let bytes = doc.as_bytes();
+        let mut stack: Vec<String> = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] != b'<' {
+                i += 1;
+                continue;
+            }
+            if doc[i..].starts_with("<?") {
+                let end = doc[i..]
+                    .find("?>")
+                    .unwrap_or_else(|| panic!("{what}: unterminated processing instruction"));
+                i += end + 2;
+                continue;
+            }
+            if doc[i..].starts_with("<!--") {
+                let end = doc[i..]
+                    .find("-->")
+                    .unwrap_or_else(|| panic!("{what}: unterminated comment"));
+                i += end + 3;
+                continue;
+            }
+            if doc[i..].starts_with("<!DOCTYPE") {
+                // Scan to '>' honouring quotes (no internal
+                // subset in these documents).
+                let mut j = i + 1;
+                let mut quote = 0u8;
+                while j < bytes.len() {
+                    match bytes[j] {
+                        b'"' | b'\'' if quote == 0 => quote = bytes[j],
+                        b if b == quote => quote = 0,
+                        b'>' if quote == 0 => break,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                assert!(j < bytes.len(), "{what}: unterminated DOCTYPE");
+                i = j + 1;
+                continue;
+            }
+            if doc[i..].starts_with("</") {
+                let end = doc[i..]
+                    .find('>')
+                    .unwrap_or_else(|| panic!("{what}: unterminated close tag"));
+                let name = doc[i + 2..i + end].trim();
+                assert_eq!(
+                    stack.pop().as_deref(),
+                    Some(name),
+                    "{what}: mismatched close </{name}>"
+                );
+                i += end + 1;
+                continue;
+            }
+            // Opening (possibly self-closing) tag: scan to '>'
+            // honouring quotes so a '>' inside an attribute
+            // value cannot end the tag early.
+            let mut j = i + 1;
+            let mut quote = 0u8;
+            while j < bytes.len() {
+                match bytes[j] {
+                    b'"' | b'\'' if quote == 0 => quote = bytes[j],
+                    b if b == quote => quote = 0,
+                    b'>' if quote == 0 => break,
+                    _ => {}
+                }
+                j += 1;
+            }
+            assert!(j < bytes.len(), "{what}: unterminated tag");
+            let inner = &doc[i + 1..j];
+            let self_closing = inner.trim_end().ends_with('/');
+            let name: String = inner
+                .trim_start()
+                .chars()
+                .take_while(|c| !c.is_whitespace() && *c != '/' && *c != '>')
+                .collect();
+            assert!(!name.is_empty(), "{what}: empty tag name in <{inner}>");
+            if !self_closing {
+                stack.push(name);
+            }
+            i = j + 1;
+        }
+        assert!(stack.is_empty(), "{what}: unclosed tags: {stack:?}");
+    }
+
+    /// The `regnum="N"` values in a feature file, in order.
+    fn regnums(doc: &str) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut rest = doc;
+        while let Some(pos) = rest.find("regnum=\"") {
+            let after = &rest[pos + 8..];
+            let end = after.find('"').unwrap();
+            out.push(after[..end].parse().unwrap());
+            rest = &after[end + 1..];
+        }
+        out
+    }
+
+    #[test]
+    fn gdb_feature_xml_is_well_formed_and_regnums_contiguous() {
+        let csr = csr_xml();
+        for (what, doc) in [
+            ("target.xml", TARGET_XML),
+            ("riscv-64bit-cpu.xml", CPU_XML),
+            ("riscv-64bit-fpu.xml", FPU_XML),
+            ("riscv-64bit-csr.xml", csr.as_str()),
+        ] {
+            assert_xml_well_formed(doc, what);
+        }
+        // target.xml's includes name exactly the files served.
+        for href in [
+            "riscv-64bit-cpu.xml",
+            "riscv-64bit-fpu.xml",
+            "riscv-64bit-csr.xml",
+        ] {
+            assert!(
+                TARGET_XML.contains(&format!("<xi:include href=\"{href}\"/>")),
+                "target.xml is missing include for {href}"
+            );
+        }
+        // Register numbers are contiguous and cover the whole
+        // `g` layout: 0..=32 cpu, 33..=65 fpu, 66..=99 csr.
+        assert_eq!(regnums(CPU_XML), (0..=32).collect::<Vec<_>>());
+        assert_eq!(regnums(FPU_XML), (33..=65).collect::<Vec<_>>());
+        assert_eq!(regnums(&csr), (66..=99).collect::<Vec<_>>());
     }
 
     #[test]
