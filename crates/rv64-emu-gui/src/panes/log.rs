@@ -2,11 +2,11 @@
 //!
 //! Load / run / pause / fault / machine events land here with
 //! a level, newest at the bottom, filterable (all levels /
-//! info+ / warn+, as the mockup draws it) and clearable. The
-//! mockup's typed monitor line at the foot of this pane is a
-//! later stage — it needs real monitor commands behind it
-//! (Debug stage), and a prompt that does nothing would be a
-//! dead control.
+//! info+ / warn+, as the mockup draws it) and clearable.
+//! Stage 4 adds the mockup's typed monitor line at the foot:
+//! `(risky)` prompt, Enter submits, output lands in the log
+//! above it. Commands are real (see the emulator thread's
+//! monitor); the pane only owns the draft text.
 
 use cosmic::iced::Length;
 use cosmic::widget::{self, Id as WidgetId};
@@ -91,12 +91,22 @@ pub struct LogEntry {
 pub enum Message {
     SetFilter(LevelFilter),
     Clear,
+    MonitorChanged(String),
+    MonitorSubmit,
+}
+
+/// What the pane needs the shell to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    /// Run this monitor line against the guest.
+    Monitor(String),
 }
 
 #[derive(Debug, Default)]
 pub struct LogPane {
     entries: Vec<LogEntry>,
     filter: LevelFilter,
+    monitor_text: String,
 }
 
 impl LogPane {
@@ -141,10 +151,28 @@ impl LogPane {
         self.filter
     }
 
-    pub fn update(&mut self, message: Message) {
+    pub fn update(&mut self, message: Message) -> Option<Action> {
         match message {
-            Message::SetFilter(filter) => self.filter = filter,
-            Message::Clear => self.entries.clear(),
+            Message::SetFilter(filter) => {
+                self.filter = filter;
+                None
+            }
+            Message::Clear => {
+                self.entries.clear();
+                None
+            }
+            Message::MonitorChanged(v) => {
+                self.monitor_text = v;
+                None
+            }
+            Message::MonitorSubmit => {
+                let text = self.monitor_text.trim().to_string();
+                if text.is_empty() {
+                    return None;
+                }
+                self.monitor_text.clear();
+                Some(Action::Monitor(text))
+            }
         }
     }
 
@@ -209,6 +237,21 @@ impl LogPane {
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .into(),
+            widget::row(vec![
+                widget::text("(risky)")
+                    .size(13)
+                    .font(cosmic::iced::Font::MONOSPACE)
+                    .class(theme::text_color(theme::MINT))
+                    .into(),
+                widget::text_input("monitor — try: help", self.monitor_text.as_str())
+                    .on_input(Message::MonitorChanged)
+                    .on_submit(|_| Message::MonitorSubmit)
+                    .width(Length::Fill)
+                    .into(),
+            ])
+            .spacing(8)
+            .align_y(cosmic::iced::Alignment::Center)
+            .into(),
         ])
         .spacing(8)
         .padding(12)
@@ -245,9 +288,21 @@ mod tests {
             format!("line {}", 25),
             "oldest entries drop first"
         );
-        pane.update(Message::Clear);
+        let _ = pane.update(Message::Clear);
         assert!(pane.entries().is_empty());
-        pane.update(Message::SetFilter(LevelFilter::WarnPlus));
+        let _ = pane.update(Message::SetFilter(LevelFilter::WarnPlus));
         assert_eq!(pane.filter(), LevelFilter::WarnPlus);
+    }
+
+    #[test]
+    fn monitor_submit_emits_action_and_clears_draft() {
+        let mut pane = LogPane::new();
+        assert_eq!(pane.update(Message::MonitorSubmit), None);
+        let _ = pane.update(Message::MonitorChanged("  info registers ".to_string()));
+        assert_eq!(
+            pane.update(Message::MonitorSubmit),
+            Some(Action::Monitor("info registers".to_string()))
+        );
+        assert_eq!(pane.update(Message::MonitorSubmit), None);
     }
 }

@@ -1,4 +1,6 @@
 mod app;
+mod debug;
+mod disasm;
 mod emu_thread;
 mod host_ram;
 mod machine;

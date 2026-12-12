@@ -53,8 +53,8 @@ pub use plic::{Plic, PLIC_NUM_SOURCES};
 pub use sbi::{handle_sbi, SystemCpu};
 pub use snapshot::{SnapshotError, SnapshotHeader};
 pub use system::{
-    LoadError, LoadInfo, Segment, SnapshotInfo, SystemEmulator, SystemOutcome, SystemRunOptions,
-    SystemRunResult,
+    DebugHartSummary, LoadError, LoadInfo, Segment, SnapshotInfo, SystemEmulator, SystemOutcome,
+    SystemRunOptions, SystemRunResult,
 };
 pub use uart::Uart;
 pub use virtio::{

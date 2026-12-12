@@ -70,7 +70,7 @@ use cosmic::iced::{event, keyboard, mouse, window, Length, Point};
 use cosmic::widget::{self, Id as WidgetId};
 use cosmic::{Application, Element};
 
-use crate::emu_thread::{spawn_emulator, Command, EmuMode, Event, StatusSnapshot};
+use crate::emu_thread::{spawn_emulator_with_detach, Command, EmuMode, Event, StatusSnapshot};
 use crate::host_ram;
 use crate::machine::{
     self, Engine, LoadKind, Machine, MachineConfig, MachineState, NetBackendCfg, SoundBackendCfg,
@@ -120,6 +120,7 @@ pub enum Message {
     Display(crate::panes::display::Message),
     Serial(crate::panes::serial::Message),
     Log(crate::panes::log::Message),
+    Debug(crate::panes::debug::Message),
     Hardware(crate::panes::hardware::Message),
     // File dialogs (Browse pickers). Picked = fill the config
     // field and load; cancelled = change nothing; failed = note.
@@ -359,6 +360,15 @@ pub struct App {
     pending_run: bool,
     /// Step was pressed while powered off: step once loaded.
     pending_step: bool,
+    /// Run-until was pressed while powered off: arm it once
+    /// the load lands (stage 4).
+    pending_run_until: Option<u64>,
+    /// Debug Step-hart was pressed while powered off.
+    pending_debug_step: Option<usize>,
+    /// GDB detach flag shared with the emulator thread: the
+    /// only channel that reaches it inside the stub's serve
+    /// loop (stage 4).
+    gdb_detach: std::sync::Arc<std::sync::atomic::AtomicBool>,
     mips: MipsTracker,
     /// Which title-bar panes are out in their own windows
     /// (stage 2 state model; see `panes::PaneHomes`).
@@ -463,12 +473,21 @@ impl App {
                 if self.pending_run {
                     self.pending_run = false;
                     self.send(Command::Run);
+                } else if let Some(addr) = self.pending_run_until.take() {
+                    self.send(Command::DebugRunUntil(addr));
+                } else if let Some(hart) = self.pending_debug_step.take() {
+                    self.send(Command::DebugStep { hart });
+                    self.request_debug_snapshot();
                 } else if self.pending_step {
                     self.pending_step = false;
                     self.send(Command::Step);
+                    self.request_debug_snapshot();
+                } else {
+                    self.request_debug_snapshot();
                 }
             }
             Event::Status(s) => {
+                let was_running = self.status.running;
                 self.mips.on_status(s.instret, s.running);
                 if s.loaded && self.active_state() != MachineState::Finished {
                     self.set_active_state(if s.running {
@@ -477,7 +496,13 @@ impl App {
                         MachineState::Paused
                     });
                 }
+                let now_running = s.running;
                 self.status = *s;
+                if was_running && !now_running {
+                    // Just paused (toggle, budget, fault): the
+                    // Debug panes refresh to the stopped state.
+                    self.request_debug_snapshot();
+                }
             }
             Event::Output(bytes) => {
                 if self.serial.push_output(&bytes) {
@@ -490,6 +515,8 @@ impl App {
             Event::Error(msg) => {
                 self.pending_run = false;
                 self.pending_step = false;
+                self.pending_run_until = None;
+                self.pending_debug_step = None;
                 self.note_error(msg);
                 effects.log_grew = true;
             }
@@ -500,6 +527,8 @@ impl App {
             Event::Finished { code, reason } => {
                 self.pending_run = false;
                 self.pending_step = false;
+                self.pending_run_until = None;
+                self.pending_debug_step = None;
                 self.set_active_state(MachineState::Finished);
                 let text = match code {
                     Some(c) => format!("Finished: {reason} (exit {c})"),
@@ -513,6 +542,7 @@ impl App {
                     self.note_info(text);
                 }
                 effects.log_grew = true;
+                self.request_debug_snapshot();
             }
             Event::Stopped => {
                 // The thread's reply to Command::Stop. It arrives
@@ -529,8 +559,62 @@ impl App {
                 if self.active_state().is_loaded() {
                     self.set_active_state(MachineState::PoweredOff);
                 }
+                self.request_debug_snapshot();
+            }
+            Event::DebugStopped(stop) => {
+                self.set_active_state(MachineState::Paused);
+                self.debug.note_stop(&stop);
+                self.note_info(stop.describe());
+                effects.log_grew = true;
+                self.request_debug_snapshot();
+            }
+            Event::DebugSnapshot(snap) => {
+                if self.debug.on_snapshot(*snap)
+                    == Some(crate::panes::debug::Action::RequestSnapshot)
+                {
+                    self.request_debug_snapshot();
+                }
+            }
+            Event::MonitorOutput(lines) => {
+                for line in lines {
+                    if line.starts_with("error:") {
+                        self.log.error(line);
+                    } else {
+                        self.log.info(line);
+                    }
+                }
+                effects.log_grew = true;
+            }
+            Event::GdbListening { port } => {
+                self.debug
+                    .set_gdb_state(crate::panes::debug::GdbUiState::Listening(port));
+                self.note_info(format!(
+                    "GDB stub listening on 127.0.0.1:{port} — connect with: gdb-multiarch -ex 'target remote :{port}'"
+                ));
+                effects.log_grew = true;
+            }
+            Event::GdbAttached { port } => {
+                self.debug
+                    .set_gdb_state(crate::panes::debug::GdbUiState::Attached(port));
+                self.note_info(format!(
+                    "GDB client attached on :{port} — the stub has execution; detach from the Debug pane or the client."
+                ));
+                effects.log_grew = true;
+            }
+            Event::GdbDetached { reason } => {
+                self.debug
+                    .set_gdb_state(crate::panes::debug::GdbUiState::Off);
+                self.note_info(reason);
+                effects.log_grew = true;
+                self.request_debug_snapshot();
             }
         }
+    }
+
+    /// Ask the thread for a Debug pane snapshot (queued FIFO,
+    /// so it captures after any command already sent).
+    fn request_debug_snapshot(&self) {
+        self.send(Command::DebugSnapshot(self.debug.snapshot_request()));
     }
 
     /// Drain the emulator event channel.
@@ -825,6 +909,12 @@ impl App {
         self.status = StatusSnapshot::unloaded();
         self.loaded_mode = None;
         self.mips.reset();
+        let (bps, wps) = self.debug.armed_count();
+        if bps + wps > 0 {
+            self.log.warn(format!(
+                "{bps} breakpoint(s) and {wps} watchpoint(s) stay armed across the machine switch"
+            ));
+        }
         let machine = self.active_machine();
         self.note_info(format!(
             "Selected {} ({}).",
@@ -988,6 +1078,9 @@ impl App {
         }
         let (id, spawn) = window::open(Self::pane_window_settings(pane));
         self.pane_windows.push((pane, id));
+        if pane == PaneId::Debug {
+            self.request_debug_snapshot();
+        }
         debug_assert_eq!(
             self.homes.detached_panes().len(),
             self.pane_windows.len(),
@@ -1135,7 +1228,7 @@ impl Application for App {
         let config_path = machine::config_path();
         let first_run = !config_path.exists();
         let loaded = machine::load_machines(&config_path);
-        let (cmd_tx, evt_rx) = spawn_emulator();
+        let (cmd_tx, evt_rx, gdb_detach) = spawn_emulator_with_detach();
         // Guest RAM steps are capped by the host's RAM, leaving a
         // reserve for the host OS (see `host_ram`).
         let host_ram_mb = host_ram::host_total_mb();
@@ -1178,6 +1271,9 @@ impl Application for App {
             dialog: None,
             pending_run: false,
             pending_step: false,
+            pending_run_until: None,
+            pending_debug_step: None,
+            gdb_detach,
             mips: MipsTracker::new(),
             homes: PaneHomes::startup(),
             pane_windows: vec![(PaneId::Display, display_id)],
@@ -1569,6 +1665,9 @@ impl App {
                     }
                 } else {
                     self.view = pane;
+                    if pane == PaneId::Debug {
+                        self.request_debug_snapshot();
+                    }
                     Task::none()
                 }
             }
@@ -1684,7 +1783,13 @@ impl App {
                 Task::none()
             }
             Message::Log(msg) => {
-                self.log.update(msg);
+                if let Some(crate::panes::log::Action::Monitor(text)) = self.log.update(msg) {
+                    self.monitor_line(text);
+                }
+                Task::none()
+            }
+            Message::Debug(msg) => {
+                self.debug_message(msg);
                 Task::none()
             }
             Message::Hardware(msg) => self.hardware_message(msg),
@@ -1791,6 +1896,115 @@ impl App {
             }
             _ => Task::none(),
         }
+    }
+
+    /// Debug pane actions (stage 4).
+    fn debug_message(&mut self, msg: crate::panes::debug::Message) {
+        use crate::panes::debug::Action;
+        match self.debug.update(msg) {
+            Some(Action::Arm) => {
+                let (bps, wps) = self.debug.armed_count();
+                self.send(Command::DebugArm {
+                    breakpoints: self.debug.breakpoints().to_vec(),
+                    watchpoints: self.debug.watchpoints().to_vec(),
+                });
+                self.log.debug(format!(
+                    "debug stops armed: {bps} breakpoint(s), {wps} watchpoint(s)"
+                ));
+            }
+            Some(Action::RunUntil(addr)) => match self.active_state() {
+                MachineState::Paused | MachineState::Running => {
+                    self.send(Command::DebugRunUntil(addr));
+                    self.note_info(format!("Running until {addr:#x}…"));
+                }
+                MachineState::PoweredOff => {
+                    if self.load_active(None) {
+                        self.pending_run_until = Some(addr);
+                        self.note_info(format!("Booting, then running until {addr:#x}…"));
+                    }
+                }
+                MachineState::Finished => {
+                    self.note_warn("Guest finished — Reset or Run to boot fresh first.");
+                }
+            },
+            Some(Action::StepHart(hart)) => match self.active_state() {
+                MachineState::Paused | MachineState::Running => {
+                    self.send(Command::DebugStep { hart });
+                    self.request_debug_snapshot();
+                }
+                MachineState::PoweredOff => {
+                    if self.load_active(None) {
+                        self.pending_debug_step = Some(hart);
+                    }
+                }
+                MachineState::Finished => {
+                    self.note_warn("Guest finished — Reset or Run to boot fresh before stepping.");
+                }
+            },
+            Some(Action::RequestSnapshot) => self.request_debug_snapshot(),
+            Some(Action::AttachGdb(port)) => {
+                if self.active_state().is_loaded() {
+                    self.send(Command::AttachGdb { port });
+                } else {
+                    self.note_warn("Load a system-mode guest before attaching GDB.");
+                }
+            }
+            Some(Action::DetachGdb) => {
+                // The flag reaches a connected session inside
+                // the stub's serve loop; the command cancels a
+                // pending listen.
+                self.gdb_detach
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                self.send(Command::DetachGdb);
+            }
+            None => {}
+        }
+    }
+
+    /// One Emulator Log monitor line (stage 4). `savevm` is
+    /// routed here because it needs the machine's snapshot
+    /// directory; everything else goes to the thread.
+    fn monitor_line(&mut self, text: String) {
+        self.log.info(format!("(risky) {text}"));
+        let parts: Vec<&str> = text.split_whitespace().collect();
+        if parts.first() == Some(&"savevm") {
+            match parts.as_slice() {
+                ["savevm", name]
+                    if !name.is_empty()
+                        && name
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                        && !name.contains("..") =>
+                {
+                    let machine = self.active_config().name.replace(['/', '\\'], "_");
+                    let dir = self
+                        .config_path
+                        .parent()
+                        .map(|p| p.join("snapshots").join(machine))
+                        .unwrap_or_else(|| PathBuf::from("snapshots"));
+                    match std::fs::create_dir_all(&dir) {
+                        Ok(()) => {
+                            let path = dir.join(format!("{name}.snap"));
+                            self.send(Command::SaveSnapshot {
+                                path: path.display().to_string(),
+                            });
+                        }
+                        Err(e) => self.note_error(format!(
+                            "cannot create snapshot directory {}: {e}",
+                            dir.display()
+                        )),
+                    }
+                }
+                _ => self
+                    .log
+                    .error("error: usage: savevm <name> (letters, digits, - _ .)"),
+            }
+            return;
+        }
+        self.send(Command::Monitor {
+            hart: self.debug.hart(),
+            text,
+        });
     }
 
     /// Hardware form edits: apply to the active config and
@@ -2027,7 +2241,13 @@ impl App {
                 .view(self.loaded_mode == Some(EmuMode::User))
                 .map(Message::Serial),
             PaneId::Log => self.log.view().map(Message::Log),
-            PaneId::Debug => self.debug.view(&self.status),
+            PaneId::Debug => self
+                .debug
+                .view(crate::panes::debug::Ctx {
+                    loaded: self.status.loaded,
+                    system_mode: self.loaded_mode != Some(EmuMode::User),
+                })
+                .map(Message::Debug),
             PaneId::Hardware => self
                 .hardware
                 .view(crate::panes::hardware::Ctx {
@@ -2083,34 +2303,55 @@ impl App {
 
     fn toolbar_view(&self) -> Element<'_, Message> {
         let state = self.active_state();
+        // While the GDB stub owns execution the run controls
+        // are disabled, not silently queued (stage 4).
+        let gdb_active = self.debug.gdb_state() != crate::panes::debug::GdbUiState::Off;
+        let mut items: Vec<Element<'_, Message>> = Vec::new();
+        let mut run_pause = widget::button::text(run_pause_label(state))
+            .class(theme::run_pause_class(state == MachineState::Running));
+        if !gdb_active {
+            run_pause = run_pause.on_press(Message::RunPauseToggle);
+        }
+        items.push(run_pause.into());
+        for (label, message) in [
+            ("Step", Message::Step),
+            ("Reset", Message::Reset),
+            ("Stop", Message::Stop),
+        ] {
+            let mut button = widget::button::text(label);
+            if !gdb_active {
+                button = button.on_press(message);
+            }
+            items.push(button.into());
+        }
+        if gdb_active {
+            items.push(
+                widget::text("GDB stub has execution — detach in Debug")
+                    .size(13)
+                    .class(theme::text_color(theme::AMBER))
+                    .into(),
+            );
+        }
+        items.extend([
+            widget::text("Speed (instr/s):").size(13).into(),
+            widget::text_input("1000000", self.speed_text.as_str())
+                .on_input(Message::SpeedChanged)
+                .width(Length::Fixed(110.0))
+                .into(),
+            widget::text("Budget (instr):").size(13).into(),
+            widget::text_input("empty = none", self.budget_text.as_str())
+                .on_input(Message::BudgetChanged)
+                .width(Length::Fixed(110.0))
+                .into(),
+            widget::button::text("Apply")
+                .on_press(Message::ApplySpeedBudget)
+                .into(),
+        ]);
         widget::container(
-            widget::row(vec![
-                widget::button::text(run_pause_label(state))
-                    .class(theme::run_pause_class(state == MachineState::Running))
-                    .on_press(Message::RunPauseToggle)
-                    .into(),
-                widget::button::text("Step").on_press(Message::Step).into(),
-                widget::button::text("Reset")
-                    .on_press(Message::Reset)
-                    .into(),
-                widget::button::text("Stop").on_press(Message::Stop).into(),
-                widget::text("Speed (instr/s):").size(13).into(),
-                widget::text_input("1000000", self.speed_text.as_str())
-                    .on_input(Message::SpeedChanged)
-                    .width(Length::Fixed(110.0))
-                    .into(),
-                widget::text("Budget (instr):").size(13).into(),
-                widget::text_input("empty = none", self.budget_text.as_str())
-                    .on_input(Message::BudgetChanged)
-                    .width(Length::Fixed(110.0))
-                    .into(),
-                widget::button::text("Apply")
-                    .on_press(Message::ApplySpeedBudget)
-                    .into(),
-            ])
-            .spacing(8)
-            .align_y(cosmic::iced::Alignment::Center)
-            .padding([8, 12]),
+            widget::row(items)
+                .spacing(8)
+                .align_y(cosmic::iced::Alignment::Center)
+                .padding([8, 12]),
         )
         .class(theme::flat(theme::PANEL))
         .width(Length::Fill)
@@ -2220,7 +2461,7 @@ mod tests {
     /// and a temp config path — tests never touch the real
     /// config file.
     fn test_app() -> App {
-        let (cmd_tx, evt_rx) = spawn_emulator();
+        let (cmd_tx, evt_rx, gdb_detach) = spawn_emulator_with_detach();
         App {
             core: Core::default(),
             cmd_tx,
@@ -2247,6 +2488,9 @@ mod tests {
             dialog: None,
             pending_run: false,
             pending_step: false,
+            pending_run_until: None,
+            pending_debug_step: None,
+            gdb_detach,
             mips: MipsTracker::new(),
             // Tests start all-docked; the startup Display
             // detach is exercised explicitly where it matters.
@@ -2437,11 +2681,7 @@ mod tests {
             running,
             pc: 0x8000_0000,
             privilege: "Supervisor".to_string(),
-            cycles: 0,
             instret: 0,
-            halted: false,
-            exit_code: None,
-            regs: [0; 32],
             hart: 0,
             harts: 1,
             satp: 0,

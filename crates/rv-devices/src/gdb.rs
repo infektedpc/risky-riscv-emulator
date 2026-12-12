@@ -89,7 +89,10 @@
 //! non-stop mode (`vCont;t` is answered only because the
 //! target is already stopped — it is not non-stop), no symbol
 //! lookup (`qSymbol` is answered `OK` and ignored), no
-//! detach-keep-running. The stub binds loopback only; do not
+//! detach-keep-running from the client side. The host can
+//! detach its own stub via `serve_interruptible` (GUI stage
+//! 4): the guest state survives and the GUI resumes control.
+//! The stub binds loopback only; do not
 //! expose the port beyond the machine running the emulator.
 
 use std::collections::{HashSet, VecDeque};
@@ -456,7 +459,7 @@ pub fn format_pte_walk(walk: &PteWalk) -> String {
     out
 }
 
-/// What [`GdbServer::read_packet`] returned.
+/// What [`GdbServer::read_packet_timeout`] returned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Incoming {
     /// A complete packet payload, as raw bytes. Text packets
@@ -467,6 +470,10 @@ enum Incoming {
     Interrupt,
     /// The client closed the connection.
     Closed,
+    /// No packet arrived within the read timeout (only from
+    /// the interruptible serve loop, which polls a host
+    /// detach flag between packets).
+    Timeout,
 }
 
 /// The stub server: one accepted TCP connection plus the
@@ -525,6 +532,9 @@ impl GdbServer {
 
     /// Read one raw byte, from the pending buffer first.
     /// `timeout` is applied to the socket read (None = block).
+    /// `Ok(None)` is EOF; a read timeout is reported as an
+    /// error of kind `TimedOut` so the interruptible serve
+    /// loop can tell "client quiet" from "client gone".
     fn read_byte(&mut self, timeout: Option<Duration>) -> std::io::Result<Option<u8>> {
         if let Some(b) = self.pending.pop_front() {
             return Ok(Some(b));
@@ -534,21 +544,29 @@ impl GdbServer {
         match self.stream.read(&mut buf) {
             Ok(0) => Ok(None), // EOF
             Ok(_) => Ok(Some(buf[0])),
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
-            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "gdb read timeout",
+            )),
             Err(e) => Err(e),
         }
     }
 
-    /// Read one packet payload (blocking). Handles `+`/`-` acks
-    /// from the client, checksum failures (NACK + retry), and a
-    /// Ctrl-C byte arriving outside a packet.
-    fn read_packet(&mut self) -> std::io::Result<Incoming> {
+    /// Read one packet payload. With `timeout`, the wait for
+    /// the packet's first byte is bounded and expiry returns
+    /// [`Incoming::Timeout`]; once a packet starts, its bytes
+    /// are read blocking (a half-sent packet is the client's
+    /// to finish). Handles `+`/`-` acks from the client,
+    /// checksum failures (NACK + retry), and a Ctrl-C byte
+    /// arriving outside a packet.
+    fn read_packet_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<Incoming> {
         loop {
             // Find the start of a packet, skipping acks.
-            let b = match self.read_byte(None)? {
-                None => return Ok(Incoming::Closed),
-                Some(b) => b,
+            let b = match self.read_byte(timeout) {
+                Ok(Some(b)) => b,
+                Ok(None) => return Ok(Incoming::Closed),
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return Ok(Incoming::Timeout),
+                Err(e) => return Err(e),
             };
             match b {
                 0x03 => return Ok(Incoming::Interrupt),
@@ -611,7 +629,7 @@ impl GdbServer {
 
     /// Non-blocking check for a Ctrl-C (or any client bytes)
     /// during a continue. Bytes read here go into `pending`,
-    /// so the next `read_packet` sees them. Returns true when
+    /// so the next packet read sees them. Returns true when
     /// anything arrived (an interrupt, or a packet to handle).
     fn poll_client(&mut self) -> bool {
         if !self.pending.is_empty() {
@@ -634,7 +652,7 @@ impl GdbServer {
     /// Drop Ctrl-C bytes the interrupt poll already consumed
     /// into `pending`. The poll reads the interrupt that stopped
     /// a continue; if the byte stayed queued, the next
-    /// `read_packet` would report a second, stale interrupt and
+    /// the next packet read would report a second, stale interrupt and
     /// answer the client's next packet with a stop reply instead
     /// of an ack (found by the live RustOS proof: the `g` after
     /// a Ctrl-C got `$` where it expected `+`). Only leading
@@ -1159,6 +1177,28 @@ impl GdbServer {
         max_steps: u64,
         blocks: bool,
     ) -> SystemRunResult {
+        self.serve_interruptible(target, max_steps, blocks, None)
+    }
+
+    /// [`GdbServer::serve`] with a host detach flag (GUI stage
+    /// 4 Attach GDB): when `interrupt` is set, the loop
+    /// returns promptly — between packets (200 ms read
+    /// timeout) and during a continue (checked with the
+    /// Ctrl-C poll) — with outcome
+    /// `Failed("detached by host")`. The guest state is
+    /// untouched; the caller tells a host detach from a
+    /// client disconnect by the flag it owns. Without the
+    /// flag this is exactly `serve`.
+    pub fn serve_interruptible<T: GdbTarget>(
+        &mut self,
+        target: &mut T,
+        max_steps: u64,
+        blocks: bool,
+        interrupt: Option<&std::sync::atomic::AtomicBool>,
+    ) -> SystemRunResult {
+        let interrupted = |interrupt: Option<&std::sync::atomic::AtomicBool>| {
+            interrupt.is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst))
+        };
         let mut steps: u64 = 0;
         let mut ended: Option<SystemOutcome> = None;
         // Initial stop: the client attached to a stopped target.
@@ -1169,16 +1209,24 @@ impl GdbServer {
             };
         }
         loop {
-            let incoming = match self.read_packet() {
-                Ok(i) => i,
-                Err(_) => {
-                    return SystemRunResult {
-                        outcome: SystemOutcome::Failed("GDB client disconnected".to_string()),
-                        steps,
-                    };
-                }
-            };
+            if interrupted(interrupt) {
+                return SystemRunResult {
+                    outcome: SystemOutcome::Failed("detached by host".to_string()),
+                    steps,
+                };
+            }
+            let incoming =
+                match self.read_packet_timeout(interrupt.map(|_| Duration::from_millis(200))) {
+                    Ok(i) => i,
+                    Err(_) => {
+                        return SystemRunResult {
+                            outcome: SystemOutcome::Failed("GDB client disconnected".to_string()),
+                            steps,
+                        };
+                    }
+                };
             let packet = match incoming {
+                Incoming::Timeout => continue,
                 Incoming::Closed => {
                     return SystemRunResult {
                         outcome: SystemOutcome::Failed("GDB client disconnected".to_string()),
@@ -1313,7 +1361,9 @@ impl GdbServer {
                                     ended = Some(SystemOutcome::MaxSteps);
                                     break;
                                 }
-                                if rounds.is_multiple_of(256) && self.poll_client() {
+                                if rounds.is_multiple_of(256)
+                                    && (interrupted(interrupt) || self.poll_client())
+                                {
                                     break;
                                 }
                             }
@@ -1888,7 +1938,7 @@ mod tests {
     fn ctrl_c_then_query_works() {
         // Regression test for a live-proof failure: the Ctrl-C
         // byte the continue poll consumed stayed queued, so the
-        // next `read_packet` re-reported it as a second interrupt
+        // next packet read re-reported it as a second interrupt
         // and the client's `g` got a stop packet (`$`) where it
         // expected its ack (`+`). The `g` after the interrupt
         // must return registers.

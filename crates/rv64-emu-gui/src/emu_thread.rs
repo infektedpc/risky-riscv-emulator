@@ -33,12 +33,23 @@
 //!   virtio-gpu scanout when a scanout is active, else the
 //!   memory-mapped framebuffer), converted XRGB8888 -> RGBA.
 
+use std::collections::HashSet;
+use std::net::TcpListener;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use rv_core::{MemoryBus, Watchpoint};
+use rv_devices::gdb::{format_pte_walk, GdbServer, CSR_REGS};
 use rv_devices::{InputEvent, SystemEmulator, SystemOutcome, SystemRunOptions};
 use rv_linux_user::{RunOptions, RunOutcome, UserEmulator};
 
+use crate::debug::{
+    hexdump, parse_addr, parse_len, BreakpointCfg, DebugSnapshot, DebugStop, HartDebug,
+    HartSummary, MemoryWindow, SnapshotRequest, WatchpointCfg,
+};
+use crate::disasm::disassemble;
 use crate::machine::MachineSettings;
 
 /// Which kind of guest is loaded.
@@ -89,11 +100,7 @@ pub struct StatusSnapshot {
     pub running: bool,
     pub pc: u64,
     pub privilege: String,
-    pub cycles: u64,
     pub instret: u64,
-    pub halted: bool,
-    pub exit_code: Option<i64>,
-    pub regs: [u64; 32],
     pub hart: usize,
     pub harts: usize,
     pub satp: u64,
@@ -107,11 +114,7 @@ impl StatusSnapshot {
             running: false,
             pc: 0,
             privilege: "—".to_string(),
-            cycles: 0,
             instret: 0,
-            halted: false,
-            exit_code: None,
-            regs: [0; 32],
             hart: 0,
             harts: 0,
             satp: 0,
@@ -210,6 +213,54 @@ pub enum Command {
     RequestStatus,
     #[allow(dead_code)]
     RequestFrame,
+    /// Stage 4: the Debug pane's breakpoint / watchpoint
+    /// lists (the pane owns them; this replaces the thread's
+    /// armed copies). While any enabled breakpoint or
+    /// watchpoint is armed, system-mode runs step one
+    /// instruction per hart per round with blocks and the JIT
+    /// off, checking pc and the watchpoint latch after every
+    /// round — exact stops, at interpreter single-step speed.
+    DebugArm {
+        breakpoints: Vec<BreakpointCfg>,
+        watchpoints: Vec<WatchpointCfg>,
+    },
+    /// Stage 4: run and pause when any hart's pc reaches the
+    /// address (one-shot; cleared by any debug stop).
+    /// System mode only.
+    DebugRunUntil(u64),
+    /// Stage 4: step exactly one instruction on `hart`
+    /// (system mode; user mode steps its one hart).
+    DebugStep {
+        hart: usize,
+    },
+    /// Stage 4: capture the Debug pane's snapshot (registers,
+    /// disassembly window, memory window) between chunks.
+    DebugSnapshot(SnapshotRequest),
+    /// Stage 4: one Emulator Log monitor line. Answered with
+    /// `Event::MonitorOutput`. (`savevm` is routed by the
+    /// shell to `SaveSnapshot` — it needs the machine's
+    /// snapshot directory, which the thread does not know.)
+    Monitor {
+        hart: usize,
+        text: String,
+    },
+    /// Stage 4 (`savevm <name>`): write a snapshot file of
+    /// the loaded system-mode guest.
+    SaveSnapshot {
+        path: String,
+    },
+    /// Stage 4: listen for a GDB client on 127.0.0.1:`port`
+    /// (0 = ephemeral). The guest pauses; when a client
+    /// connects the stub takes over execution until the
+    /// client detaches or the shell sets the detach flag.
+    AttachGdb {
+        port: u16,
+    },
+    /// Stage 4: cancel a pending GDB listen. (Detaching a
+    /// connected client goes through the shared detach flag,
+    /// because this thread is inside the stub's serve loop
+    /// then and cannot read commands.)
+    DetachGdb,
 }
 
 /// Events from the emulator thread to the UI thread.
@@ -240,6 +291,29 @@ pub enum Event {
     /// in FIFO order it wipes stale output that was in flight
     /// when Stop was pressed.
     Stopped,
+    /// Stage 4: a breakpoint / watchpoint / run-until stopped
+    /// the guest; it is paused.
+    DebugStopped(DebugStop),
+    /// Stage 4: reply to `Command::DebugSnapshot`.
+    DebugSnapshot(Box<DebugSnapshot>),
+    /// Stage 4: monitor output lines for the Emulator Log.
+    MonitorOutput(Vec<String>),
+    /// Stage 4: the GDB stub is listening; the shell shows
+    /// the connect command.
+    GdbListening {
+        port: u16,
+    },
+    /// Stage 4: a GDB client connected; the stub has taken
+    /// over execution.
+    GdbAttached {
+        port: u16,
+    },
+    /// Stage 4: the stub is gone (client detached, host
+    /// detached, listen cancelled, or bind/accept failed);
+    /// the guest is paused and the GUI is back in control.
+    GdbDetached {
+        reason: String,
+    },
 }
 
 /// What was last loaded, kept so [`Command::Reset`] can reload it.
@@ -296,18 +370,14 @@ impl Loaded {
         }
     }
 
-    fn status(&mut self, running: bool, exit_code: Option<i64>) -> StatusSnapshot {
+    fn status(&mut self, running: bool) -> StatusSnapshot {
         match self {
             Loaded::User(e) => StatusSnapshot {
                 loaded: true,
                 running,
                 pc: e.cpu.pc,
                 privilege: format!("{:?}", e.cpu.privilege),
-                cycles: e.cpu.cycles,
                 instret: e.cpu.instret,
-                halted: e.cpu.halted,
-                exit_code,
-                regs: e.cpu.regs,
                 hart: 0,
                 harts: 1,
                 satp: 0,
@@ -318,11 +388,7 @@ impl Loaded {
                 running,
                 pc: e.cpu.pc,
                 privilege: format!("{:?}", e.cpu.privilege),
-                cycles: e.cpu.cycles,
                 instret: e.cpu.instret,
-                halted: e.cpu.halted,
-                exit_code,
-                regs: e.cpu.regs,
                 hart: 0,
                 harts: e.hart_count(),
                 satp: e.gdb_satp(0),
@@ -465,14 +531,27 @@ fn xrgb_to_rgba(width: u32, height: u32, xrgb: &[u8]) -> Frame {
 
 /// Spawn the emulator thread. Returns the command sender and the
 /// event receiver. The thread exits when all command senders drop.
+#[cfg(test)]
 pub fn spawn_emulator() -> (Sender<Command>, Receiver<Event>) {
+    let (tx, rx, _detach) = spawn_emulator_with_detach();
+    (tx, rx)
+}
+
+/// Like [`spawn_emulator`], plus the GDB detach flag: the
+/// shell sets it to end a connected stub session (the thread
+/// is inside the stub's serve loop then and cannot read
+/// commands, so the flag is the only channel that reaches
+/// it). The thread clears it when the session ends.
+pub fn spawn_emulator_with_detach() -> (Sender<Command>, Receiver<Event>, Arc<AtomicBool>) {
     let (cmd_tx, cmd_rx) = mpsc::channel::<Command>();
     let (evt_tx, evt_rx) = mpsc::channel::<Event>();
+    let detach = Arc::new(AtomicBool::new(false));
+    let thread_detach = detach.clone();
     std::thread::Builder::new()
         .name("rv64-emu".to_string())
-        .spawn(move || thread_main(cmd_rx, evt_tx))
+        .spawn(move || thread_main(cmd_rx, evt_tx, thread_detach))
         .expect("spawn emulator thread");
-    (cmd_tx, evt_rx)
+    (cmd_tx, evt_rx, detach)
 }
 
 struct ThreadState {
@@ -482,14 +561,24 @@ struct ThreadState {
     speed: u64,
     parallel: bool,
     budget: Option<u64>,
-    exit_code: Option<i64>,
     out_cursor: usize,
     err_cursor: usize,
     last_frame: Instant,
+    /// Stage 4 armed debug stops (the pane owns the lists;
+    /// these are the thread's copies, replaced wholesale by
+    /// `Command::DebugArm`).
+    breakpoints: Vec<BreakpointCfg>,
+    watchpoints: Vec<WatchpointCfg>,
+    run_until: Option<u64>,
+    /// Stage 4 GDB attach: pending listener + its port, and
+    /// the shell's detach flag.
+    gdb_listener: Option<TcpListener>,
+    gdb_port: Option<u16>,
+    gdb_detach: Arc<AtomicBool>,
 }
 
 impl ThreadState {
-    fn new() -> Self {
+    fn new(gdb_detach: Arc<AtomicBool>) -> Self {
         Self {
             loaded: None,
             last_load: None,
@@ -497,16 +586,21 @@ impl ThreadState {
             speed: 1_000_000,
             parallel: false,
             budget: None,
-            exit_code: None,
             out_cursor: 0,
             err_cursor: 0,
             last_frame: Instant::now() - Duration::from_secs(1),
+            breakpoints: Vec::new(),
+            watchpoints: Vec::new(),
+            run_until: None,
+            gdb_listener: None,
+            gdb_port: None,
+            gdb_detach,
         }
     }
 
     fn send_status(&mut self, tx: &Sender<Event>) {
         let snap = match &mut self.loaded {
-            Some(e) => e.status(self.running, self.exit_code),
+            Some(e) => e.status(self.running),
             None => StatusSnapshot::unloaded(),
         };
         let _ = tx.send(Event::Status(Box::new(snap)));
@@ -602,52 +696,592 @@ impl ThreadState {
             self.loaded = Some(loaded);
             self.last_load = Some(spec);
             self.running = false;
-            self.exit_code = None;
+            self.run_until = None;
             self.out_cursor = 0;
             self.err_cursor = 0;
+            // Armed watchpoints survive a (re)load: breakpoint
+            // addresses are how you debug a reboot.
+            self.install_watchpoints();
             let _ = tx.send(Event::Loaded { mode, entry });
             self.send_status(tx);
             self.maybe_frame(tx, true);
         }
     }
 
+    /// Any enabled breakpoint / watchpoint / run-until armed?
+    fn debug_armed(&self) -> bool {
+        self.run_until.is_some()
+            || self.breakpoints.iter().any(|b| b.enabled)
+            || self.watchpoints.iter().any(|w| w.enabled)
+    }
+
+    /// Install the enabled watchpoints on the loaded system
+    /// guest's buses (clears any latched hit).
+    fn install_watchpoints(&mut self) {
+        let wps: Vec<Watchpoint> = self
+            .watchpoints
+            .iter()
+            .filter(|w| w.enabled)
+            .map(|w| Watchpoint {
+                addr: w.addr,
+                len: w.len,
+                kind: w.kind,
+            })
+            .collect();
+        if let Some(Loaded::System(e)) = &mut self.loaded {
+            e.gdb_set_watchpoints(&wps);
+        }
+    }
+
+    /// The guest finished: shared tail of every run path.
+    fn finish(&mut self, code: Option<i64>, reason: String, tx: &Sender<Event>) {
+        self.running = false;
+        self.run_until = None;
+        self.drain_output(tx);
+        self.send_status(tx);
+        self.maybe_frame(tx, true);
+        let _ = tx.send(Event::Finished { code, reason });
+    }
+
+    /// Instruction budget: auto-pause at the limit.
+    fn budget_pause(&mut self, tx: &Sender<Event>) {
+        if let Some(budget) = self.budget {
+            if let Some(e) = &self.loaded {
+                let instret = match e {
+                    Loaded::User(u) => u.cpu.instret,
+                    Loaded::System(s) => s.cpu.instret,
+                };
+                if instret >= budget {
+                    self.running = false;
+                    let _ = tx.send(Event::Note(format!(
+                        "instruction budget reached ({budget} instret) — paused"
+                    )));
+                    self.send_status(tx);
+                }
+            }
+        }
+    }
+
     /// Run one chunk (or a single step) and emit the follow-up
     /// events. Returns true when the guest finished.
     fn run_some(&mut self, max_steps: u64, tx: &Sender<Event>) -> bool {
+        // Stage 4: armed debug stops need exact per-instruction
+        // checks, which the bulk runner (blocks / JIT /
+        // parallel) cannot give.
+        if self.debug_armed() && matches!(self.loaded, Some(Loaded::System(_))) {
+            return self.debug_run_chunk(max_steps, tx);
+        }
         let Some(loaded) = &mut self.loaded else {
             return false;
         };
         let finished = loaded.run_chunk(max_steps);
-        self.drain_output(tx);
         match finished {
             Some((code, reason)) => {
-                self.running = false;
-                self.exit_code = code;
-                self.send_status(tx);
-                self.maybe_frame(tx, true);
-                let _ = tx.send(Event::Finished { code, reason });
+                self.finish(code, reason, tx);
                 true
             }
             None => {
+                self.drain_output(tx);
                 self.send_status(tx);
                 self.maybe_frame(tx, false);
-                // Instruction budget: auto-pause at the limit.
-                if let Some(budget) = self.budget {
-                    if let Some(e) = &self.loaded {
-                        let instret = match e {
-                            Loaded::User(u) => u.cpu.instret,
-                            Loaded::System(s) => s.cpu.instret,
+                self.budget_pause(tx);
+                false
+            }
+        }
+    }
+
+    /// One chunk with debug stops armed (system mode): blocks
+    /// and the JIT off, one instruction per hart per round,
+    /// watchpoint latch and breakpoint pcs checked after
+    /// every round. The chunk is time-boxed so Pause stays
+    /// responsive even at unpaced speed. Returns true when
+    /// the guest finished.
+    fn debug_run_chunk(&mut self, max_steps: u64, tx: &Sender<Event>) -> bool {
+        let Some(Loaded::System(emu)) = &mut self.loaded else {
+            return false;
+        };
+        emu.set_debug_execution(false, false);
+        self.install_watchpoints();
+        let Some(Loaded::System(emu)) = &mut self.loaded else {
+            return false;
+        };
+        let mut bp_addrs: HashSet<u64> = self
+            .breakpoints
+            .iter()
+            .filter(|b| b.enabled)
+            .map(|b| b.addr)
+            .collect();
+        if let Some(addr) = self.run_until {
+            bp_addrs.insert(addr);
+        }
+        let started = Instant::now();
+        let mut retired_total: u64 = 0;
+        loop {
+            let (outcome, retired) = emu.gdb_step_round();
+            // Waiting rounds retire nothing on some harts; the
+            // max(1) keeps an all-WFI guest from spinning this
+            // chunk forever (time still advances per round).
+            retired_total += retired.max(1);
+            if let Some(outcome) = outcome {
+                let (code, reason) = match outcome {
+                    SystemOutcome::Halted(code) => (Some(code), format!("halted ({code})")),
+                    SystemOutcome::Failed(msg) => (None, format!("failed: {msg}")),
+                    _ => (None, "finished".to_string()),
+                };
+                self.finish(code, reason, tx);
+                return true;
+            }
+            if let Some((hart, hit)) = emu.gdb_watch_hit() {
+                let pc = emu.hart_pcs().get(hart).copied().unwrap_or(0);
+                let id = self
+                    .watchpoints
+                    .iter()
+                    .find(|w| w.enabled && w.addr == hit.addr && w.kind == hit.kind)
+                    .or_else(|| {
+                        self.watchpoints
+                            .iter()
+                            .find(|w| w.enabled && w.addr == hit.addr)
+                    })
+                    .map(|w| w.id)
+                    .unwrap_or(0);
+                self.running = false;
+                self.run_until = None;
+                // Re-installing clears the latched hit.
+                self.install_watchpoints();
+                self.drain_output(tx);
+                self.send_status(tx);
+                self.maybe_frame(tx, true);
+                let _ = tx.send(Event::DebugStopped(DebugStop::Watchpoint {
+                    id,
+                    addr: hit.addr,
+                    kind: hit.kind,
+                    hart,
+                    pc,
+                }));
+                return false;
+            }
+            if let Some(hart) = emu.gdb_breakpoint_hit(&bp_addrs) {
+                let pc = emu.hart_pcs().get(hart).copied().unwrap_or(0);
+                self.running = false;
+                let stop = match self.breakpoints.iter().find(|b| b.enabled && b.addr == pc) {
+                    Some(bp) => DebugStop::Breakpoint {
+                        id: bp.id,
+                        addr: pc,
+                        hart,
+                    },
+                    None => DebugStop::RunUntil { addr: pc, hart },
+                };
+                self.run_until = None;
+                self.drain_output(tx);
+                self.send_status(tx);
+                self.maybe_frame(tx, true);
+                let _ = tx.send(Event::DebugStopped(stop));
+                return false;
+            }
+            if retired_total >= max_steps {
+                break;
+            }
+            if retired_total.is_multiple_of(4096) && started.elapsed() > Duration::from_millis(40) {
+                break;
+            }
+        }
+        self.drain_output(tx);
+        self.send_status(tx);
+        self.maybe_frame(tx, false);
+        self.budget_pause(tx);
+        false
+    }
+
+    /// Capture the Debug pane's snapshot between chunks.
+    fn debug_snapshot(&mut self, req: SnapshotRequest) -> DebugSnapshot {
+        const DISASM_BYTES: usize = 192;
+        const MEM_BYTES: usize = 256;
+        match &mut self.loaded {
+            None => DebugSnapshot {
+                loaded: false,
+                system_mode: false,
+                running: false,
+                harts: Vec::new(),
+                selected: None,
+                disasm: Vec::new(),
+                disasm_anchor: req.disasm_anchor.unwrap_or(0),
+                memory: None,
+            },
+            Some(Loaded::User(e)) => {
+                let cpu = &mut e.cpu;
+                let mut regs: Vec<u64> = cpu.regs.to_vec();
+                regs.push(cpu.pc);
+                regs.extend_from_slice(&cpu.fregs);
+                regs.push(cpu.fcsr());
+                for &(_, addr) in CSR_REGS {
+                    regs.push(
+                        cpu.csrs
+                            .read(addr, cpu.cycles, cpu.instret, cpu.time_value()),
+                    );
+                }
+                let anchor = req.disasm_anchor.unwrap_or(cpu.pc);
+                let read = |bus: &mut rv_core::FlatMemory, addr: u64, len: usize| {
+                    (0..len as u64)
+                        .map(|i| bus.read_u8(addr.wrapping_add(i)).ok())
+                        .collect::<Vec<Option<u8>>>()
+                };
+                let disasm_bytes = read(&mut cpu.bus, anchor, DISASM_BYTES);
+                let mem_bytes = read(&mut cpu.bus, req.mem_addr, MEM_BYTES);
+                DebugSnapshot {
+                    loaded: true,
+                    system_mode: false,
+                    running: self.running,
+                    harts: vec![HartSummary {
+                        hart: 0,
+                        pc: cpu.pc,
+                        privilege: format!("{:?}", cpu.privilege),
+                        halted: cpu.halted,
+                        stopped: false,
+                    }],
+                    selected: Some(HartDebug {
+                        hart: 0,
+                        pc: cpu.pc,
+                        privilege: format!("{:?}", cpu.privilege),
+                        cycles: cpu.cycles,
+                        instret: cpu.instret,
+                        halted: cpu.halted,
+                        regs,
+                    }),
+                    disasm: disassemble(anchor, &disasm_bytes),
+                    disasm_anchor: anchor,
+                    memory: Some(MemoryWindow {
+                        addr: req.mem_addr,
+                        physical: false,
+                        bytes: mem_bytes,
+                    }),
+                }
+            }
+            Some(Loaded::System(emu)) => {
+                let hart = req.hart.min(emu.hart_count().saturating_sub(1));
+                let summaries: Vec<HartSummary> = emu
+                    .debug_hart_summaries()
+                    .into_iter()
+                    .map(|s| HartSummary {
+                        hart: s.hart,
+                        pc: s.pc,
+                        privilege: s.privilege,
+                        halted: s.halted,
+                        stopped: s.stopped,
+                    })
+                    .collect();
+                let pc = summaries.get(hart).map(|s| s.pc).unwrap_or(0);
+                let anchor = req.disasm_anchor.unwrap_or(pc);
+                // Per-byte partial reads: unreadable bytes are
+                // None in the view, never zeros. Debugger reads
+                // do not trip watchpoints (the gdb_read_* path
+                // suppresses recording).
+                let disasm_bytes: Vec<Option<u8>> = (0..DISASM_BYTES as u64)
+                    .map(|i| {
+                        emu.gdb_read_va(hart, anchor.wrapping_add(i), 1)
+                            .ok()
+                            .and_then(|b| b.first().copied())
+                    })
+                    .collect();
+                let mem_bytes: Vec<Option<u8>> = (0..MEM_BYTES as u64)
+                    .map(|i| {
+                        let at = req.mem_addr.wrapping_add(i);
+                        let read = if req.mem_physical {
+                            emu.gdb_read_pa(hart, at, 1)
+                        } else {
+                            emu.gdb_read_va(hart, at, 1)
                         };
-                        if instret >= budget {
-                            self.running = false;
-                            let _ = tx.send(Event::Note(format!(
-                                "instruction budget reached ({budget} instret) — paused"
-                            )));
-                            self.send_status(tx);
+                        read.ok().and_then(|b| b.first().copied())
+                    })
+                    .collect();
+                let summary = summaries.get(hart);
+                // cycle / instret CSRs ride in the register
+                // snapshot (indices 66 / 68), so every hart
+                // reports its own counters.
+                let regs = emu.gdb_regs(hart).unwrap_or_default();
+                DebugSnapshot {
+                    loaded: true,
+                    system_mode: true,
+                    running: self.running,
+                    selected: Some(HartDebug {
+                        hart,
+                        pc,
+                        privilege: summary
+                            .map(|s| s.privilege.clone())
+                            .unwrap_or_else(|| "—".to_string()),
+                        cycles: regs.get(66).copied().unwrap_or(0),
+                        instret: regs.get(68).copied().unwrap_or(0),
+                        halted: summary.is_some_and(|s| s.halted),
+                        regs,
+                    }),
+                    harts: summaries,
+                    disasm: disassemble(anchor, &disasm_bytes),
+                    disasm_anchor: anchor,
+                    memory: Some(MemoryWindow {
+                        addr: req.mem_addr,
+                        physical: req.mem_physical,
+                        bytes: mem_bytes,
+                    }),
+                }
+            }
+        }
+    }
+
+    /// Execute one monitor line; returns output lines for the
+    /// log. Errors are lines starting with `error:` — visible,
+    /// never silent.
+    fn monitor(&mut self, hart: usize, text: &str) -> Vec<String> {
+        let parts: Vec<&str> = text.split_whitespace().collect();
+        let err = |msg: String| vec![format!("error: {msg}")];
+        match parts.as_slice() {
+            [] => err("empty monitor command (try: help)".to_string()),
+            ["help"] => vec![
+                "monitor commands (addresses are hex, optional 0x; lengths decimal):".to_string(),
+                "  help — this list".to_string(),
+                "  info — harts and pcs".to_string(),
+                "  info registers — registers of the selected hart".to_string(),
+                "  satp — selected hart's satp".to_string(),
+                "  pte <va> | walk <va> — Sv39 PTE chain for a virtual address".to_string(),
+                "  phys <addr> <len> — physical memory hexdump (len <= 4096)".to_string(),
+                "  mem <va> <len> — virtual memory hexdump (len <= 4096)".to_string(),
+                "  watch — list armed breakpoints and watchpoints".to_string(),
+                "  savevm <name> — save a named snapshot (Snapshots stage builds the tree)"
+                    .to_string(),
+            ],
+            ["watch"] => {
+                let mut out = Vec::new();
+                for bp in &self.breakpoints {
+                    out.push(format!(
+                        "breakpoint {:#x}{} ({} hits)",
+                        bp.addr,
+                        if bp.enabled { "" } else { " [disabled]" },
+                        bp.hits
+                    ));
+                }
+                for wp in &self.watchpoints {
+                    out.push(format!(
+                        "watchpoint {} {:#x} len {}{} ({} hits)",
+                        wp.kind_label(),
+                        wp.addr,
+                        wp.len,
+                        if wp.enabled { "" } else { " [disabled]" },
+                        wp.hits
+                    ));
+                }
+                if out.is_empty() {
+                    out.push("no breakpoints or watchpoints".to_string());
+                }
+                out
+            }
+            ["info"] => match &self.loaded {
+                None => err("nothing loaded".to_string()),
+                Some(Loaded::User(e)) => vec![
+                    "harts 1 (user mode)".to_string(),
+                    format!("hart 0 pc {:#x} {:?}", e.cpu.pc, e.cpu.privilege),
+                ],
+                Some(Loaded::System(emu)) => {
+                    let mut out = vec![format!("harts {}", emu.hart_count())];
+                    for s in emu.debug_hart_summaries() {
+                        out.push(format!(
+                            "hart {} pc {:#x} {}{}{}",
+                            s.hart,
+                            s.pc,
+                            s.privilege,
+                            if s.stopped { " (stopped)" } else { "" },
+                            if s.halted { " (halted)" } else { "" }
+                        ));
+                    }
+                    out
+                }
+            },
+            ["info", "registers"] => {
+                let snap = self.debug_snapshot(SnapshotRequest {
+                    hart,
+                    disasm_anchor: Some(0),
+                    mem_addr: 0,
+                    mem_physical: false,
+                });
+                match snap.selected {
+                    None => err("nothing loaded".to_string()),
+                    Some(sel) => {
+                        let mut out = vec![format!(
+                            "hart {} pc {:#x} {} cycles={} instret={}",
+                            sel.hart, sel.pc, sel.privilege, sel.cycles, sel.instret
+                        )];
+                        for (i, chunk) in sel.regs[..32].chunks(4).enumerate() {
+                            let cells: Vec<String> = chunk
+                                .iter()
+                                .enumerate()
+                                .map(|(j, v)| {
+                                    format!("{}={:#018x}", crate::disasm::REG_NAMES[i * 4 + j], v)
+                                })
+                                .collect();
+                            out.push(cells.join("  "));
                         }
+                        out
                     }
                 }
-                false
+            }
+            ["satp"] => match &self.loaded {
+                Some(Loaded::System(emu)) => {
+                    vec![format!("hart {hart} satp {:#x}", emu.gdb_satp(hart))]
+                }
+                Some(Loaded::User(_)) => {
+                    err("user mode has no satp (no guest page tables)".to_string())
+                }
+                None => err("nothing loaded".to_string()),
+            },
+            ["pte", va] | ["walk", va] => {
+                let Some(va) = parse_addr(va) else {
+                    return err("usage: pte <hex-va>".to_string());
+                };
+                match &mut self.loaded {
+                    Some(Loaded::System(emu)) => format_pte_walk(&emu.gdb_walk(hart, va))
+                        .lines()
+                        .map(str::to_string)
+                        .collect(),
+                    Some(Loaded::User(_)) => {
+                        err("user mode has no guest page tables to walk".to_string())
+                    }
+                    None => err("nothing loaded".to_string()),
+                }
+            }
+            ["phys", addr, len] | ["mem", addr, len] => {
+                let physical = parts[0] == "phys";
+                let (Some(addr), Some(len)) = (parse_addr(addr), parse_len(len)) else {
+                    return err(format!(
+                        "usage: {} <hex-addr> <len>",
+                        if physical { "phys" } else { "mem" }
+                    ));
+                };
+                if len > 4096 {
+                    return err(format!(
+                        "{}: len > 4096 refused in the GUI monitor (attach GDB for bulk dumps)",
+                        if physical { "phys" } else { "mem" }
+                    ));
+                }
+                match &mut self.loaded {
+                    Some(Loaded::System(emu)) => {
+                        let bytes: Vec<Option<u8>> = (0..len as u64)
+                            .map(|i| {
+                                let at = addr.wrapping_add(i);
+                                let read = if physical {
+                                    emu.gdb_read_pa(hart, at, 1)
+                                } else {
+                                    emu.gdb_read_va(hart, at, 1)
+                                };
+                                read.ok().and_then(|b| b.first().copied())
+                            })
+                            .collect();
+                        if bytes.iter().all(|b| b.is_none()) && len > 0 {
+                            err(format!(
+                                "{} read failed at {addr:#x} (unmapped / fault)",
+                                if physical { "phys" } else { "mem" }
+                            ))
+                        } else {
+                            hexdump(addr, &bytes)
+                        }
+                    }
+                    Some(Loaded::User(e)) => {
+                        if physical {
+                            err("user mode has no physical bus; use mem".to_string())
+                        } else {
+                            let bytes: Vec<Option<u8>> = (0..len as u64)
+                                .map(|i| e.cpu.bus.read_u8(addr.wrapping_add(i)).ok())
+                                .collect();
+                            hexdump(addr, &bytes)
+                        }
+                    }
+                    None => err("nothing loaded".to_string()),
+                }
+            }
+            ["savevm", ..] => err(
+                "savevm is routed by the shell; if you see this, the name was invalid".to_string(),
+            ),
+            _ => err(format!(
+                "unknown monitor command: {} (try: help)",
+                parts.join(" ")
+            )),
+        }
+    }
+
+    /// A GDB client connected: the stub takes over execution
+    /// until the client detaches/kills/disconnects or the
+    /// shell sets the detach flag. Blocks and the JIT stay
+    /// off for the whole session so stub breakpoints are
+    /// exact (a chained block can retire through a
+    /// breakpoint pc unobserved). The GUI's armed watchpoints
+    /// are cleared from the bus for the session — the stub's
+    /// own Z3/Z4 govern — and re-armed on the way out.
+    fn serve_gdb(&mut self, stream: std::net::TcpStream, tx: &Sender<Event>) {
+        let port = self.gdb_port.unwrap_or(0);
+        self.running = false;
+        self.run_until = None;
+        let Some(Loaded::System(emu)) = &mut self.loaded else {
+            let _ = tx.send(Event::GdbDetached {
+                reason: "no system-mode guest loaded — GDB stub not started".to_string(),
+            });
+            self.gdb_port = None;
+            return;
+        };
+        emu.gdb_set_watchpoints(&[]);
+        emu.set_debug_execution(false, false);
+        let _ = tx.send(Event::GdbAttached { port });
+        self.send_status(tx);
+        let Some(Loaded::System(emu)) = &mut self.loaded else {
+            return;
+        };
+        let mut server = GdbServer::from_stream(stream);
+        let result = server.serve_interruptible(emu, u64::MAX, false, Some(&self.gdb_detach));
+        let host_detached = self.gdb_detach.swap(false, Ordering::SeqCst);
+        self.gdb_port = None;
+        self.install_watchpoints();
+        let reason = if host_detached {
+            "detached from the GUI — guest paused, GUI back in control".to_string()
+        } else {
+            match &result.outcome {
+                SystemOutcome::MaxSteps => {
+                    "GDB client detached — guest paused, GUI back in control".to_string()
+                }
+                SystemOutcome::Failed(msg) => format!("GDB session ended: {msg}"),
+                SystemOutcome::Halted(code) => format!("guest halted ({code}) under GDB"),
+                _ => "GDB session ended".to_string(),
+            }
+        };
+        match result.outcome {
+            SystemOutcome::Halted(code) => {
+                self.finish(Some(code), format!("halted ({code})"), tx);
+            }
+            SystemOutcome::Failed(msg) if !host_detached && msg.contains("killed") => {
+                self.finish(None, format!("failed: {msg}"), tx);
+            }
+            _ => {
+                self.drain_output(tx);
+                self.send_status(tx);
+                self.maybe_frame(tx, true);
+            }
+        }
+        let _ = tx.send(Event::GdbDetached { reason });
+    }
+
+    /// Poll the pending GDB listener for a client (called
+    /// from the idle loop; the guest is paused while
+    /// listening).
+    fn poll_gdb_accept(&mut self, tx: &Sender<Event>) {
+        let Some(listener) = &self.gdb_listener else {
+            return;
+        };
+        match listener.accept() {
+            Ok((stream, _peer)) => {
+                self.gdb_listener = None;
+                self.serve_gdb(stream, tx);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e) => {
+                self.gdb_listener = None;
+                self.gdb_port = None;
+                let _ = tx.send(Event::GdbDetached {
+                    reason: format!("GDB accept failed: {e}"),
+                });
             }
         }
     }
@@ -688,7 +1322,11 @@ impl ThreadState {
                 tx,
             ),
             Command::Run => {
-                if self.loaded.is_some() {
+                if self.gdb_listener.is_some() {
+                    let _ = tx.send(Event::Error(
+                        "GDB stub is listening — detach it before running from the GUI".into(),
+                    ));
+                } else if self.loaded.is_some() {
                     self.running = true;
                     self.send_status(tx);
                 } else {
@@ -725,9 +1363,15 @@ impl ThreadState {
                 self.running = false;
                 self.loaded = None;
                 self.last_load = None;
-                self.exit_code = None;
+                self.run_until = None;
                 self.out_cursor = 0;
                 self.err_cursor = 0;
+                if self.gdb_listener.take().is_some() {
+                    self.gdb_port = None;
+                    let _ = tx.send(Event::GdbDetached {
+                        reason: "GDB listen cancelled by Stop".to_string(),
+                    });
+                }
                 let _ = tx.send(Event::Stopped);
                 self.send_status(tx);
             }
@@ -795,13 +1439,177 @@ impl ThreadState {
             },
             Command::RequestStatus => self.send_status(tx),
             Command::RequestFrame => self.maybe_frame(tx, true),
+            Command::DebugArm {
+                breakpoints,
+                watchpoints,
+            } => {
+                self.breakpoints = breakpoints;
+                self.watchpoints = watchpoints;
+                self.install_watchpoints();
+            }
+            Command::DebugRunUntil(addr) => match &self.loaded {
+                Some(Loaded::System(_)) => {
+                    if self.gdb_listener.is_some() {
+                        let _ = tx.send(Event::Error(
+                            "GDB stub is listening — detach it before running from the GUI".into(),
+                        ));
+                    } else {
+                        self.run_until = Some(addr);
+                        self.running = true;
+                        self.send_status(tx);
+                    }
+                }
+                Some(Loaded::User(_)) => {
+                    let _ = tx.send(Event::Error(
+                        "run-until needs a system-mode guest (breakpoints are a machine debugger feature)"
+                            .into(),
+                    ));
+                }
+                None => {
+                    let _ = tx.send(Event::Error("nothing loaded — load a program first".into()));
+                }
+            },
+            Command::DebugStep { hart } => match &mut self.loaded {
+                Some(Loaded::System(emu)) => {
+                    if self.gdb_listener.is_some() {
+                        let _ = tx.send(Event::Error(
+                            "GDB stub is listening — detach it before stepping from the GUI".into(),
+                        ));
+                    } else {
+                        self.running = false;
+                        emu.set_debug_execution(false, false);
+                        self.install_watchpoints();
+                        let Some(Loaded::System(emu)) = &mut self.loaded else {
+                            return true;
+                        };
+                        let (outcome, _retired) = emu.gdb_step_single(hart, false);
+                        // Capture everything needed from the
+                        // guest before the &mut self calls below.
+                        let watch = if outcome.is_none() {
+                            emu.gdb_watch_hit().map(|(hit_hart, hit)| {
+                                let pc = emu.hart_pcs().get(hit_hart).copied().unwrap_or(0);
+                                (hit_hart, hit, pc)
+                            })
+                        } else {
+                            None
+                        };
+                        if let Some(outcome) = outcome {
+                            let (code, reason) = match outcome {
+                                SystemOutcome::Halted(code) => {
+                                    (Some(code), format!("halted ({code})"))
+                                }
+                                SystemOutcome::Failed(msg) => (None, format!("failed: {msg}")),
+                                _ => (None, "finished".to_string()),
+                            };
+                            self.finish(code, reason, tx);
+                        } else {
+                            self.drain_output(tx);
+                            self.send_status(tx);
+                            self.maybe_frame(tx, true);
+                            if let Some((hit_hart, hit, pc)) = watch {
+                                let id = self
+                                    .watchpoints
+                                    .iter()
+                                    .find(|w| w.enabled && w.addr == hit.addr && w.kind == hit.kind)
+                                    .map(|w| w.id)
+                                    .unwrap_or(0);
+                                self.install_watchpoints();
+                                let _ = tx.send(Event::DebugStopped(DebugStop::Watchpoint {
+                                    id,
+                                    addr: hit.addr,
+                                    kind: hit.kind,
+                                    hart: hit_hart,
+                                    pc,
+                                }));
+                            }
+                        }
+                    }
+                }
+                Some(Loaded::User(_)) => {
+                    self.running = false;
+                    self.run_some(1, tx);
+                }
+                None => {
+                    let _ = tx.send(Event::Error("nothing loaded — load a program first".into()));
+                }
+            },
+            Command::DebugSnapshot(req) => {
+                let snap = self.debug_snapshot(req);
+                let _ = tx.send(Event::DebugSnapshot(Box::new(snap)));
+            }
+            Command::Monitor { hart, text } => {
+                let lines = self.monitor(hart, &text);
+                let _ = tx.send(Event::MonitorOutput(lines));
+            }
+            Command::SaveSnapshot { path } => match &self.loaded {
+                Some(Loaded::System(emu)) => match emu.save_snapshot_to(&path) {
+                    Ok(()) => {
+                        let _ = tx.send(Event::Note(format!("snapshot saved: {path}")));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Event::Error(format!("snapshot save failed: {e}")));
+                    }
+                },
+                Some(Loaded::User(_)) => {
+                    let _ = tx.send(Event::Error("snapshots need a system-mode guest".into()));
+                }
+                None => {
+                    let _ = tx.send(Event::Error("nothing loaded — nothing to snapshot".into()));
+                }
+            },
+            Command::AttachGdb { port } => match &self.loaded {
+                Some(Loaded::System(_)) => {
+                    if self.gdb_listener.is_some() {
+                        let _ = tx.send(Event::Error("GDB stub is already listening".into()));
+                    } else {
+                        match TcpListener::bind(("127.0.0.1", port)) {
+                            Ok(listener) => {
+                                let actual =
+                                    listener.local_addr().map(|a| a.port()).unwrap_or(port);
+                                let _ = listener.set_nonblocking(true);
+                                self.gdb_listener = Some(listener);
+                                self.gdb_port = Some(actual);
+                                self.gdb_detach.store(false, Ordering::SeqCst);
+                                self.running = false;
+                                self.send_status(tx);
+                                let _ = tx.send(Event::GdbListening { port: actual });
+                            }
+                            Err(e) => {
+                                let _ = tx.send(Event::Error(format!(
+                                    "GDB listen on 127.0.0.1:{port} failed: {e}"
+                                )));
+                            }
+                        }
+                    }
+                }
+                Some(Loaded::User(_)) => {
+                    let _ = tx.send(Event::Error(
+                        "the GDB stub needs a system-mode guest".into(),
+                    ));
+                }
+                None => {
+                    let _ = tx.send(Event::Error(
+                        "nothing loaded — load a system-mode guest before attaching GDB".into(),
+                    ));
+                }
+            },
+            Command::DetachGdb => {
+                if self.gdb_listener.take().is_some() {
+                    self.gdb_port = None;
+                    let _ = tx.send(Event::GdbDetached {
+                        reason: "GDB listen cancelled before a client connected".to_string(),
+                    });
+                }
+                // A connected session ends via the detach flag;
+                // serve_gdb sends GdbDetached when it returns.
+            }
         }
         true
     }
 }
 
-fn thread_main(cmd_rx: Receiver<Command>, evt_tx: Sender<Event>) {
-    let mut state = ThreadState::new();
+fn thread_main(cmd_rx: Receiver<Command>, evt_tx: Sender<Event>, gdb_detach: Arc<AtomicBool>) {
+    let mut state = ThreadState::new(gdb_detach);
     loop {
         if state.running {
             // Running: poll commands briefly, then run one chunk.
@@ -829,6 +1637,20 @@ fn thread_main(cmd_rx: Receiver<Command>, evt_tx: Sender<Event>) {
                     std::thread::sleep(Duration::from_millis(50) - elapsed);
                 }
             }
+        } else if state.gdb_listener.is_some() {
+            // Paused with the GDB stub listening: poll commands
+            // and the listener so a client connect (or a
+            // detach) is noticed promptly.
+            match cmd_rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(cmd) => {
+                    if !state.handle(cmd, &evt_tx) {
+                        return;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+            state.poll_gdb_accept(&evt_tx);
         } else {
             // Paused / idle: block on the next command.
             match cmd_rx.recv() {
@@ -1021,8 +1843,22 @@ mod tests {
         let status = status.expect("no status with instret == 1");
         assert_eq!(status.pc, entry.unwrap() + 4, "one step = one instruction");
         assert!(!status.running);
+        // a1 (x11) through the Debug snapshot path (stage 4
+        // moved register reads off the status snapshot).
+        tx.send(Command::DebugSnapshot(
+            crate::debug::SnapshotRequest::default(),
+        ))
+        .unwrap();
+        let events = collect_until(&rx, Duration::from_secs(5), |e| {
+            matches!(e, Event::DebugSnapshot(_))
+        });
+        let snap = events.iter().find_map(|e| match e {
+            Event::DebugSnapshot(s) => Some(s.clone()),
+            _ => None,
+        });
+        let snap = snap.expect("no debug snapshot");
         assert_eq!(
-            status.regs[11],
+            snap.selected.expect("selected hart").regs[11],
             entry.unwrap(),
             "auipc wrote pc into a1 (x11)"
         );
@@ -1186,7 +2022,7 @@ mod tests {
     /// virtio-blk slot 0 with capacity = image bytes / 512.
     fn load_state(spec: LoadSpec) -> (ThreadState, Vec<Event>) {
         let (tx, rx) = mpsc::channel::<Event>();
-        let mut state = ThreadState::new();
+        let mut state = ThreadState::new(Arc::new(AtomicBool::new(false)));
         state.do_load(spec, &tx);
         let mut events = Vec::new();
         while let Ok(ev) = rx.try_recv() {
@@ -1369,7 +2205,7 @@ mod tests {
         // Stop, then load without one — the second guest must see
         // an empty block device (no stale disk attachment).
         let (tx, rx) = mpsc::channel::<Event>();
-        let mut state = ThreadState::new();
+        let mut state = ThreadState::new(Arc::new(AtomicBool::new(false)));
         state.do_load(
             system_spec(demo_hello_bytes(), Some(vec![0xabu8; 2048])),
             &tx,
@@ -1405,7 +2241,7 @@ mod tests {
         // definition from the config — RAM, harts, engine, net
         // and sound all land on the built emulator.
         let (tx, _rx) = mpsc::channel::<Event>();
-        let mut state = ThreadState::new();
+        let mut state = ThreadState::new(Arc::new(AtomicBool::new(false)));
         let settings = MachineSettings {
             ram_size: 512 * 1024 * 1024,
             harts: 4,
@@ -1447,7 +2283,7 @@ mod tests {
         // The status bar reads hart/harts/satp/device state from
         // the snapshot; all of it is real device-model state.
         let (tx, rx) = mpsc::channel::<Event>();
-        let mut state = ThreadState::new();
+        let mut state = ThreadState::new(Arc::new(AtomicBool::new(false)));
         // Nothing loaded: unloaded snapshot, no devices.
         state.send_status(&tx);
         let ev = rx.try_recv().expect("status event");
@@ -1501,7 +2337,7 @@ mod tests {
         // new RAM size. The stored spec keeps the size, so a
         // later Reset reloads at the new size too.
         let (tx, rx) = mpsc::channel::<Event>();
-        let mut state = ThreadState::new();
+        let mut state = ThreadState::new(Arc::new(AtomicBool::new(false)));
         state.do_load(system_spec(demo_hello_bytes(), None), &tx);
         assert_eq!(loaded_ram_size(&state), Some(128 * 1024 * 1024));
         // Drain the first load's events so only the reload's
@@ -1534,7 +2370,7 @@ mod tests {
         // it (stage 1: RAM moved from thread state into the
         // config), so the thread remembers nothing.
         let (tx, rx) = mpsc::channel::<Event>();
-        let mut state = ThreadState::new();
+        let mut state = ThreadState::new(Arc::new(AtomicBool::new(false)));
         state.handle(Command::SetRamSize(1024 * 1024 * 1024), &tx);
         assert!(
             !matches!(rx.try_recv(), Ok(Event::Loaded { .. })),
@@ -1555,5 +2391,339 @@ mod tests {
             &tx,
         );
         assert_eq!(loaded_ram_size(&state), Some(1024 * 1024 * 1024));
+    }
+
+    // ---- Stage 4 debug machinery (headless) ----
+
+    /// Synthetic bare-metal guest:
+    ///   entry+0x00  auipc a0, 1           ; a0 = entry+0x1000
+    ///   entry+0x04  addi a1, zero, 42
+    ///   entry+0x08  sd   a1, 0(a0)        ; known store
+    ///   entry+0x0c  addi a1, a1, 1        ; stop target
+    ///   entry+0x10  jal  zero, 0          ; spin
+    fn synthetic_guest() -> (Vec<u8>, u64) {
+        let base = 0x8000_0000u64;
+        let entry = base + testelf::header_size(1);
+        let code: Vec<u8> = [
+            testelf::auipc(testelf::A0, 1),
+            testelf::addi(testelf::A1, 0, 42),
+            testelf::sd(testelf::A1, testelf::A0, 0),
+            testelf::addi(testelf::A1, testelf::A1, 1),
+            testelf::jal(0, 0),
+        ]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+        let elf = testelf::build_elf(
+            entry,
+            &[testelf::SegmentSpec {
+                vaddr: base,
+                flags: 7,
+                data: code,
+                memsz: 0x2000,
+            }],
+        );
+        (elf, entry)
+    }
+
+    fn load_synthetic(tx: &Sender<Command>, rx: &Receiver<Event>) -> u64 {
+        let (elf, entry) = synthetic_guest();
+        // Small RAM: the savevm test writes the whole guest
+        // memory, and 128 MiB in a debug build is slow.
+        tx.send(Command::LoadSystem {
+            bytes: elf,
+            disk: None,
+            settings: MachineSettings {
+                ram_size: 16 * 1024 * 1024,
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        let loaded = collect_until(rx, Duration::from_secs(5), |e| {
+            matches!(e, Event::Loaded { .. } | Event::Error(_))
+        });
+        assert!(
+            loaded.iter().any(|e| matches!(e, Event::Loaded { .. })),
+            "synthetic guest must load: {loaded:?}"
+        );
+        entry
+    }
+
+    fn wait_debug_stop(rx: &Receiver<Event>) -> DebugStop {
+        let events = collect_until(rx, Duration::from_secs(10), |e| {
+            matches!(
+                e,
+                Event::DebugStopped(_) | Event::Finished { .. } | Event::Error(_)
+            )
+        });
+        events
+            .iter()
+            .find_map(|e| match e {
+                Event::DebugStopped(stop) => Some(stop.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                let kinds: Vec<&str> = events
+                    .iter()
+                    .map(|e| match e {
+                        Event::Finished { .. } => "Finished",
+                        Event::Error(_) => "Error",
+                        Event::Frame(_) => "Frame",
+                        _ => "other",
+                    })
+                    .collect();
+                panic!("expected a debug stop, got {kinds:?}")
+            })
+    }
+
+    #[test]
+    fn breakpoint_stops_at_exact_pc_then_resumes_past_it() {
+        let (tx, rx) = spawn_emulator();
+        let entry = load_synthetic(&tx, &rx);
+        let target = entry + 0xc;
+        tx.send(Command::DebugArm {
+            breakpoints: vec![BreakpointCfg {
+                id: 7,
+                addr: target,
+                enabled: true,
+                hits: 0,
+            }],
+            watchpoints: Vec::new(),
+        })
+        .unwrap();
+        tx.send(Command::Run).unwrap();
+        assert_eq!(
+            wait_debug_stop(&rx),
+            DebugStop::Breakpoint {
+                id: 7,
+                addr: target,
+                hart: 0
+            }
+        );
+        // Snapshot at the stop: a1 still 42 (the addi has not
+        // run), disassembly marks the target, memory holds the
+        // stored 42.
+        tx.send(Command::DebugSnapshot(SnapshotRequest {
+            hart: 0,
+            disasm_anchor: None,
+            mem_addr: entry + 0x1000,
+            mem_physical: false,
+        }))
+        .unwrap();
+        let events = collect_until(&rx, Duration::from_secs(5), |e| {
+            matches!(e, Event::DebugSnapshot(_))
+        });
+        let snap = events
+            .iter()
+            .find_map(|e| match e {
+                Event::DebugSnapshot(s) => Some(s.clone()),
+                _ => None,
+            })
+            .expect("debug snapshot");
+        let sel = snap.selected.expect("selected hart");
+        assert_eq!(sel.pc, target);
+        assert_eq!(sel.regs[11], 42, "a1 before the stopped addi");
+        assert!(
+            snap.disasm
+                .iter()
+                .any(|l| l.addr == target && l.text.contains("addi")),
+            "disassembly must show the stopped instruction: {:?}",
+            snap.disasm
+        );
+        let mem = snap.memory.expect("memory window");
+        assert_eq!(mem.bytes[0], Some(42));
+        assert_eq!(mem.bytes[1], Some(0));
+        // Run again: steps over the breakpoint, spins in the
+        // jal loop, no second stop.
+        tx.send(Command::Run).unwrap();
+        let events = collect_until(&rx, Duration::from_millis(400), |e| {
+            matches!(e, Event::DebugStopped(_))
+        });
+        assert!(
+            !events.iter().any(|e| matches!(e, Event::DebugStopped(_))),
+            "breakpoint must not re-fire on resume: {events:?}"
+        );
+        tx.send(Command::Pause).unwrap();
+    }
+
+    #[test]
+    fn watchpoint_stops_on_known_store() {
+        let (tx, rx) = spawn_emulator();
+        let entry = load_synthetic(&tx, &rx);
+        tx.send(Command::DebugArm {
+            breakpoints: Vec::new(),
+            watchpoints: vec![WatchpointCfg {
+                id: 3,
+                addr: entry + 0x1000,
+                kind: rv_core::WatchpointKind::Write,
+                len: 8,
+                enabled: true,
+                hits: 0,
+            }],
+        })
+        .unwrap();
+        tx.send(Command::Run).unwrap();
+        assert_eq!(
+            wait_debug_stop(&rx),
+            DebugStop::Watchpoint {
+                id: 3,
+                addr: entry + 0x1000,
+                kind: rv_core::WatchpointKind::Write,
+                hart: 0,
+                pc: entry + 0xc,
+            },
+            "stop pc is the instruction after the store"
+        );
+    }
+
+    #[test]
+    fn run_until_stops_at_target_pc() {
+        let (tx, rx) = spawn_emulator();
+        let entry = load_synthetic(&tx, &rx);
+        tx.send(Command::DebugRunUntil(entry + 0xc)).unwrap();
+        assert_eq!(
+            wait_debug_stop(&rx),
+            DebugStop::RunUntil {
+                addr: entry + 0xc,
+                hart: 0
+            }
+        );
+    }
+
+    #[test]
+    fn monitor_commands_produce_real_output() {
+        let (tx, rx) = spawn_emulator();
+        let entry = load_synthetic(&tx, &rx);
+        let ask = |text: &str| -> Vec<String> {
+            tx.send(Command::Monitor {
+                hart: 0,
+                text: text.to_string(),
+            })
+            .unwrap();
+            let events = collect_until(&rx, Duration::from_secs(5), |e| {
+                matches!(e, Event::MonitorOutput(_))
+            });
+            events
+                .iter()
+                .find_map(|e| match e {
+                    Event::MonitorOutput(lines) => Some(lines.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("no monitor output for {text:?}: {events:?}"))
+        };
+        let help = ask("help").join("\n");
+        assert!(help.contains("phys") && help.contains("savevm"), "{help}");
+        let regs = ask("info registers").join("\n");
+        assert!(regs.contains("a1") && regs.contains("pc"), "{regs}");
+        let phys = ask(&format!("phys {entry:#x} 4")).join("\n");
+        // auipc a0, 1 encoding, little-endian bytes.
+        let lui = testelf::auipc(testelf::A0, 1).to_le_bytes();
+        assert!(
+            phys.contains(&format!("{:02x}", lui[0])),
+            "phys must dump the real bytes: {phys}"
+        );
+        assert!(ask("satp").join("\n").contains("satp"));
+        assert!(
+            ask(&format!("pte {entry:#x}")).join("\n").contains("pte")
+                || ask("info").join("\n").contains("hart")
+        );
+        let err = ask("frobnicate").join("\n");
+        assert!(err.starts_with("error:"), "{err}");
+        let err = ask("savevm boot-ok").join("\n");
+        assert!(err.starts_with("error:"), "thread refuses savevm: {err}");
+    }
+
+    #[test]
+    fn attach_gdb_host_detach_returns_control() {
+        use std::io::{Read, Write};
+        let (tx, rx, detach) = spawn_emulator_with_detach();
+        let entry = load_synthetic(&tx, &rx);
+        tx.send(Command::AttachGdb { port: 0 }).unwrap();
+        let events = collect_until(&rx, Duration::from_secs(5), |e| {
+            matches!(e, Event::GdbListening { .. } | Event::Error(_))
+        });
+        let port = events
+            .iter()
+            .find_map(|e| match e {
+                Event::GdbListening { port } => Some(*port),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("stub must listen: {events:?}"));
+        assert_ne!(port, 0);
+        let mut client =
+            std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect to stub");
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let events = collect_until(&rx, Duration::from_secs(5), |e| {
+            matches!(e, Event::GdbAttached { .. })
+        });
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::GdbAttached { .. })),
+            "attach event: {events:?}"
+        );
+        // '?' packet: why did it stop. Expect a T/S reply.
+        client.write_all(b"$?#3f").unwrap();
+        let mut buf = [0u8; 256];
+        let n = client.read(&mut buf).expect("stub reply");
+        let reply = String::from_utf8_lossy(&buf[..n]).to_string();
+        assert!(
+            reply.contains('T') || reply.contains('S'),
+            "stop reply expected: {reply:?}"
+        );
+        // Host detach: flag + command, exactly as the shell does.
+        detach.store(true, Ordering::SeqCst);
+        tx.send(Command::DetachGdb).unwrap();
+        let events = collect_until(&rx, Duration::from_secs(10), |e| {
+            matches!(e, Event::GdbDetached { .. })
+        });
+        let reason = events
+            .iter()
+            .find_map(|e| match e {
+                Event::GdbDetached { reason } => Some(reason.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("detach event: {events:?}"));
+        assert!(reason.contains("GUI"), "{reason}");
+        drop(client);
+        // GUI control is back: run-until works.
+        tx.send(Command::DebugRunUntil(entry + 0xc)).unwrap();
+        assert_eq!(
+            wait_debug_stop(&rx),
+            DebugStop::RunUntil {
+                addr: entry + 0xc,
+                hart: 0
+            }
+        );
+    }
+
+    #[test]
+    fn save_snapshot_command_writes_a_file() {
+        let (tx, rx) = spawn_emulator();
+        load_synthetic(&tx, &rx);
+        let path = std::env::temp_dir().join(format!(
+            "rv64-emu-gui-savevm-test-{}.snap",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        tx.send(Command::SaveSnapshot {
+            path: path.display().to_string(),
+        })
+        .unwrap();
+        let events = collect_until(&rx, Duration::from_secs(10), |e| {
+            matches!(e, Event::Note(m) if m.contains("saved")) || matches!(e, Event::Error(_))
+        });
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::Note(m) if m.contains("saved"))),
+            "save must narrate ({} events)",
+            events.len()
+        );
+        let meta = std::fs::metadata(&path).expect("snapshot file exists");
+        assert!(meta.len() > 0);
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -17,6 +17,125 @@ push manifest; it is regenerable from
 `riscv-emulator-android/sample/hello/hello.elf`. `target/` is never
 pushed.
 
+## Risky GUI rebuild stage 4 — Debug tab + monitor line (2026-12-12)
+
+Stage 4 of Joel's staged order: the Debug pane is the
+mockup's four synced panes, and the Emulator Log gets its
+typed `(risky)` monitor line. Base: stage 3 pushed at
+`36217dbe` (remote re-verified before starting and again
+before reporting; local tree matched plus the local-only
+haystack test, untouched).
+
+What landed:
+
+- **Debug pane** (`src/panes/debug.rs`, rewritten; shared
+  types in new `src/debug.rs`): hart picker (pc, privilege,
+  stopped marker per hart) retargeting all four panes;
+  Registers (x0–x31 ABI names, f0–f31, fcsr, CSRs grouped
+  Counters/Supervisor/Machine, changed values amber versus
+  the previous snapshot of the same hart); Disassembly
+  (window around pc, `▶` current instruction, gutter
+  `●`/`○` click toggles a breakpoint, Go to PC / Prev /
+  Next); Memory (address entry, Go to sp / Go to pc,
+  virtual-through-translation vs physical toggle, follow
+  manual/pc/sp, unreadable bytes `??` never zeros, MMIO
+  side-effect warning on physical); Breakpoints +
+  watchpoints (add/remove/enable-disable, read/write/access
+  kind, length, hit counts). Freshness is labeled from the
+  snapshot itself — captured-while-running says so, paused
+  says current. State survives detach/dock (stage 2).
+  User mode keeps registers/disassembly/memory and says
+  plainly that breakpoints/watchpoints need system mode.
+- **Exact stops** (`src/emu_thread.rs`): while any
+  breakpoint, watchpoint, or run-until is armed in system
+  mode the thread bypasses bulk run, turns block chaining
+  and JIT off on every hart, and steps one instruction per
+  hart per round through the GDB target machinery
+  (`gdb_step_round`), checking the watchpoint latch then
+  breakpoint/run-until pc after every round — so a
+  breakpoint mid-block cannot be retired through unseen.
+  The pane states this. A breakpoint at the current pc
+  steps over on Run (GDB continue semantics); run-until
+  likewise; breakpoint beats run-until at the same pc;
+  one-shot run-until clears on any stop/finish/load/Stop.
+  Armed lists persist across reloads and machine switches
+  (switching logs a warning); watchpoints reinstall on
+  load. Watchpoints ride the core's translating-bus data
+  path (same coverage as the stub's Z2/Z3/Z4: guest data
+  accesses through translation; not instruction fetch, not
+  DMA/device writes). Hits pause the guest and the log
+  narrates which breakpoint/watchpoint fired and where.
+- **Disassembler** (new `src/disasm.rs`, GUI crate — none
+  existed in the tree): compact formatter over
+  `rv_core::decode`/`expand_compressed`. RV64I/M/A/F/D
+  plus the B, Zicond, Zba/Zbb/Zbs, Zacas, Zabha,
+  Zicbom/Zicboz, and H forms the core decodes; compressed
+  instructions print expanded (`addi a0, a0, 1`, not
+  `c.addi`). Vector loads/stores get `vle`/`vse` family
+  names; vector arithmetic prints structured
+  `vop funct6=…` rather than guessed mnemonics.
+  Unknown/reserved encodings print `.word`/`.half`,
+  unreadable bytes `<unreadable>` — never guessed.
+- **Attach GDB…**: starts the existing stub from the GUI
+  (port field, 0 = ephemeral; exact
+  `target remote :<port>` shown). Semantics, stated in the
+  pane: guest pauses while listening; on connect the stub
+  takes over execution and the toolbar run controls
+  disable; blocks/JIT are forced off for the session so
+  stub breakpoints are exact; GUI watchpoints clear during
+  the session (stub Z3/Z4 govern) and re-arm after.
+  Detach from the pane, client detach/disconnect, and
+  listen-cancel all return the guest paused under GUI
+  control; GDB kill finishes the guest. Host detach uses a
+  shared atomic flag — the thread is inside the stub's
+  serve loop and cannot read GUI commands there.
+- **Monitor line** (`src/panes/log.rs` foot): `(risky)`
+  prompt, Enter submits, output lands in the log. Real
+  commands: `help`, `info`, `info registers`, `satp`,
+  `pte`/`walk <va>`, `phys <addr> <len>`, `mem <va> <len>`
+  (GUI dumps capped at 4096 bytes, error points at Attach
+  GDB for bulk), `watch`, and `savevm <name>` wired to the
+  existing snapshot save (small enough to do now; files
+  land in `<config dir>/snapshots/<machine>/<name>.snap`,
+  ready for stage 5's tree). Unknown commands error
+  visibly. Monitor reads target the Debug pane's selected
+  hart.
+- **Non-GUI files touched** (flagged for the push):
+  `crates/rv-devices/src/system.rs` (new
+  `debug_hart_summaries()` + `set_debug_execution()`;
+  haystack test byte-identical), `crates/rv-devices/src/lib.rs`
+  (export), `crates/rv-devices/src/gdb.rs`
+  (`serve_interruptible` + timeout-vs-EOF packet reads for
+  host detach; existing `serve()` unchanged in behavior).
+  `StatusSnapshot` lost its now-dead regs/cycles/halted/
+  exit_code fields — register reads moved to debug
+  snapshots.
+
+**Test changes:** none removed or weakened (one step test
+now reads a1 through a debug snapshot). 16 new tests
+(GUI crate 86 → 102), including headless machinery proof
+against a synthetic bare-metal guest: breakpoint stops at
+the exact pc with a1/disassembly/memory verified at the
+stop and resume steps over without re-firing; watchpoint
+stops on a known store with the post-store pc; run-until
+stops at target; monitor commands return real bytes and
+unknown commands error; Attach GDB over a real socket
+(`?` packet answered, host detach returns control,
+run-until works after); savevm writes a real snapshot
+file. Plus disassembler known/unknown/compressed cases,
+parser/hexdump, pane state (gutter toggle, watchpoint
+validation, change highlighting, follow refresh), and
+monitor-submit.
+
+**Verification:** baseline `cargo test --workspace` 587
+passed / 0 failed at `36217dbe`. After stage 4: **603
+passed / 0 failed**. `cargo clippy --workspace
+--all-targets`: 0 errors, warnings exactly the stage-3
+pre-existing set (rv-devices 3 lib + 2 test, rv-core 1,
+GUI large-enum 1), none new. `rustfmt --check` clean on
+touched files. Nothing pushed — Joel's on-box run is the
+visual verdict, and the push waits for his tap.
+
 ## Risky GUI rebuild stage 3 — Hardware as a device tree (2026-12-11)
 
 Stage 3 of Joel's staged order: the Hardware pane is the

@@ -324,6 +324,17 @@ pub struct SystemRunOptions {
     pub trace: bool,
 }
 
+/// One hart's debugger summary (see
+/// [`SystemEmulator::debug_hart_summaries`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DebugHartSummary {
+    pub hart: usize,
+    pub pc: u64,
+    pub privilege: String,
+    pub halted: bool,
+    pub stopped: bool,
+}
+
 impl Default for SystemRunOptions {
     fn default() -> Self {
         Self {
@@ -973,6 +984,41 @@ impl SystemEmulator {
         let mut pcs = vec![self.cpu.pc];
         pcs.extend(self.extra_cpus.iter().map(|c| c.pc));
         pcs
+    }
+
+    /// Per-hart debugger summaries (GUI stage 4 hart picker):
+    /// pc, privilege, halted, and whether the hart is stopped
+    /// (not yet started via SBI HSM), in hart order.
+    pub fn debug_hart_summaries(&self) -> Vec<DebugHartSummary> {
+        std::iter::once(&self.cpu)
+            .chain(self.extra_cpus.iter())
+            .enumerate()
+            .map(|(hart, cpu)| DebugHartSummary {
+                hart,
+                pc: cpu.pc,
+                privilege: format!("{:?}", cpu.privilege),
+                halted: cpu.halted,
+                stopped: self.hart_state(hart) == HartState::Stopped,
+            })
+            .collect()
+    }
+
+    /// Set the block-loop / JIT execution flags on every hart
+    /// directly (GUI stage 4). The debugger runs with both off
+    /// while breakpoints or watchpoints are armed: a chained
+    /// block (or a JIT block) can retire straight through a
+    /// breakpoint pc without the pc ever being observed at a
+    /// step boundary, so exact stops need one instruction per
+    /// step. `run()` re-derives both flags from its options on
+    /// the next bulk run, so this never leaks into normal
+    /// execution.
+    pub fn set_debug_execution(&mut self, blocks: bool, jit: bool) {
+        self.cpu.block_enabled = blocks;
+        self.cpu.jit_enabled = jit;
+        for c in &mut self.extra_cpus {
+            c.block_enabled = blocks;
+            c.jit_enabled = jit;
+        }
     }
 
     /// Aggregate profiling counters across all harts (for
@@ -2732,7 +2778,6 @@ mod tests {
         assert_eq!(emu.cpu.reg(10), 0);
         assert_eq!(emu.cpu.reg(11), dtb_addr);
     }
-
 
     #[test]
     fn load_linux_kernel_entry_offset_within_image() {
