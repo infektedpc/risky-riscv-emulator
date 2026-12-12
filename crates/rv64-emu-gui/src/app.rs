@@ -64,9 +64,9 @@
 //! bar is not possible on Wayland — the compositor owns
 //! window moves and gives the app neither global pointer
 //! positions nor window positions — so docking is the button
-//! / double-click / close routes. The Display pane starts
-//! detached, as its window did before stage 2; docking it
-//! brings its tab back. One pane, one home, never two
+//! / double-click / close routes. Startup opens only the
+//! main window, Display attached in its tab like the rest
+//! (Erin, 2026-12-12). One pane, one home, never two
 //! windows for the same pane. Detached layout is session
 //! state only: it is not persisted, and quitting with panes
 //! detached cannot corrupt the machine configs (they are
@@ -2625,14 +2625,12 @@ impl Application for App {
         // reserve for the host OS (see `host_ram`).
         let host_ram_mb = host_ram::host_total_mb();
         let ram_steps = host_ram::steps_for_host(host_ram_mb);
-        // The Display pane starts detached in its own window,
-        // like QEMU's separate display window and as before
-        // stage 2; its tab returns when it docks. The id is
-        // known as soon as `window::open` returns, so it is
-        // stored right away; the task reports back when the
-        // window actually opens, and the title is set then
-        // (see `PaneWindowOpened`).
-        let (display_id, spawn_display) = window::open(Self::pane_window_settings(PaneId::Display));
+        // Only the main window opens at startup, with the
+        // Display attached in its title-bar tab like every
+        // other pane (Erin, 2026-12-12 — it used to start
+        // detached QEMU-style). No pane window is spawned
+        // here; detaching by hand opens one later through
+        // the usual path.
         // Stage 5: the active machine's checkpoint tree.
         let checkpoint_store = CheckpointStore::open(
             config_path
@@ -2690,7 +2688,7 @@ impl Application for App {
             perf: PerfTracker::new(Instant::now()),
             run_until_armed: false,
             homes: PaneHomes::startup(),
-            pane_windows: vec![(PaneId::Display, display_id)],
+            pane_windows: Vec::new(),
             hovered_tab: None,
             tab_drag: None,
             main_cursor: None,
@@ -2709,19 +2707,9 @@ impl Application for App {
             app.machines.len(),
             app.active_config().name
         ));
-        app.log.info(
-            "Display starts in its own window — ⇥ Dock back (or closing it)              returns it to the tab bar",
-        );
         app.sync_header_title();
         app.titles_machine = app.active_config().name.clone();
-        (
-            app,
-            Task::batch(vec![
-                cosmic::command::set_theme(theme::risky_theme()),
-                spawn_display
-                    .map(|id| cosmic::Action::App(Message::PaneWindowOpened(PaneId::Display, id))),
-            ]),
-        )
+        (app, cosmic::command::set_theme(theme::risky_theme()))
     }
 
     fn subscription(&self) -> cosmic::iced::Subscription<Self::Message> {
@@ -4675,8 +4663,7 @@ mod tests {
             gdb_detach,
             perf: PerfTracker::new(Instant::now()),
             run_until_armed: false,
-            // Tests start all-docked; the startup Display
-            // detach is exercised explicitly where it matters.
+            // Tests start all-docked, matching startup.
             homes: PaneHomes::new(),
             pane_windows: Vec::new(),
             hovered_tab: None,

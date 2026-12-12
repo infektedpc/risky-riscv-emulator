@@ -2726,6 +2726,130 @@ mod tests {
     }
 
     #[test]
+    fn guest_gpu_scanout_reaches_display_pane_screenshot() {
+        // Headless end-to-end Display proof (Erin, 2026-12-12:
+        // never seen it work): drive the virtio-gpu through
+        // its MMIO registers exactly as a guest driver does
+        // (legacy transport, queue notify), then assert the
+        // frame the emu thread emits and the Display pane's
+        // screenshot contain the drawn pixels. Only the
+        // Wayland presentation of that frame is unproven here.
+        use crate::panes::display::{
+            Action as DisplayAction, DisplayPane, Message as DisplayMessage,
+        };
+        const RAM: u64 = 0x8000_0000;
+        const GPU: u64 = 0x1000_2000; // slot 1, per the DTB
+        let mut emu = SystemEmulator::with_harts(128 * 1024 * 1024, 1);
+        let mut bus = emu.cpu.bus.inner().clone();
+        let queue = RAM + 0x10_0000;
+        let req_buf = RAM + 0x20_0000;
+        let resp_buf = RAM + 0x21_0000;
+        let backing = RAM + 0x22_0000;
+        let entries = RAM + 0x23_0000;
+        let mmio = |bus: &mut rv_devices::SharedBus, off: u64, val: u32| {
+            bus.write_u32(GPU + off, val).unwrap();
+        };
+        // Legacy queue setup: GuestPageSize, QueueSel/Num/
+        // Align, QueuePFN activates queue 0 (num = 8).
+        mmio(&mut bus, 0x028, 4096);
+        mmio(&mut bus, 0x030, 0);
+        mmio(&mut bus, 0x038, 8);
+        mmio(&mut bus, 0x03c, 4096);
+        mmio(&mut bus, 0x040, (queue >> 12) as u32);
+        let mut avail_next: u16 = 0;
+        let mut submit = |bus: &mut rv_devices::SharedBus, descs: &[(u64, u32, bool)]| {
+            for (i, (addr, len, writable)) in descs.iter().enumerate() {
+                let at = queue + i as u64 * 16;
+                let flags: u16 =
+                    (if i + 1 < descs.len() { 1 } else { 0 }) | if *writable { 2 } else { 0 };
+                assert!(bus.write_ram(at, &addr.to_le_bytes()));
+                assert!(bus.write_ram(at + 8, &len.to_le_bytes()));
+                assert!(bus.write_ram(at + 12, &flags.to_le_bytes()));
+                assert!(bus.write_ram(at + 14, &((i as u16 + 1).to_le_bytes())));
+            }
+            let avail = queue + 8 * 16;
+            assert!(bus.write_ram(avail + 4 + (avail_next as u64 % 8) * 2, &0u16.to_le_bytes()));
+            avail_next += 1;
+            assert!(bus.write_ram(avail + 2, &avail_next.to_le_bytes()));
+            bus.write_u32(GPU + 0x050, 0).unwrap(); // QueueNotify
+            let resp = bus.ram_snapshot(resp_buf, 4).unwrap();
+            assert_eq!(
+                u32::from_le_bytes(resp.try_into().unwrap()),
+                0x1100, // RESP_OK_NODATA
+                "gpu command must succeed"
+            );
+        };
+        let hdr = |cmd: u32| -> Vec<u8> {
+            let mut b = vec![0u8; 24];
+            b[0..4].copy_from_slice(&cmd.to_le_bytes());
+            b
+        };
+        type Submit<'a> = dyn FnMut(&mut rv_devices::SharedBus, &[(u64, u32, bool)]) + 'a;
+        let cmd = |bus: &mut rv_devices::SharedBus, submit: &mut Submit<'_>, req: &[u8]| {
+            assert!(bus.write_ram(req_buf, req));
+            submit(
+                bus,
+                &[(req_buf, req.len() as u32, false), (resp_buf, 24, true)],
+            );
+        };
+        // CREATE_2D resource 1, B8G8R8X8, 2x1.
+        let mut req = hdr(0x101);
+        for v in [1u32, 2, 2, 1] {
+            req.extend_from_slice(&v.to_le_bytes());
+        }
+        cmd(&mut bus, &mut submit, &req);
+        // Backing: red pixel, blue pixel (B,G,R,X byte order).
+        assert!(bus.write_ram(backing, &[0, 0, 255, 0, 255, 0, 0, 0]));
+        assert!(bus.write_ram(entries, &backing.to_le_bytes()));
+        assert!(bus.write_ram(entries + 8, &8u32.to_le_bytes()));
+        let mut req = hdr(0x106); // ATTACH_BACKING
+        req.extend_from_slice(&1u32.to_le_bytes());
+        req.extend_from_slice(&1u32.to_le_bytes());
+        assert!(bus.write_ram(req_buf, &req));
+        submit(
+            &mut bus,
+            &[
+                (req_buf, req.len() as u32, false),
+                (entries, 16, false),
+                (resp_buf, 24, true),
+            ],
+        );
+        // SET_SCANOUT, TRANSFER_TO_HOST_2D, RESOURCE_FLUSH.
+        let mut req = hdr(0x103);
+        for v in [0u32, 0, 2, 1, 0, 1] {
+            req.extend_from_slice(&v.to_le_bytes());
+        }
+        cmd(&mut bus, &mut submit, &req);
+        let mut req = hdr(0x105);
+        for v in [0u32, 0, 2, 1] {
+            req.extend_from_slice(&v.to_le_bytes());
+        }
+        req.extend_from_slice(&0u64.to_le_bytes());
+        req.extend_from_slice(&1u32.to_le_bytes());
+        req.extend_from_slice(&0u32.to_le_bytes());
+        cmd(&mut bus, &mut submit, &req);
+        let mut req = hdr(0x104);
+        for v in [0u32, 0, 2, 1, 1, 0] {
+            req.extend_from_slice(&v.to_le_bytes());
+        }
+        cmd(&mut bus, &mut submit, &req);
+        // The frame the emu thread would emit.
+        let mut loaded = Loaded::System(emu);
+        let frame = loaded.frame().expect("scanout frame must exist");
+        assert_eq!((frame.width, frame.height), (2, 1));
+        assert_eq!(frame.rgba, vec![255, 0, 0, 255, 0, 0, 255, 255]);
+        // And the Display pane's screenshot of that frame.
+        let mut pane = DisplayPane::new();
+        pane.set_frame(frame);
+        match pane.update(DisplayMessage::Screenshot) {
+            Some(DisplayAction::SaveScreenshot(bytes)) => {
+                assert_eq!(bytes, b"P6\n2 1\n255\n\xff\x00\x00\x00\x00\xff");
+            }
+            other => panic!("expected screenshot bytes, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn xrgb_to_rgba_converts_channels() {
         // One pixel: B=0x11, G=0x22, R=0x33, X=0x44 -> R=0x33, G=0x22, B=0x11, A=255.
         let frame = xrgb_to_rgba(1, 1, &[0x11, 0x22, 0x33, 0x44]);

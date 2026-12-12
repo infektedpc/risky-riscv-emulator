@@ -17,6 +17,69 @@ push manifest; it is regenerable from
 `riscv-emulator-android/sample/hello/hello.elf`. `target/` is never
 pushed.
 
+## Console lights up by default, Display starts attached, Display path fixed (2026-12-12)
+
+Erin's three follow-ups after the stage-7 audit, local only
+(uncommitted, on top of `8f6376e`):
+
+- Default bootargs for new/default machines are now
+  `console=ttyS0 console=hvc0` (`machine::DEFAULT_BOOTARGS`),
+  so a default Linux boot talks to both the Serial/UART tab
+  and the Console tab instead of leaving Console dark.
+  `hvc0` is last on purpose: Linux treats the last
+  `console=` as `/dev/console`, so the Console pane is
+  primary once the virtio-console driver registers, while
+  `ttyS0` still gets everything including early boot. A
+  guest with no virtio-console driver is unaffected.
+  Saved machine configs are NOT rewritten — an existing
+  machine keeps its bootargs until edited under
+  Hardware → Boot. The CLI default deliberately stays
+  `console=ttyS0` only: both devices echo to the same host
+  stdout there (naming both would double every kernel
+  message) and host stdin feeds the UART only, so
+  `/dev/console` on hvc0 would wait for input the CLI
+  never sends. Hardware/Console hints and the bootargs
+  placeholder updated to match.
+- Startup opens only the main window, with the Display
+  attached in its title-bar tab like every other pane
+  (Erin: "only opens up main with display attached
+  already"). `PaneHomes::startup` is all-docked and
+  `App::init` no longer spawns a Display window. Manual
+  detach/dock afterwards is unchanged.
+- Display path ("never seen display work yet"): the
+  standard create→scanout→transfer sequence worked, but
+  three guest sequences silently produced a black frame,
+  each now fixed in `rv-devices` with a regression test
+  that failed before and passes after: page-flip
+  (transfer into the back buffer, then SET_SCANOUT —
+  which zeroed the frame instead of presenting the
+  resource's pixels), flush-only redraw (RESOURCE_FLUSH
+  was a no-op; it now refreshes from backing and presents
+  the rect), and fenced commands (the response zeroed
+  the fence flag/id, leaving the guest's fence
+  unsignalled). The cursor queue (queue 1) also never
+  completed commands; it now drains. SET_SCANOUT honours
+  the rect origin, and resource 0 disables the scanout.
+  Headless end-to-end proof:
+  `guest_gpu_scanout_reaches_display_pane_screenshot`
+  drives the GPU through its MMIO registers as a guest
+  driver would and asserts the emitted frame and the
+  Display pane's screenshot PPM contain the drawn pixels.
+
+Verification: `cargo test -p rv64-emu-gui` 163 passed /
+0 failed; `cargo test -p rv-devices --lib` 176 passed /
+2 failed (the same known hello.elf false positives);
+`cargo build -p rv64-emu-gui` and `cargo check -p rv-cli`
+clean; `cargo fmt --check` clean on all three touched
+crates; clippy on the touched crates shows only
+pre-existing warnings in untouched code. Still owed on
+Joel's box: the Wayland visual check — launch shows one
+window with the Display tab present, a Linux guest's
+Console tab lights up, and a guest picture actually
+appears in the Display pane (Screenshot button is the
+discriminator: picture in the PPM but not on screen =
+presentation; black PPM = guest/device side).
+
 ## Risky GUI rebuild stage 7 — Console tab + power states (2026-12-12)
 
 Final stage. Base: wizard pushed at `e440f7bb` (remote

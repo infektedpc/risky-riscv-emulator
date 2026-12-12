@@ -1084,6 +1084,14 @@ fn run_system(args: &Args, bytes: &[u8]) -> ExitCode {
             None => None,
         }
     };
+    // CLI default stays `console=ttyS0` only, unlike the GUI
+    // default (`console=ttyS0 console=hvc0`, which lights up
+    // both its Serial and Console panes): here both devices
+    // echo to the same host stdout, so naming both would
+    // print every kernel message twice, and host stdin feeds
+    // the UART only — with `hvc0` last, `/dev/console` (and
+    // the login on it) would wait for input the CLI never
+    // sends there. `--bootargs` overrides as always.
     let bootargs = args
         .bootargs
         .clone()

@@ -203,6 +203,23 @@ pub fn parse_mac(text: &str) -> Result<[u8; 6], String> {
     Ok(mac)
 }
 
+/// Default kernel command line for a new machine: kernel
+/// messages go to both the Serial/UART tab (`ttyS0`) and the
+/// Console tab (virtio-console, `hvc0`), so neither pane sits
+/// dark on a default Linux boot. Order matters — Linux
+/// treats the LAST `console=` as `/dev/console` — so `hvc0`
+/// is last and the Console pane is primary (init/login land
+/// there) once the guest's virtio-console driver registers,
+/// while `ttyS0` still receives everything, including the
+/// early boot before that driver exists. A guest with no
+/// virtio-console driver is unaffected: `hvc0` simply never
+/// registers and the UART remains the working console. The
+/// bootargs reach the guest verbatim via the DTB `chosen`
+/// node; there is no `stdout-path` competing with them.
+/// Saved machine configs keep whatever bootargs they already
+/// have — this default only seeds new/default machines.
+pub const DEFAULT_BOOTARGS: &str = "console=ttyS0 console=hvc0";
+
 /// One machine's complete configuration. Every field is honored
 /// at load time by the emulator thread (see
 /// [`MachineConfig::settings`]); nothing here is decorative.
@@ -251,7 +268,7 @@ impl Default for MachineConfig {
             kernel_path: String::new(),
             initrd_path: String::new(),
             disk_path: String::new(),
-            bootargs: "console=ttyS0".to_string(),
+            bootargs: DEFAULT_BOOTARGS.to_string(),
             ram_mb: crate::host_ram::RAM_DEFAULT_MB,
             harts: 1,
             engine: Engine::Interpreter,
@@ -641,7 +658,10 @@ mod tests {
         assert_eq!(loaded.machines[0].config.name, "machine-1");
         assert_eq!(loaded.machines[0].config.kind, LoadKind::Kernel);
         assert_eq!(loaded.machines[0].config.ram_mb, 128);
-        assert_eq!(loaded.machines[0].config.bootargs, "console=ttyS0");
+        assert_eq!(
+            loaded.machines[0].config.bootargs,
+            "console=ttyS0 console=hvc0"
+        );
     }
 
     #[test]

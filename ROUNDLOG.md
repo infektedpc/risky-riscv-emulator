@@ -4261,3 +4261,42 @@ sandbox (PipeWire/PulseAudio attach is documented
 only); no on-box proof that a guest driver sees the
 device — that needs a driver first. Nothing pushed;
 local only.
+
+## Virtio-gpu scanout ordering fixes (2026-12-12)
+
+Erin had never seen the Display pane show anything, so the
+path was treated as broken until proven. The standard
+create→attach→set-scanout→transfer→flush sequence already
+worked (existing `gpu_2d_create_scanout_transfer` test),
+but three other guest sequences silently produced a black
+frame, each fixed with a regression test that failed
+before and passes after (`crates/rv-devices/src/virtio.rs`):
+
+- Page-flip: a guest that transfers into the back buffer
+  and then SET_SCANOUTs it got a zeroed frame —
+  SET_SCANOUT now presents the resource's current pixels
+  (refreshed from backing), honours the rect origin, and
+  resource 0 disables the scanout.
+- Flush-only redraw: RESOURCE_FLUSH was a no-op; it now
+  refreshes the resource from its backing and presents
+  the flushed rect, so in-place redraw + flush reaches
+  the scanout without a fresh transfer.
+- Fences: responses zeroed the fence flag/id; they now
+  echo flag, fence_id and ctx_id (spec §5.7.6), so a
+  guest fence can actually signal.
+- The cursor queue (queue 1) never completed commands;
+  it now drains with zero used length.
+
+Headless end-to-end proof in the GUI crate
+(`guest_gpu_scanout_reaches_display_pane_screenshot`):
+MMIO guest drive → scanout → emu-thread frame → Display
+pane screenshot PPM, pixels asserted. Verification:
+`cargo test -p rv-devices --lib` 176 passed / 2 failed
+(same known hello.elf false positives);
+`cargo test -p rv64-emu-gui` 163 passed / 0 failed; fmt
+clean; clippy only pre-existing warnings in untouched
+code. Wayland visual proof still owed on Joel's box.
+Local only, uncommitted, on top of `8f6376e`. See the GUI
+ROUNDLOG entry of the same date for the accompanying
+default-bootargs (`console=ttyS0 console=hvc0`) and
+Display-attached-at-startup changes.

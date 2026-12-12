@@ -40,6 +40,7 @@ use crate::emu_thread::StatusSnapshot;
 use crate::host_ram;
 use crate::machine::{
     parse_mac, Engine, LoadKind, MachineConfig, MachineState, NetBackendCfg, SoundBackendCfg,
+    DEFAULT_BOOTARGS,
 };
 use crate::theme;
 
@@ -905,7 +906,8 @@ impl HardwarePane {
             Self::fact("UART:", "16550 · 0x10000000 · PLIC IRQ 10".to_string()),
             Self::hint(
                 "Guest console output and typed input live in the Serial / UART tab. \
-                 Kernel console arguments (console=ttyS0) are under Boot.",
+                 Kernel console arguments (default: console=ttyS0 console=hvc0) \
+                 are under Boot.",
             ),
             Self::fact(
                 "Console:",
@@ -913,8 +915,10 @@ impl HardwarePane {
             ),
             Self::hint(
                 "The Console tab is the virtio-console (Linux hvc0 with \
-                 CONFIG_VIRTIO_CONSOLE; boot with console=hvc0 or run a getty \
-                 on hvc0). Always attached in system mode; nothing to configure.",
+                 CONFIG_VIRTIO_CONSOLE). The default bootargs include \
+                 console=hvc0, so it lights up on a default boot; a saved \
+                 machine with older bootargs may need it added under Boot. \
+                 Always attached in system mode; nothing to configure.",
             ),
         ];
         if let Some(line) = Self::attached_line(ctx, ctx.status.devices.uart) {
@@ -992,7 +996,7 @@ impl HardwarePane {
                 ));
                 rows.push(Self::labeled(
                     "Bootargs:",
-                    widget::text_input("console=ttyS0", cfg.bootargs.as_str())
+                    widget::text_input(DEFAULT_BOOTARGS, cfg.bootargs.as_str())
                         .on_input(Message::BootargsChanged)
                         .on_submit(|_| Message::LoadFromPaths)
                         .width(Length::Fill)

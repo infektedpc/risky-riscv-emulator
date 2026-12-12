@@ -199,7 +199,8 @@ impl ConsolePane {
             input_row.into(),
             widget::text(
                 "System mode: input goes to the guest virtio-console (hvc0). \
-                 Boot with console=hvc0 or run a getty on hvc0 to use it.",
+                 The default bootargs include console=hvc0; a saved machine \
+                 with older bootargs may need it added (Hardware → Boot).",
             )
             .size(12)
             .class(theme::text_color(theme::APP_MUTED))

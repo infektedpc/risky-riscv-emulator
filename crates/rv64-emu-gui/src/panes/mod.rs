@@ -140,15 +140,13 @@ impl PaneHomes {
         Self::default()
     }
 
-    /// The startup layout: the Display starts detached in its
-    /// own window, as it did before stage 2 (Joel is used to
-    /// the guest display in a separate window, QEMU-style);
-    /// everything else starts docked. Docking the Display
-    /// brings its tab back.
+    /// The startup layout: only the main window opens, with
+    /// every title-bar pane — Display included — attached in
+    /// its tab (Erin's call, 2026-12-12; the Display used to
+    /// start detached QEMU-style). Detaching any pane by hand
+    /// afterwards works exactly as before.
     pub fn startup() -> Self {
-        let mut homes = Self::new();
-        homes.detach(PaneId::Display);
-        homes
+        Self::new()
     }
 
     pub fn is_detached(&self, id: PaneId) -> bool {
@@ -307,14 +305,27 @@ mod tests {
     }
 
     #[test]
-    fn startup_has_display_detached_only() {
-        let homes = PaneHomes::startup();
-        assert!(homes.is_detached(PaneId::Display));
-        assert_eq!(homes.detached_panes(), &[PaneId::Display]);
+    fn startup_opens_main_window_only_all_docked() {
+        // Erin, 2026-12-12: launch shows only the main window,
+        // Display attached in its tab like the rest.
+        let mut homes = PaneHomes::startup();
+        assert!(homes.detached_panes().is_empty());
+        assert!(!homes.is_detached(PaneId::Display));
         assert_eq!(
             homes.docked_title_tabs(),
-            vec![PaneId::Console, PaneId::Serial, PaneId::Log, PaneId::Debug]
+            vec![
+                PaneId::Console,
+                PaneId::Display,
+                PaneId::Serial,
+                PaneId::Log,
+                PaneId::Debug
+            ]
         );
+        // Detaching the Display by hand still works.
+        assert!(homes.detach(PaneId::Display));
+        assert_eq!(homes.detached_panes(), &[PaneId::Display]);
+        assert!(homes.dock(PaneId::Display));
+        assert!(homes.detached_panes().is_empty());
     }
 
     #[test]
@@ -322,6 +333,8 @@ mod tests {
         let mut homes = PaneHomes::startup();
         assert_eq!(homes.fallback_view(), PaneId::Console);
         homes.detach(PaneId::Console);
+        assert_eq!(homes.fallback_view(), PaneId::Display);
+        homes.detach(PaneId::Display);
         assert_eq!(homes.fallback_view(), PaneId::Serial);
         homes.detach(PaneId::Serial);
         assert_eq!(homes.fallback_view(), PaneId::Log);

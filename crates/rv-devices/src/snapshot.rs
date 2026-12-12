@@ -300,6 +300,11 @@ pub fn restore_virtio_slot(slot: &mut crate::virtio::VirtioMmio, saved: &VirtioS
     if let (Some(g), Some(s)) = (&mut slot.gpu, &saved.gpu) {
         g.resources = s.resources.clone();
         g.scanout_resource = s.scanout_resource;
+        // Scanout rect origin is not in the snapshot format;
+        // every real driver uses 0,0, and the saved pixels
+        // are already the cropped frame.
+        g.scanout_x = 0;
+        g.scanout_y = 0;
         g.scanout_width = s.scanout_width;
         g.scanout_height = s.scanout_height;
         g.scanout_pixels = s.scanout_pixels.clone();

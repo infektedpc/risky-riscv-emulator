@@ -523,7 +523,7 @@ mod tests {
         assert_eq!(cfg.disk_path, "");
         assert_eq!(cfg.harts, 1);
         assert_eq!(cfg.ram_mb, host_ram::RAM_DEFAULT_MB);
-        assert_eq!(cfg.bootargs, "console=ttyS0");
+        assert_eq!(cfg.bootargs, "console=ttyS0 console=hvc0");
     }
 
     #[test]

@@ -876,6 +876,10 @@ pub struct GpuResource {
 pub struct VirtioGpuState {
     pub resources: HashMap<u32, GpuResource>,
     pub scanout_resource: u32,
+    /// Origin of the scanout rect inside its resource
+    /// (SET_SCANOUT rect x/y; 0,0 for every real driver).
+    pub scanout_x: u32,
+    pub scanout_y: u32,
     pub scanout_width: u32,
     pub scanout_height: u32,
     /// The frame a display view draws: XRGB8888.
@@ -2484,7 +2488,21 @@ pub fn process_blk_queue(ram: &Ram, mmio: &mut VirtioMmio) {
     }
 }
 
-/// Process the virtio-gpu control queue (queue 0).
+/// The request header fields a response must echo: the fence
+/// flag/id (spec §5.7.6 — a guest fence only signals when
+/// the response carries its id back) and the context id.
+#[derive(Debug, Clone, Copy, Default)]
+struct GpuReqHdr {
+    flags: u32,
+    fence: u64,
+    ctx: u32,
+}
+
+/// Process the virtio-gpu queues: control (queue 0) and
+/// cursor (queue 1). Cursor commands have no response and
+/// no visible effect here (the host cursor is not drawn
+/// into the scanout), but they must complete or the queue
+/// fills and the guest's cursor path stalls.
 pub fn process_gpu_queue(ram: &Ram, mmio: &mut VirtioMmio) {
     // Take the GPU state out briefly so we can use it while also
     // accessing the queue through mmio.
@@ -2492,66 +2510,76 @@ pub fn process_gpu_queue(ram: &Ram, mmio: &mut VirtioMmio) {
         return;
     };
 
-    if !mmio.queues[0].ready
-        || mmio.queues[0].desc_addr == 0
-        || mmio.queues[0].avail_addr == 0
-        || mmio.queues[0].used_addr == 0
-    {
-        mmio.gpu = Some(gpu);
-        return;
-    }
-    let avail_idx = match mmio.queues[0].avail_idx(ram) {
-        Some(i) => i,
-        None => {
-            mmio.gpu = Some(gpu);
-            return;
-        }
-    };
-    while mmio.queues[0].last_avail_idx != avail_idx {
-        let head = match mmio.queues[0].avail_head(ram, mmio.queues[0].last_avail_idx) {
-            Some(h) => h,
-            None => break,
-        };
-        let chain = match read_chain(ram, mmio.queues[0].desc_addr, head) {
-            Some(c) => c,
-            None => break,
-        };
-        let mut total_len = 0u32;
-        if let Some((addr, len, writable)) = chain.first().copied() {
-            if !writable && len >= 24 {
-                let hdr = ram.read_slice(addr, 24).unwrap_or_default();
-                if hdr.len() == 24 {
-                    let cmd = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
-                    let flags = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
-                    let fence = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
-                    let ctx = u32::from_le_bytes(hdr[16..20].try_into().unwrap());
-                    let _ = (flags, fence, ctx);
-                    // Response buffer: first writable descriptor.
-                    let resp = chain.iter().find(|(_, _, w)| *w).copied();
-                    total_len = handle_gpu_cmd(&mut gpu, ram, &chain, cmd, resp);
+    if queue_ready(mmio, 0) {
+        if let Some(mut avail_idx) = mmio.queues[0].avail_idx(ram) {
+            while mmio.queues[0].last_avail_idx != avail_idx {
+                let head = match mmio.queues[0].avail_head(ram, mmio.queues[0].last_avail_idx) {
+                    Some(h) => h,
+                    None => break,
+                };
+                let chain = match read_chain(ram, mmio.queues[0].desc_addr, head) {
+                    Some(c) => c,
+                    None => break,
+                };
+                let mut total_len = 0u32;
+                if let Some((addr, len, writable)) = chain.first().copied() {
+                    if !writable && len >= 24 {
+                        let hdr = ram.read_slice(addr, 24).unwrap_or_default();
+                        if hdr.len() == 24 {
+                            let cmd = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
+                            let req = GpuReqHdr {
+                                flags: u32::from_le_bytes(hdr[4..8].try_into().unwrap()),
+                                fence: u64::from_le_bytes(hdr[8..16].try_into().unwrap()),
+                                ctx: u32::from_le_bytes(hdr[16..20].try_into().unwrap()),
+                            };
+                            // Response buffer: first writable descriptor.
+                            let resp = chain.iter().find(|(_, _, w)| *w).copied();
+                            total_len = handle_gpu_cmd(&mut gpu, ram, &chain, cmd, req, resp);
+                        }
+                    }
                 }
+                mmio.queues[0].push_used(ram, head as u32, total_len);
+                mmio.queues[0].last_avail_idx = mmio.queues[0].last_avail_idx.wrapping_add(1);
+                mmio.interrupt_status |= 1;
+                avail_idx = match mmio.queues[0].avail_idx(ram) {
+                    Some(i) => i,
+                    None => break,
+                };
             }
         }
-        mmio.queues[0].push_used(ram, head as u32, total_len);
-        mmio.queues[0].last_avail_idx = mmio.queues[0].last_avail_idx.wrapping_add(1);
-        mmio.interrupt_status |= 1;
-        let avail_idx = match mmio.queues[0].avail_idx(ram) {
-            Some(i) => i,
-            None => break,
-        };
-        if mmio.queues[0].last_avail_idx == avail_idx {
-            break;
+    }
+    // Cursor queue: complete every submitted command with a
+    // zero used length (nothing is written back).
+    if queue_ready(mmio, 1) {
+        if let Some(mut avail_idx) = mmio.queues[1].avail_idx(ram) {
+            while mmio.queues[1].last_avail_idx != avail_idx {
+                let head = match mmio.queues[1].avail_head(ram, mmio.queues[1].last_avail_idx) {
+                    Some(h) => h,
+                    None => break,
+                };
+                mmio.queues[1].push_used(ram, head as u32, 0);
+                mmio.queues[1].last_avail_idx = mmio.queues[1].last_avail_idx.wrapping_add(1);
+                mmio.interrupt_status |= 1;
+                avail_idx = match mmio.queues[1].avail_idx(ram) {
+                    Some(i) => i,
+                    None => break,
+                };
+            }
         }
     }
     mmio.gpu = Some(gpu);
 }
 
-fn gpu_resp(ram: &Ram, resp: Option<(u64, u32, bool)>, resp_type: u32) -> u32 {
+fn gpu_resp(ram: &Ram, resp: Option<(u64, u32, bool)>, req: GpuReqHdr, resp_type: u32) -> u32 {
     if let Some((addr, len, _)) = resp {
         if len as usize >= 24 {
             let mut buf = [0u8; 24];
             buf[0..4].copy_from_slice(&resp_type.to_le_bytes());
-            // flags, fence_id, ctx_id, ring_idx, padding = 0
+            // Echo the fence flag/id and ctx (spec §5.7.6);
+            // ring_idx and padding stay 0.
+            buf[4..8].copy_from_slice(&(req.flags & 1).to_le_bytes());
+            buf[8..16].copy_from_slice(&req.fence.to_le_bytes());
+            buf[16..20].copy_from_slice(&req.ctx.to_le_bytes());
             if ram.write_slice(addr, &buf) {
                 return 24;
             }
@@ -2560,11 +2588,64 @@ fn gpu_resp(ram: &Ram, resp: Option<(u64, u32, bool)>, resp_type: u32) -> u32 {
     0
 }
 
+/// Refresh a resource's host pixels from its guest backing
+/// pages (the whole backing, in order — a superset of any
+/// transfer rect, so partial transfers stay correct).
+fn gpu_refresh_resource(gpu: &mut VirtioGpuState, ram: &Ram, rid: u32) {
+    let Some(res) = gpu.resources.get(&rid) else {
+        return;
+    };
+    let mut pixels = res.pixels.clone();
+    let mut src_pos = 0usize;
+    for (addr, len) in &res.backing {
+        if let Some(src) = ram.read_slice(*addr, *len as usize) {
+            let n = (*len as usize).min(pixels.len().saturating_sub(src_pos));
+            pixels[src_pos..src_pos + n].copy_from_slice(&src[..n]);
+            src_pos += n;
+        }
+    }
+    if let Some(res) = gpu.resources.get_mut(&rid) {
+        res.pixels = pixels;
+    }
+}
+
+/// Copy a resource rect into the scanout frame, mapping
+/// resource coordinates through the scanout rect origin and
+/// clamping to both. No-op unless `rid` is the scanout
+/// resource.
+fn gpu_present_rect(gpu: &mut VirtioGpuState, rid: u32, rx: u32, ry: u32, rw: u32, rh: u32) {
+    if rid != gpu.scanout_resource || !gpu.has_scanout {
+        return;
+    }
+    let Some(res) = gpu.resources.get(&rid) else {
+        return;
+    };
+    let (res_w, res_h, pixels) = (res.width, res.height, res.pixels.clone());
+    let sw = gpu.scanout_width;
+    let sh = gpu.scanout_height;
+    for y in ry..ry.saturating_add(rh) {
+        if y >= res_h || y < gpu.scanout_y || y - gpu.scanout_y >= sh {
+            continue;
+        }
+        for x in rx..rx.saturating_add(rw) {
+            if x >= res_w || x < gpu.scanout_x || x - gpu.scanout_x >= sw {
+                continue;
+            }
+            let sp = ((y * res_w + x) * 4) as usize;
+            let dp = (((y - gpu.scanout_y) * sw + (x - gpu.scanout_x)) * 4) as usize;
+            if sp + 4 <= pixels.len() && dp + 4 <= gpu.scanout_pixels.len() {
+                gpu.scanout_pixels[dp..dp + 4].copy_from_slice(&pixels[sp..sp + 4]);
+            }
+        }
+    }
+}
+
 fn handle_gpu_cmd(
     gpu: &mut VirtioGpuState,
     ram: &Ram,
     chain: &[(u64, u32, bool)],
     cmd: u32,
+    req: GpuReqHdr,
     resp: Option<(u64, u32, bool)>,
 ) -> u32 {
     let first = chain.first().copied();
@@ -2591,6 +2672,9 @@ fn handle_gpu_cmd(
                 if len as usize >= 416 {
                     let mut dst = [0u8; 416];
                     dst[0..4].copy_from_slice(&VIRTIO_GPU_RESP_OK_DISPLAY_INFO.to_le_bytes());
+                    dst[4..8].copy_from_slice(&(req.flags & 1).to_le_bytes());
+                    dst[8..16].copy_from_slice(&req.fence.to_le_bytes());
+                    dst[16..20].copy_from_slice(&req.ctx.to_le_bytes());
                     dst[24..28].copy_from_slice(&1u32.to_le_bytes()); // num_scanouts
                                                                       // Entry 0 at 32: rect x=0, y=0, w, h; enabled.
                     dst[40..44].copy_from_slice(&gpu.scanout_width.to_le_bytes());
@@ -2601,7 +2685,7 @@ fn handle_gpu_cmd(
                     }
                 }
             }
-            gpu_resp(ram, resp, VIRTIO_GPU_RESP_ERR_UNSPEC)
+            gpu_resp(ram, resp, req, VIRTIO_GPU_RESP_ERR_UNSPEC)
         }
         VIRTIO_GPU_CMD_RESOURCE_CREATE_2D => {
             // Request after the 24-byte header: resource_id, format,
@@ -2620,34 +2704,55 @@ fn handle_gpu_cmd(
                     ..Default::default()
                 };
                 gpu.resources.insert(rid, res);
-                return gpu_resp(ram, resp, VIRTIO_GPU_RESP_OK_NODATA);
+                return gpu_resp(ram, resp, req, VIRTIO_GPU_RESP_OK_NODATA);
             }
-            gpu_resp(ram, resp, VIRTIO_GPU_RESP_ERR_UNSPEC)
+            gpu_resp(ram, resp, req, VIRTIO_GPU_RESP_ERR_UNSPEC)
         }
         VIRTIO_GPU_CMD_RESOURCE_UNREF => {
             let b = read_cmd_bytes(24, 8);
             if b.len() == 8 {
                 let rid = u32::from_le_bytes(b[0..4].try_into().unwrap());
                 gpu.resources.remove(&rid);
-                return gpu_resp(ram, resp, VIRTIO_GPU_RESP_OK_NODATA);
+                return gpu_resp(ram, resp, req, VIRTIO_GPU_RESP_OK_NODATA);
             }
-            gpu_resp(ram, resp, VIRTIO_GPU_RESP_ERR_UNSPEC)
+            gpu_resp(ram, resp, req, VIRTIO_GPU_RESP_ERR_UNSPEC)
         }
         VIRTIO_GPU_CMD_SET_SCANOUT => {
             let b = read_cmd_bytes(24, 24);
             if b.len() == 24 {
                 // rect x,y,w,h at 24, scanout_id at 40, resource_id at 44.
+                let x = u32::from_le_bytes(b[0..4].try_into().unwrap());
+                let y = u32::from_le_bytes(b[4..8].try_into().unwrap());
                 let w = u32::from_le_bytes(b[8..12].try_into().unwrap());
                 let h = u32::from_le_bytes(b[12..16].try_into().unwrap());
                 let rid = u32::from_le_bytes(b[20..24].try_into().unwrap());
+                if rid == 0 {
+                    // Scanout disabled: no resource is shown.
+                    // Keep the advertised dimensions so a later
+                    // GET_DISPLAY_INFO still reports a mode.
+                    gpu.scanout_resource = 0;
+                    gpu.has_scanout = false;
+                    gpu.scanout_pixels.clear();
+                    return gpu_resp(ram, resp, req, VIRTIO_GPU_RESP_OK_NODATA);
+                }
                 gpu.scanout_resource = rid;
+                gpu.scanout_x = x;
+                gpu.scanout_y = y;
                 gpu.scanout_width = w;
                 gpu.scanout_height = h;
                 gpu.scanout_pixels = vec![0; (w as usize) * (h as usize) * 4];
                 gpu.has_scanout = true;
-                return gpu_resp(ram, resp, VIRTIO_GPU_RESP_OK_NODATA);
+                // Present the resource's current pixels: a
+                // page-flipping guest transfers into the back
+                // buffer BEFORE flipping it onto the scanout,
+                // so zeroing here would show black until the
+                // next transfer. Refresh from backing first —
+                // the guest may have drawn without transferring.
+                gpu_refresh_resource(gpu, ram, rid);
+                gpu_present_rect(gpu, rid, x, y, w, h);
+                return gpu_resp(ram, resp, req, VIRTIO_GPU_RESP_OK_NODATA);
             }
-            gpu_resp(ram, resp, VIRTIO_GPU_RESP_ERR_UNSPEC)
+            gpu_resp(ram, resp, req, VIRTIO_GPU_RESP_ERR_UNSPEC)
         }
         VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING => {
             let b = read_cmd_bytes(24, 8);
@@ -2670,9 +2775,9 @@ fn handle_gpu_cmd(
                 if let Some(res) = gpu.resources.get_mut(&rid) {
                     res.backing = entries;
                 }
-                return gpu_resp(ram, resp, VIRTIO_GPU_RESP_OK_NODATA);
+                return gpu_resp(ram, resp, req, VIRTIO_GPU_RESP_OK_NODATA);
             }
-            gpu_resp(ram, resp, VIRTIO_GPU_RESP_ERR_UNSPEC)
+            gpu_resp(ram, resp, req, VIRTIO_GPU_RESP_ERR_UNSPEC)
         }
         VIRTIO_GPU_CMD_RESOURCE_DETACH_BACKING => {
             let b = read_cmd_bytes(24, 8);
@@ -2681,9 +2786,9 @@ fn handle_gpu_cmd(
                 if let Some(res) = gpu.resources.get_mut(&rid) {
                     res.backing.clear();
                 }
-                return gpu_resp(ram, resp, VIRTIO_GPU_RESP_OK_NODATA);
+                return gpu_resp(ram, resp, req, VIRTIO_GPU_RESP_OK_NODATA);
             }
-            gpu_resp(ram, resp, VIRTIO_GPU_RESP_ERR_UNSPEC)
+            gpu_resp(ram, resp, req, VIRTIO_GPU_RESP_ERR_UNSPEC)
         }
         VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D => {
             let b = read_cmd_bytes(24, 28);
@@ -2695,57 +2800,32 @@ fn handle_gpu_cmd(
                 let ry = u32::from_le_bytes(b[4..8].try_into().unwrap());
                 let rw = u32::from_le_bytes(b[8..12].try_into().unwrap());
                 let rh = u32::from_le_bytes(b[12..16].try_into().unwrap());
-                if let Some(res) = gpu.resources.get(&rid) {
-                    // Copy from guest backing pages into the resource pixels.
-                    let mut pixels = res.pixels.clone();
-                    let mut src_pos = 0usize;
-                    for (addr, len) in &res.backing {
-                        if let Some(src) = ram.read_slice(*addr, *len as usize) {
-                            let n = (*len as usize).min(pixels.len().saturating_sub(src_pos));
-                            pixels[src_pos..src_pos + n].copy_from_slice(&src[..n]);
-                            src_pos += n;
-                        }
-                    }
-                    // If this resource is the scanout, copy the rect into
-                    // the scanout frame (clamped).
-                    if rid == gpu.scanout_resource && gpu.has_scanout {
-                        let sw = gpu.scanout_width as usize;
-                        for y in 0..rh as usize {
-                            let sy = ry as usize + y;
-                            if sy >= res.height as usize {
-                                break;
-                            }
-                            if sy >= gpu.scanout_height as usize {
-                                break;
-                            }
-                            for x in 0..rw as usize {
-                                let sx = rx as usize + x;
-                                if sx >= res.width as usize || sx >= sw {
-                                    break;
-                                }
-                                let sp = (sy * res.width as usize + sx) * 4;
-                                let dp = (sy * sw + sx) * 4;
-                                if sp + 4 <= pixels.len() && dp + 4 <= gpu.scanout_pixels.len() {
-                                    gpu.scanout_pixels[dp..dp + 4]
-                                        .copy_from_slice(&pixels[sp..sp + 4]);
-                                }
-                            }
-                        }
-                    }
-                    if let Some(res) = gpu.resources.get_mut(&rid) {
-                        res.pixels = pixels;
-                    }
-                }
-                return gpu_resp(ram, resp, VIRTIO_GPU_RESP_OK_NODATA);
+                gpu_refresh_resource(gpu, ram, rid);
+                gpu_present_rect(gpu, rid, rx, ry, rw, rh);
+                return gpu_resp(ram, resp, req, VIRTIO_GPU_RESP_OK_NODATA);
             }
-            gpu_resp(ram, resp, VIRTIO_GPU_RESP_ERR_UNSPEC)
+            gpu_resp(ram, resp, req, VIRTIO_GPU_RESP_ERR_UNSPEC)
         }
         VIRTIO_GPU_CMD_RESOURCE_FLUSH => {
-            // Flush is a no-op for us: TRANSFER_TO_HOST_2D already updated
-            // the scanout frame.
-            gpu_resp(ram, resp, VIRTIO_GPU_RESP_OK_NODATA)
+            // Flush is the guest saying "this resource changed,
+            // show it" — not a no-op. A guest that redraws its
+            // backing in place and flushes without a fresh
+            // transfer must still reach the scanout, so refresh
+            // from backing and present the flushed rect.
+            let b = read_cmd_bytes(24, 24);
+            if b.len() == 24 {
+                // rect x,y,w,h at 24, resource_id at 40, padding at 44.
+                let rx = u32::from_le_bytes(b[0..4].try_into().unwrap());
+                let ry = u32::from_le_bytes(b[4..8].try_into().unwrap());
+                let rw = u32::from_le_bytes(b[8..12].try_into().unwrap());
+                let rh = u32::from_le_bytes(b[12..16].try_into().unwrap());
+                let rid = u32::from_le_bytes(b[16..20].try_into().unwrap());
+                gpu_refresh_resource(gpu, ram, rid);
+                gpu_present_rect(gpu, rid, rx, ry, rw, rh);
+            }
+            gpu_resp(ram, resp, req, VIRTIO_GPU_RESP_OK_NODATA)
         }
-        _ => gpu_resp(ram, resp, VIRTIO_GPU_RESP_ERR_UNSPEC),
+        _ => gpu_resp(ram, resp, req, VIRTIO_GPU_RESP_ERR_UNSPEC),
     }
 }
 
@@ -3591,6 +3671,180 @@ mod tests {
             u32::from_le_bytes(h.peek(resp, 4).try_into().unwrap()),
             VIRTIO_GPU_RESP_ERR_UNSPEC
         );
+    }
+
+    // -- GPU scanout ordering regressions (2026-12-12) --
+    // Erin never saw the Display pane show anything. The
+    // standard create→scanout→transfer order worked, but
+    // three other guest sequences silently produced a black
+    // frame: page-flip (transfer before set-scanout), redraw
+    // by flush alone, and a fenced command whose fence the
+    // response never echoed (a DRM fence that never signals
+    // stalls the commit that would put pixels up).
+
+    fn gpu_ok(h: &QueueHarness, resp: u64) {
+        assert_eq!(
+            u32::from_le_bytes(h.peek(resp, 4).try_into().unwrap()),
+            VIRTIO_GPU_RESP_OK_NODATA
+        );
+    }
+
+    fn gpu_create(h: &mut QueueHarness, rid: u32, w: u32, hgt: u32) {
+        let mut req = gpu_hdr(VIRTIO_GPU_CMD_RESOURCE_CREATE_2D).to_vec();
+        req.extend_from_slice(&rid.to_le_bytes());
+        req.extend_from_slice(&2u32.to_le_bytes()); // B8G8R8X8
+        req.extend_from_slice(&w.to_le_bytes());
+        req.extend_from_slice(&hgt.to_le_bytes());
+        let resp = gpu_cmd(h, &req, 24);
+        process_gpu_queue(&h.ram, &mut h.mmio);
+        gpu_ok(h, resp);
+    }
+
+    fn gpu_attach(h: &mut QueueHarness, rid: u32, backing: u64, pattern: &[u8]) {
+        h.poke(backing, pattern);
+        let entries = BUF + 0x3000;
+        h.poke(entries, &backing.to_le_bytes());
+        h.poke(entries + 8, &(pattern.len() as u32).to_le_bytes());
+        h.poke(entries + 12, &0u32.to_le_bytes());
+        let mut req = gpu_hdr(VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING).to_vec();
+        req.extend_from_slice(&rid.to_le_bytes());
+        req.extend_from_slice(&1u32.to_le_bytes());
+        h.poke(BUF, &req);
+        h.set_desc(0, BUF, req.len() as u32, VIRTQ_DESC_F_NEXT, 1);
+        h.set_desc(1, entries, 16, VIRTQ_DESC_F_NEXT, 2);
+        let resp = BUF + 0x1000;
+        h.set_desc(2, resp, 24, VIRTQ_DESC_F_WRITE, 0);
+        h.submit(0);
+        process_gpu_queue(&h.ram, &mut h.mmio);
+        gpu_ok(h, resp);
+    }
+
+    fn gpu_set_scanout(h: &mut QueueHarness, rid: u32, w: u32, hgt: u32) {
+        let mut req = gpu_hdr(VIRTIO_GPU_CMD_SET_SCANOUT).to_vec();
+        for v in [0, 0, w, hgt, 0, rid] {
+            req.extend_from_slice(&v.to_le_bytes());
+        }
+        let resp = gpu_cmd(h, &req, 24);
+        process_gpu_queue(&h.ram, &mut h.mmio);
+        gpu_ok(h, resp);
+    }
+
+    fn gpu_transfer(h: &mut QueueHarness, rid: u32, w: u32, hgt: u32) {
+        let mut req = gpu_hdr(VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D).to_vec();
+        for v in [0, 0, w, hgt] {
+            req.extend_from_slice(&v.to_le_bytes());
+        }
+        req.extend_from_slice(&0u64.to_le_bytes()); // offset
+        req.extend_from_slice(&rid.to_le_bytes());
+        req.extend_from_slice(&0u32.to_le_bytes()); // padding
+        let resp = gpu_cmd(h, &req, 24);
+        process_gpu_queue(&h.ram, &mut h.mmio);
+        gpu_ok(h, resp);
+    }
+
+    fn gpu_flush(h: &mut QueueHarness, rid: u32, w: u32, hgt: u32) {
+        let mut req = gpu_hdr(VIRTIO_GPU_CMD_RESOURCE_FLUSH).to_vec();
+        for v in [0, 0, w, hgt, rid, 0] {
+            req.extend_from_slice(&v.to_le_bytes());
+        }
+        let resp = gpu_cmd(h, &req, 24);
+        process_gpu_queue(&h.ram, &mut h.mmio);
+        gpu_ok(h, resp);
+    }
+
+    #[test]
+    fn gpu_page_flip_transfer_before_set_scanout_shows_frame() {
+        // Double-buffered guest: draw + transfer into the back
+        // buffer, then flip it onto the scanout and flush.
+        // SET_SCANOUT must present the resource's current
+        // pixels, not a zeroed frame.
+        let mut h = QueueHarness::new(VirtioDeviceKind::Gpu);
+        gpu_create(&mut h, 1, 2, 1);
+        gpu_attach(&mut h, 1, BUF + 0x2000, &[10, 20, 30, 0, 40, 50, 60, 0]);
+        gpu_set_scanout(&mut h, 1, 2, 1);
+        gpu_transfer(&mut h, 1, 2, 1);
+        gpu_flush(&mut h, 1, 2, 1);
+        assert_eq!(
+            &h.mmio.gpu.as_ref().unwrap().scanout_pixels[..8],
+            &[10, 20, 30, 0, 40, 50, 60, 0]
+        );
+        // Back buffer: transfer first, flip second.
+        gpu_create(&mut h, 2, 2, 1);
+        gpu_attach(&mut h, 2, BUF + 0x2400, &[70, 80, 90, 0, 100, 110, 120, 0]);
+        gpu_transfer(&mut h, 2, 2, 1);
+        gpu_set_scanout(&mut h, 2, 2, 1);
+        gpu_flush(&mut h, 2, 2, 1);
+        assert_eq!(
+            &h.mmio.gpu.as_ref().unwrap().scanout_pixels[..8],
+            &[70, 80, 90, 0, 100, 110, 120, 0],
+            "flipped frame must be visible, not black"
+        );
+    }
+
+    #[test]
+    fn gpu_flush_only_redraw_updates_scanout() {
+        // Guest redraws into the backing in place and flushes
+        // without a fresh transfer: the flush is the guest
+        // saying "this resource changed, show it".
+        let mut h = QueueHarness::new(VirtioDeviceKind::Gpu);
+        gpu_create(&mut h, 1, 2, 1);
+        gpu_attach(&mut h, 1, BUF + 0x2000, &[1, 2, 3, 0, 4, 5, 6, 0]);
+        gpu_set_scanout(&mut h, 1, 2, 1);
+        gpu_transfer(&mut h, 1, 2, 1);
+        gpu_flush(&mut h, 1, 2, 1);
+        assert_eq!(h.mmio.gpu.as_ref().unwrap().scanout_pixels[0], 1);
+        h.poke(BUF + 0x2000, &[200, 201, 202, 0, 203, 204, 205, 0]);
+        gpu_flush(&mut h, 1, 2, 1);
+        assert_eq!(
+            &h.mmio.gpu.as_ref().unwrap().scanout_pixels[..8],
+            &[200, 201, 202, 0, 203, 204, 205, 0],
+            "flush-only redraw must reach the scanout"
+        );
+    }
+
+    #[test]
+    fn gpu_fence_is_echoed_in_response() {
+        // A fenced command's response must carry the fence
+        // flag + fence_id back (spec §5.7.6); zeroing them
+        // leaves the guest's fence unsignalled forever.
+        let mut h = QueueHarness::new(VirtioDeviceKind::Gpu);
+        let mut req = gpu_hdr(VIRTIO_GPU_CMD_GET_DISPLAY_INFO).to_vec();
+        req[4..8].copy_from_slice(&1u32.to_le_bytes()); // FLAG_FENCE
+        req[8..16].copy_from_slice(&42u64.to_le_bytes()); // fence_id
+        let resp = gpu_cmd(&mut h, &req, 416);
+        process_gpu_queue(&h.ram, &mut h.mmio);
+        assert_eq!(
+            u32::from_le_bytes(h.peek(resp + 4, 4).try_into().unwrap()),
+            1,
+            "response flags must echo FLAG_FENCE"
+        );
+        assert_eq!(
+            u64::from_le_bytes(h.peek(resp + 8, 8).try_into().unwrap()),
+            42,
+            "response must echo the fence_id"
+        );
+    }
+
+    #[test]
+    fn gpu_cursor_queue_commands_complete() {
+        // Cursor commands (queue 1) have no response buffer,
+        // but they must still complete or the queue fills and
+        // the guest's cursor path stalls.
+        let mut h = QueueHarness::new(VirtioDeviceKind::Gpu);
+        let desc = crate::RAM_BASE + 0x5000;
+        let avail = crate::RAM_BASE + 0x6000;
+        let used = crate::RAM_BASE + 0x7000;
+        h.setup_q(1, desc, avail, used);
+        // UPDATE_CURSOR (0x300): header + cursor pos/resource.
+        let mut req = gpu_hdr(0x300).to_vec();
+        req.extend_from_slice(&[0u8; 32]);
+        let buf = BUF + 0x2000;
+        h.poke(buf, &req);
+        h.set_desc_q(desc, 0, buf, req.len() as u32, 0, 0);
+        h.set_avail_q(avail, 0, 0);
+        process_gpu_queue(&h.ram, &mut h.mmio);
+        assert_eq!(h.used_idx_q(used), 1, "cursor command must complete");
+        assert_eq!(h.used_entry_q(used, 0), (0, 0));
     }
 
     #[test]
