@@ -1,0 +1,711 @@
+//! Machines: the config schema, runtime state, and persistence.
+//!
+//! Stage 1 of the Risky GUI rebuild (spec:
+//! `risky-gui-mockup.html` in the emulator goal folder). The GUI
+//! is a machine manager now: a list of named machine configs in
+//! the left rail, one of them active, at most one guest loaded
+//! at a time. The data model is a list from day one so
+//! simultaneous machines later are an extension, not a rewrite.
+//!
+//! The config schema is defined complete now — every field the
+//! later stages need (Hardware device tree, engine toggle,
+//! checkpoints) is already here, so no stage has to migrate the
+//! file. Persistence is one JSON file under the XDG config dir,
+//! versioned, tolerant of unknown fields (a newer GUI's file
+//! still loads in an older one, minus the new fields) and of
+//! missing fields (defaults fill in).
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+/// Which kind of program a machine loads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum LoadKind {
+    /// Linux user-mode ELF (no machine, no bus).
+    User,
+    /// Bare-metal ELF on the full machine (M-mode entry).
+    System,
+    /// Linux kernel (ELF vmlinux or flat Image) on the full
+    /// machine, OpenSBI-style S-mode handoff. RustOS and RustV
+    /// load this way too.
+    #[default]
+    Kernel,
+}
+
+impl LoadKind {
+    /// Long label, as the old kind row showed it.
+    pub fn label(self) -> &'static str {
+        match self {
+            LoadKind::User => "user mode",
+            LoadKind::System => "bare-metal (system)",
+            LoadKind::Kernel => "Linux kernel (system)",
+        }
+    }
+
+    /// Short label for the machine rail and the kind selector.
+    pub fn short_label(self) -> &'static str {
+        match self {
+            LoadKind::User => "User ELF",
+            LoadKind::System => "Bare-metal ELF",
+            LoadKind::Kernel => "Linux kernel",
+        }
+    }
+
+    /// True when the guest runs on the full machine (has a bus,
+    /// so disk / RAM / devices apply).
+    pub fn is_system(self) -> bool {
+        matches!(self, LoadKind::System | LoadKind::Kernel)
+    }
+}
+
+/// Execution engine for system-mode guests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum Engine {
+    #[default]
+    Interpreter,
+    Jit,
+}
+
+impl Engine {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Engine::Interpreter => "Interpreter",
+            Engine::Jit => "JIT",
+        }
+    }
+
+    pub fn is_jit(self) -> bool {
+        matches!(self, Engine::Jit)
+    }
+}
+
+/// virtio-net backend (slot 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum NetBackendCfg {
+    /// Slirp-style peer: ARP + ICMP echo for 10.0.2.2.
+    #[default]
+    Gateway,
+    /// Every TX frame echoed back byte-identical.
+    Loopback,
+}
+
+impl NetBackendCfg {
+    pub const fn label(self) -> &'static str {
+        match self {
+            NetBackendCfg::Gateway => "Gateway (10.0.2.2)",
+            NetBackendCfg::Loopback => "Loopback",
+        }
+    }
+
+    pub fn to_device(self) -> rv_devices::NetBackend {
+        match self {
+            NetBackendCfg::Gateway => rv_devices::NetBackend::Gateway,
+            NetBackendCfg::Loopback => rv_devices::NetBackend::Loopback,
+        }
+    }
+}
+
+/// virtio-snd backend (slot 5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum SoundBackendCfg {
+    /// Count frames/bytes, produce no audio (the default).
+    #[default]
+    Sink,
+    /// Dump PCM to a .wav file at this path.
+    Wav(String),
+}
+
+impl SoundBackendCfg {
+    pub fn to_device(&self) -> rv_devices::SoundBackend {
+        match self {
+            SoundBackendCfg::Sink => rv_devices::SoundBackend::Sink,
+            SoundBackendCfg::Wav(path) => rv_devices::SoundBackend::Wav(path.clone()),
+        }
+    }
+}
+
+/// The emulator's default virtio-net MAC, as config text.
+pub fn default_mac_text() -> String {
+    format_mac(rv_devices::VIRTIO_NET_DEFAULT_MAC)
+}
+
+/// `52:54:00:12:34:56` text for a MAC.
+pub fn format_mac(mac: [u8; 6]) -> String {
+    mac.iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+/// Parse `xx:xx:xx:xx:xx:xx` MAC text (hex, either case).
+pub fn parse_mac(text: &str) -> Result<[u8; 6], String> {
+    let parts: Vec<&str> = text.trim().split(':').collect();
+    if parts.len() != 6 {
+        return Err(format!(
+            "MAC address '{text}' must be six hex bytes separated by ':'"
+        ));
+    }
+    let mut mac = [0u8; 6];
+    for (i, part) in parts.iter().enumerate() {
+        mac[i] = u8::from_str_radix(part, 16)
+            .map_err(|_| format!("MAC address '{text}': '{part}' is not a hex byte"))?;
+    }
+    Ok(mac)
+}
+
+/// One machine's complete configuration. Every field is honored
+/// at load time by the emulator thread (see
+/// [`MachineConfig::settings`]); nothing here is decorative.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MachineConfig {
+    pub name: String,
+    pub kind: LoadKind,
+    /// ELF program path (user mode and bare-metal kinds).
+    pub elf_path: String,
+    /// Kernel path (Linux kernel kind).
+    pub kernel_path: String,
+    /// Optional initrd path (Linux kernel kind; empty = none).
+    pub initrd_path: String,
+    /// Optional disk image path (system kinds; empty = no disk,
+    /// the virtio-blk slot stays empty).
+    pub disk_path: String,
+    /// Kernel command line (Linux kernel kind).
+    pub bootargs: String,
+    /// Guest RAM in MiB (system kinds).
+    pub ram_mb: u64,
+    /// Hart count, 1..=16 (system kinds).
+    pub harts: u32,
+    pub engine: Engine,
+    pub net_backend: NetBackendCfg,
+    /// virtio-net MAC as `xx:xx:xx:xx:xx:xx` text.
+    pub net_mac: String,
+    pub sound_backend: SoundBackendCfg,
+}
+
+impl Default for MachineConfig {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            kind: LoadKind::Kernel,
+            elf_path: String::new(),
+            kernel_path: String::new(),
+            initrd_path: String::new(),
+            disk_path: String::new(),
+            bootargs: "console=ttyS0".to_string(),
+            ram_mb: crate::host_ram::RAM_DEFAULT_MB,
+            harts: 1,
+            engine: Engine::Interpreter,
+            net_backend: NetBackendCfg::Gateway,
+            net_mac: default_mac_text(),
+            sound_backend: SoundBackendCfg::Sink,
+        }
+    }
+}
+
+impl MachineConfig {
+    pub fn new(name: String, kind: LoadKind) -> Self {
+        Self {
+            name,
+            kind,
+            ..Self::default()
+        }
+    }
+
+    /// One-line summary for the machine rail, e.g.
+    /// `Linux kernel · 4 harts · 512 MiB`.
+    pub fn meta_line(&self) -> String {
+        let harts = if self.harts == 1 {
+            "1 hart".to_string()
+        } else {
+            format!("{} harts", self.harts)
+        };
+        format!(
+            "{} · {} · {}",
+            self.kind.short_label(),
+            harts,
+            crate::host_ram::ram_label(self.ram_mb)
+        )
+    }
+
+    /// The load-time machine definition for the emulator thread.
+    /// Fails on free-text fields with a grammar: an unparsable
+    /// MAC, or a WAV sound backend with no path.
+    pub fn settings(&self) -> Result<MachineSettings, String> {
+        if let SoundBackendCfg::Wav(path) = &self.sound_backend {
+            if path.trim().is_empty() {
+                return Err("sound backend is WAV file dump but the WAV path is empty".to_string());
+            }
+        }
+        Ok(MachineSettings {
+            ram_size: self.ram_mb * 1024 * 1024,
+            harts: self.harts.clamp(1, 16) as usize,
+            jit: self.engine.is_jit(),
+            net_backend: self.net_backend.to_device(),
+            net_mac: parse_mac(&self.net_mac)?,
+            sound_backend: self.sound_backend.to_device(),
+        })
+    }
+}
+
+/// The complete machine definition carried by a load command:
+/// everything the emulator thread needs to build the guest.
+/// Defined here (config vocabulary) and consumed by
+/// [`crate::emu_thread`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct MachineSettings {
+    /// Guest RAM in bytes.
+    pub ram_size: u64,
+    /// Hart count, 1..=16.
+    pub harts: usize,
+    /// Run the JIT instead of the interpreter.
+    pub jit: bool,
+    pub net_backend: rv_devices::NetBackend,
+    pub net_mac: [u8; 6],
+    pub sound_backend: rv_devices::SoundBackend,
+}
+
+impl Default for MachineSettings {
+    fn default() -> Self {
+        Self {
+            ram_size: rv_devices::RAM_SIZE_DEFAULT,
+            harts: 1,
+            jit: false,
+            net_backend: rv_devices::NetBackend::Gateway,
+            net_mac: rv_devices::VIRTIO_NET_DEFAULT_MAC,
+            sound_backend: rv_devices::SoundBackend::Sink,
+        }
+    }
+}
+
+/// Live state of a machine. In stage 1 at most one machine is
+/// not `PoweredOff` (one emulator instance); the state lives on
+/// the machine so simultaneous machines later need no remodel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MachineState {
+    /// No guest loaded. Run boots the machine fresh.
+    #[default]
+    PoweredOff,
+    /// Guest loaded and frozen (staged after a load, or paused).
+    Paused,
+    /// Guest executing.
+    Running,
+    /// Guest exited / halted / faulted. Still loaded, so its
+    /// final registers stay inspectable (pause-on-fault); Stop
+    /// or Run (fresh boot) moves on from here.
+    Finished,
+}
+
+impl MachineState {
+    pub fn label(self) -> &'static str {
+        match self {
+            MachineState::PoweredOff => "powered off",
+            MachineState::Paused => "paused",
+            MachineState::Running => "running",
+            MachineState::Finished => "finished",
+        }
+    }
+
+    /// True while a guest instance exists for this machine.
+    pub fn is_loaded(self) -> bool {
+        !matches!(self, MachineState::PoweredOff)
+    }
+}
+
+/// A machine: persisted config + live state.
+#[derive(Debug, Clone)]
+pub struct Machine {
+    pub config: MachineConfig,
+    pub state: MachineState,
+}
+
+impl Machine {
+    pub fn new(config: MachineConfig) -> Self {
+        Self {
+            config,
+            state: MachineState::PoweredOff,
+        }
+    }
+}
+
+/// On-disk envelope. `version` gates future migrations; unknown
+/// fields are ignored and missing fields default, so the file
+/// is tolerant in both directions.
+#[derive(Debug, Serialize, Deserialize)]
+struct MachinesFile {
+    version: u32,
+    #[serde(default)]
+    active: usize,
+    #[serde(default)]
+    machines: Vec<MachineConfig>,
+}
+
+const FILE_VERSION: u32 = 1;
+
+/// Where machine configs persist: `$XDG_CONFIG_HOME/rv64-emu-gui/
+/// machines.json`, falling back to `~/.config/...` when
+/// `XDG_CONFIG_HOME` is unset or empty.
+pub fn config_path() -> PathBuf {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let home = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."));
+            home.join(".config")
+        });
+    base.join("rv64-emu-gui").join("machines.json")
+}
+
+/// Result of loading the machine list at startup.
+pub struct LoadedMachines {
+    pub machines: Vec<Machine>,
+    pub active: usize,
+    /// Non-fatal problem worth showing the user (corrupt file
+    /// moved aside, etc.). `None` on a clean load or first run.
+    pub warning: Option<String>,
+}
+
+fn seed() -> Vec<Machine> {
+    vec![Machine::new(MachineConfig::new(
+        "machine-1".to_string(),
+        LoadKind::Kernel,
+    ))]
+}
+
+/// Load the machine list from `path`. Never fails: a missing
+/// file seeds one default machine (first run); a corrupt file
+/// is moved aside to `machines.json.corrupt` (best effort, so
+/// a hand-edited file is never silently destroyed) and the
+/// seed is used, with a warning for the log.
+pub fn load_machines(path: &Path) -> LoadedMachines {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return LoadedMachines {
+                machines: seed(),
+                active: 0,
+                warning: None,
+            };
+        }
+        Err(e) => {
+            return LoadedMachines {
+                machines: seed(),
+                active: 0,
+                warning: Some(format!(
+                    "cannot read {}: {e} — starting with a default machine",
+                    path.display()
+                )),
+            };
+        }
+    };
+    let file: MachinesFile = match serde_json::from_str(&text) {
+        Ok(f) => f,
+        Err(e) => {
+            let aside = path.with_extension("json.corrupt");
+            let moved = std::fs::rename(path, &aside).is_ok();
+            return LoadedMachines {
+                machines: seed(),
+                active: 0,
+                warning: Some(format!(
+                    "{} is not valid machine config ({e}) — {} and starting with a default machine",
+                    path.display(),
+                    if moved {
+                        format!("moved it to {}", aside.display())
+                    } else {
+                        "left it in place".to_string()
+                    }
+                )),
+            };
+        }
+    };
+    if file.machines.is_empty() {
+        return LoadedMachines {
+            machines: seed(),
+            active: 0,
+            warning: None,
+        };
+    }
+    let mut machines: Vec<Machine> = file.machines.into_iter().map(Machine::new).collect();
+    // Defensive fix-ups for hand-edited files: nameless machines
+    // get a suggested name; out-of-range sizes clamp to what
+    // the emulator accepts (the CLI's --ram-mb range, --smp cap).
+    for i in 0..machines.len() {
+        if machines[i].config.name.trim().is_empty() {
+            machines[i].config.name = suggested_name(&machines);
+        }
+        machines[i].config.harts = machines[i].config.harts.clamp(1, 16);
+        machines[i].config.ram_mb = machines[i].config.ram_mb.clamp(16, 65536);
+    }
+    let active = file.active.min(machines.len() - 1);
+    LoadedMachines {
+        machines,
+        active,
+        warning: None,
+    }
+}
+
+/// Persist the machine list to `path` (configs + active index;
+/// live state never persists — no guest survives an app
+/// restart). Written to a sibling temp file and renamed over
+/// the target, so a crash mid-write cannot truncate the list.
+pub fn save_machines(path: &Path, machines: &[Machine], active: usize) -> Result<(), String> {
+    let file = MachinesFile {
+        version: FILE_VERSION,
+        active,
+        machines: machines.iter().map(|m| m.config.clone()).collect(),
+    };
+    let text = serde_json::to_string_pretty(&file)
+        .map_err(|e| format!("cannot serialize machine configs: {e}"))?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("cannot replace {}: {e}", path.display()))
+}
+
+/// First unused `machine-N` name.
+pub fn suggested_name(machines: &[Machine]) -> String {
+    for n in 1.. {
+        let name = format!("machine-{n}");
+        if !machines.iter().any(|m| m.config.name == name) {
+            return name;
+        }
+    }
+    unreachable!()
+}
+
+/// A machine name must be non-empty and unique (it is the
+/// identity the user reads in the rail, title and log).
+/// `exclude` is the index being renamed, if any.
+pub fn validate_name(
+    machines: &[Machine],
+    name: &str,
+    exclude: Option<usize>,
+) -> Result<(), String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("machine name must not be empty".to_string());
+    }
+    if machines
+        .iter()
+        .enumerate()
+        .any(|(i, m)| Some(i) != exclude && m.config.name == name)
+    {
+        return Err(format!("a machine named '{name}' already exists"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_path(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "rv64-emu-gui-machines-{tag}-{}.json",
+            std::process::id()
+        ))
+    }
+
+    fn sample_machines() -> Vec<Machine> {
+        let mut linux = MachineConfig::new("linux-virt".to_string(), LoadKind::Kernel);
+        linux.kernel_path = "/path/Image".to_string();
+        linux.initrd_path = "/path/initrd".to_string();
+        linux.disk_path = "/path/rootfs.img".to_string();
+        linux.bootargs = "console=ttyS0 root=/dev/vda rw".to_string();
+        linux.ram_mb = 512;
+        linux.harts = 4;
+        linux.engine = Engine::Jit;
+        linux.net_backend = NetBackendCfg::Loopback;
+        linux.net_mac = "52:54:00:aa:bb:cc".to_string();
+        linux.sound_backend = SoundBackendCfg::Wav("/tmp/out.wav".to_string());
+        let mut bare = MachineConfig::new("bare-test".to_string(), LoadKind::System);
+        bare.elf_path = "/path/test.elf".to_string();
+        bare.ram_mb = 64;
+        vec![Machine::new(linux), Machine::new(bare)]
+    }
+
+    #[test]
+    fn config_save_load_round_trip() {
+        let path = temp_path("roundtrip");
+        let machines = sample_machines();
+        save_machines(&path, &machines, 1).expect("save must work");
+        let loaded = load_machines(&path);
+        assert!(loaded.warning.is_none(), "warning: {:?}", loaded.warning);
+        assert_eq!(loaded.active, 1);
+        assert_eq!(loaded.machines.len(), 2);
+        for (want, got) in machines.iter().zip(loaded.machines.iter()) {
+            assert_eq!(want.config, got.config);
+            assert_eq!(
+                got.state,
+                MachineState::PoweredOff,
+                "live state never persists"
+            );
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn missing_file_seeds_one_default_machine() {
+        let path = temp_path("missing");
+        let _ = std::fs::remove_file(&path);
+        let loaded = load_machines(&path);
+        assert!(loaded.warning.is_none());
+        assert_eq!(loaded.machines.len(), 1);
+        assert_eq!(loaded.active, 0);
+        assert_eq!(loaded.machines[0].config.name, "machine-1");
+        assert_eq!(loaded.machines[0].config.kind, LoadKind::Kernel);
+        assert_eq!(loaded.machines[0].config.ram_mb, 128);
+        assert_eq!(loaded.machines[0].config.bootargs, "console=ttyS0");
+    }
+
+    #[test]
+    fn corrupt_file_is_moved_aside_and_seeded() {
+        let path = temp_path("corrupt");
+        std::fs::write(&path, "{not json").unwrap();
+        let loaded = load_machines(&path);
+        assert_eq!(loaded.machines.len(), 1, "seed on corrupt file");
+        let warning = loaded.warning.expect("corrupt file must warn");
+        assert!(warning.contains("not valid machine config"), "{warning}");
+        let aside = path.with_extension("json.corrupt");
+        assert!(aside.exists(), "corrupt file must be preserved aside");
+        assert_eq!(std::fs::read_to_string(&aside).unwrap(), "{not json");
+        std::fs::remove_file(&aside).unwrap();
+    }
+
+    #[test]
+    fn unknown_and_missing_fields_are_tolerated() {
+        // A file from a newer GUI (unknown fields) and an older
+        // one (missing fields) both load: unknown ignored,
+        // missing defaulted.
+        let path = temp_path("tolerant");
+        std::fs::write(
+            &path,
+            r#"{
+              "version": 99,
+              "active": 0,
+              "future_envelope_field": true,
+              "machines": [
+                {"name": "old", "kind": "system", "elf_path": "/x.elf",
+                 "future_field": {"nested": 1}}
+              ]
+            }"#,
+        )
+        .unwrap();
+        let loaded = load_machines(&path);
+        assert!(loaded.warning.is_none(), "warning: {:?}", loaded.warning);
+        assert_eq!(loaded.machines.len(), 1);
+        let cfg = &loaded.machines[0].config;
+        assert_eq!(cfg.name, "old");
+        assert_eq!(cfg.kind, LoadKind::System);
+        assert_eq!(cfg.elf_path, "/x.elf");
+        assert_eq!(cfg.ram_mb, 128, "missing ram defaults");
+        assert_eq!(cfg.harts, 1, "missing harts defaults");
+        assert_eq!(cfg.engine, Engine::Interpreter);
+        assert_eq!(cfg.net_mac, "52:54:00:12:34:56");
+        assert_eq!(cfg.sound_backend, SoundBackendCfg::Sink);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn hand_edited_out_of_range_values_clamp() {
+        let path = temp_path("clamp");
+        std::fs::write(
+            &path,
+            r#"{"version":1,"active":7,"machines":[
+                {"name":"","harts":99,"ram_mb":999999},
+                {"name":"b","harts":0,"ram_mb":1}
+            ]}"#,
+        )
+        .unwrap();
+        let loaded = load_machines(&path);
+        assert_eq!(loaded.active, 1, "active clamps into range");
+        assert_eq!(loaded.machines[0].config.name, "machine-1");
+        assert_eq!(loaded.machines[0].config.harts, 16);
+        assert_eq!(loaded.machines[0].config.ram_mb, 65536);
+        assert_eq!(loaded.machines[1].config.harts, 1);
+        assert_eq!(loaded.machines[1].config.ram_mb, 16);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn mac_text_round_trips_and_rejects_garbage() {
+        assert_eq!(default_mac_text(), "52:54:00:12:34:56");
+        assert_eq!(
+            parse_mac("52:54:00:12:34:56").unwrap(),
+            [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]
+        );
+        assert_eq!(
+            parse_mac("AA:BB:CC:DD:EE:FF").unwrap(),
+            [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff],
+            "upper case hex is fine"
+        );
+        assert!(parse_mac("52:54:00:12:34").is_err(), "too few bytes");
+        assert!(parse_mac("52:54:00:12:34:56:78").is_err(), "too many");
+        assert!(parse_mac("zz:54:00:12:34:56").is_err(), "not hex");
+        assert!(parse_mac("").is_err(), "empty");
+    }
+
+    #[test]
+    fn settings_carry_every_config_field() {
+        let machines = sample_machines();
+        let s = machines[0].config.settings().expect("valid config");
+        assert_eq!(s.ram_size, 512 * 1024 * 1024);
+        assert_eq!(s.harts, 4);
+        assert!(s.jit);
+        assert_eq!(s.net_backend, rv_devices::NetBackend::Loopback);
+        assert_eq!(s.net_mac, [0x52, 0x54, 0x00, 0xaa, 0xbb, 0xcc]);
+        assert_eq!(
+            s.sound_backend,
+            rv_devices::SoundBackend::Wav("/tmp/out.wav".to_string())
+        );
+        // A bad MAC is the one settings failure, and it is loud.
+        let mut bad = machines[0].config.clone();
+        bad.net_mac = "nope".to_string();
+        assert!(bad.settings().is_err());
+    }
+
+    #[test]
+    fn name_validation_and_suggestion() {
+        let machines = sample_machines();
+        assert!(validate_name(&machines, "fresh", None).is_ok());
+        assert!(validate_name(&machines, "  ", None).is_err(), "blank");
+        assert!(
+            validate_name(&machines, "linux-virt", None).is_err(),
+            "duplicate"
+        );
+        assert!(
+            validate_name(&machines, "linux-virt", Some(0)).is_ok(),
+            "renaming to its own name is fine"
+        );
+        assert_eq!(suggested_name(&machines), "machine-1");
+        let mut more = sample_machines();
+        more.push(Machine::new(MachineConfig::new(
+            "machine-1".to_string(),
+            LoadKind::User,
+        )));
+        assert_eq!(suggested_name(&more), "machine-2");
+    }
+
+    #[test]
+    fn meta_line_summarizes_the_machine() {
+        let machines = sample_machines();
+        assert_eq!(
+            machines[0].config.meta_line(),
+            "Linux kernel · 4 harts · 512 MiB"
+        );
+        assert_eq!(
+            machines[1].config.meta_line(),
+            "Bare-metal ELF · 1 hart · 64 MiB"
+        );
+    }
+}

@@ -36,8 +36,10 @@
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use rv_devices::{InputEvent, SystemEmulator, SystemOutcome, SystemRunOptions, RAM_SIZE_DEFAULT};
+use rv_devices::{InputEvent, SystemEmulator, SystemOutcome, SystemRunOptions};
 use rv_linux_user::{RunOptions, RunOutcome, UserEmulator};
+
+use crate::machine::MachineSettings;
 
 /// Which kind of guest is loaded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,8 +62,27 @@ impl EmuMode {
     }
 }
 
+/// Which devices are attached to the guest bus, for the status
+/// bar indicators. Real state read from the device model, not
+/// decoration: in system mode the platform is fixed (UART plus
+/// virtio gpu/input/net/snd always present), so the one that
+/// varies is `blk` — true only when a disk image is attached.
+/// User mode and nothing-loaded report all false.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DeviceState {
+    pub uart: bool,
+    pub gpu: bool,
+    pub net: bool,
+    pub blk: bool,
+    pub kbd: bool,
+    pub snd: bool,
+}
+
 /// A snapshot of the guest CPU for the status line (step 2) and the
 /// registers panel (step 5). Cheap to clone: 32 registers + scalars.
+/// `hart` is the hart the snapshot describes (hart 0 until the
+/// Debug stage adds a hart picker); `harts` is the machine's
+/// total. `satp` is that hart's satp CSR (0 in user mode).
 #[derive(Debug, Clone)]
 pub struct StatusSnapshot {
     pub loaded: bool,
@@ -73,6 +94,10 @@ pub struct StatusSnapshot {
     pub halted: bool,
     pub exit_code: Option<i64>,
     pub regs: [u64; 32],
+    pub hart: usize,
+    pub harts: usize,
+    pub satp: u64,
+    pub devices: DeviceState,
 }
 
 impl StatusSnapshot {
@@ -87,32 +112,11 @@ impl StatusSnapshot {
             halted: false,
             exit_code: None,
             regs: [0; 32],
+            hart: 0,
+            harts: 0,
+            satp: 0,
+            devices: DeviceState::default(),
         }
-    }
-
-    /// One-line status for the UI status bar.
-    pub fn status_line(&self) -> String {
-        if !self.loaded {
-            return "No program loaded.".to_string();
-        }
-        let mut s = format!(
-            "pc={:#x} mode={} cycles={} instret={} {}",
-            self.pc,
-            self.privilege,
-            self.cycles,
-            self.instret,
-            if self.running {
-                "running"
-            } else if self.halted {
-                "halted"
-            } else {
-                "paused"
-            },
-        );
-        if let Some(code) = self.exit_code {
-            s.push_str(&format!(" exit={code}"));
-        }
-        s
     }
 }
 
@@ -139,9 +143,12 @@ pub enum Command {
     /// before the load — exactly the CLI `--disk` path. The guest
     /// probes the disk at boot, so a disk only ever takes effect at
     /// load time, never hot-swapped into a running guest.
+    /// `settings` is the complete machine definition (RAM, harts,
+    /// engine, net, sound) from the machine config.
     LoadSystem {
         bytes: Vec<u8>,
         disk: Option<Vec<u8>>,
+        settings: MachineSettings,
     },
     /// Load a Linux kernel (ELF vmlinux or flat Image), optional
     /// initrd, kernel command line. `disk` is the same boot-time
@@ -151,12 +158,17 @@ pub enum Command {
         initrd: Option<Vec<u8>>,
         bootargs: String,
         disk: Option<Vec<u8>>,
+        settings: MachineSettings,
     },
     Run,
     Pause,
     /// Execute exactly one instruction.
     Step,
     /// Reload the last successfully loaded program from scratch.
+    /// The shell's Reset reloads the machine config instead
+    /// (fresh files, current settings); this stays as thread
+    /// API and is exercised by the thread tests.
+    #[allow(dead_code)]
     Reset,
     /// Halt the guest and unload it completely: drop the loaded
     /// emulator (fresh/zeroed RAM on the next load), forget the
@@ -167,13 +179,15 @@ pub enum Command {
     Stop,
     /// Target instructions per second (0 = unpaced). Default 1M.
     SetSpeed(u64),
-    /// Guest RAM size in bytes. Default 128 MiB (the emulator's
-    /// long-standing fixed size). Applies at load time: a
-    /// system-mode program already loaded is reloaded with the
-    /// new size (a running guest restarts, like Reset); with
-    /// nothing loaded — or a user-mode program, which has no bus
-    /// — it is remembered for the next system-mode load. RAM is
-    /// never hot-swapped under a running guest.
+    /// Guest RAM size in bytes (the Hardware slider's release).
+    /// Applies at load time: a system-mode program already
+    /// loaded is reloaded with the new size (a running guest
+    /// restarts, like Reset) and the stored load spec is updated
+    /// so a later Reset keeps the size. With nothing loaded —
+    /// or a user-mode program, which has no bus — this is a
+    /// no-op: the machine config owns the size and the next
+    /// load command carries it. RAM is never hot-swapped under
+    /// a running guest.
     SetRamSize(u64),
     /// Run one OS thread per hart instead of stepping round-robin
     /// on this thread. Off by default; applies at load time to
@@ -238,12 +252,14 @@ enum LoadSpec {
     System {
         bytes: Vec<u8>,
         disk: Option<Vec<u8>>,
+        settings: MachineSettings,
     },
     Kernel {
         kernel: Vec<u8>,
         initrd: Option<Vec<u8>>,
         bootargs: String,
         disk: Option<Vec<u8>>,
+        settings: MachineSettings,
     },
 }
 
@@ -253,6 +269,15 @@ impl LoadSpec {
             LoadSpec::User { .. } => EmuMode::User,
             LoadSpec::System { .. } => EmuMode::System,
             LoadSpec::Kernel { .. } => EmuMode::Kernel,
+        }
+    }
+
+    /// The machine settings this load carries (system kinds).
+    fn settings_mut(&mut self) -> Option<&mut MachineSettings> {
+        match self {
+            LoadSpec::User { .. } => None,
+            LoadSpec::System { settings, .. } => Some(settings),
+            LoadSpec::Kernel { settings, .. } => Some(settings),
         }
     }
 }
@@ -271,35 +296,38 @@ impl Loaded {
         }
     }
 
-    fn status(&self, running: bool, exit_code: Option<i64>) -> StatusSnapshot {
-        let (pc, privilege, cycles, instret, halted, regs) = match self {
-            Loaded::User(e) => (
-                e.cpu.pc,
-                e.cpu.privilege,
-                e.cpu.cycles,
-                e.cpu.instret,
-                e.cpu.halted,
-                e.cpu.regs,
-            ),
-            Loaded::System(e) => (
-                e.cpu.pc,
-                e.cpu.privilege,
-                e.cpu.cycles,
-                e.cpu.instret,
-                e.cpu.halted,
-                e.cpu.regs,
-            ),
-        };
-        StatusSnapshot {
-            loaded: true,
-            running,
-            pc,
-            privilege: format!("{privilege:?}"),
-            cycles,
-            instret,
-            halted,
-            exit_code,
-            regs,
+    fn status(&mut self, running: bool, exit_code: Option<i64>) -> StatusSnapshot {
+        match self {
+            Loaded::User(e) => StatusSnapshot {
+                loaded: true,
+                running,
+                pc: e.cpu.pc,
+                privilege: format!("{:?}", e.cpu.privilege),
+                cycles: e.cpu.cycles,
+                instret: e.cpu.instret,
+                halted: e.cpu.halted,
+                exit_code,
+                regs: e.cpu.regs,
+                hart: 0,
+                harts: 1,
+                satp: 0,
+                devices: DeviceState::default(),
+            },
+            Loaded::System(e) => StatusSnapshot {
+                loaded: true,
+                running,
+                pc: e.cpu.pc,
+                privilege: format!("{:?}", e.cpu.privilege),
+                cycles: e.cpu.cycles,
+                instret: e.cpu.instret,
+                halted: e.cpu.halted,
+                exit_code,
+                regs: e.cpu.regs,
+                hart: 0,
+                harts: e.hart_count(),
+                satp: e.gdb_satp(0),
+                devices: device_state(e),
+            },
         }
     }
 
@@ -395,6 +423,23 @@ impl Loaded {
     }
 }
 
+/// Attached-device state read from the bus (see [`DeviceState`]).
+/// Slots: 0 blk, 1 gpu, 2 input, 3 net, 4 rng, 5 snd.
+fn device_state(emu: &mut SystemEmulator) -> DeviceState {
+    emu.cpu.bus.inner().with_devices(|d| DeviceState {
+        uart: true,
+        gpu: d.virtio.get(1).is_some_and(|v| v.gpu.is_some()),
+        net: d.virtio.get(3).is_some_and(|v| v.net.is_some()),
+        blk: d
+            .virtio
+            .first()
+            .and_then(|v| v.blk.as_ref())
+            .is_some_and(|b| b.capacity_sectors > 0),
+        kbd: d.virtio.get(2).is_some_and(|v| v.input.is_some()),
+        snd: d.virtio.get(5).is_some_and(|v| v.snd.is_some()),
+    })
+}
+
 /// Convert an XRGB8888 buffer (`[B, G, R, X]` per pixel, little
 /// endian) to RGBA (`[R, G, B, 255]`). Short buffers are zero-padded.
 fn xrgb_to_rgba(width: u32, height: u32, xrgb: &[u8]) -> Frame {
@@ -435,8 +480,6 @@ struct ThreadState {
     last_load: Option<LoadSpec>,
     running: bool,
     speed: u64,
-    /// Guest RAM in bytes for the next system-mode load.
-    ram_size: u64,
     parallel: bool,
     budget: Option<u64>,
     exit_code: Option<i64>,
@@ -452,7 +495,6 @@ impl ThreadState {
             last_load: None,
             running: false,
             speed: 1_000_000,
-            ram_size: RAM_SIZE_DEFAULT,
             parallel: false,
             budget: None,
             exit_code: None,
@@ -462,8 +504,8 @@ impl ThreadState {
         }
     }
 
-    fn send_status(&self, tx: &Sender<Event>) {
-        let snap = match &self.loaded {
+    fn send_status(&mut self, tx: &Sender<Event>) {
+        let snap = match &mut self.loaded {
             Some(e) => e.status(self.running, self.exit_code),
             None => StatusSnapshot::unloaded(),
         };
@@ -493,6 +535,23 @@ impl ThreadState {
         }
     }
 
+    /// Build a system-mode emulator from the machine settings:
+    /// RAM + harts size the machine; engine, net and sound are
+    /// set before the guest loads, so its boot-time probes see
+    /// the configured devices (the CLI flag order).
+    fn build_system(&self, settings: &MachineSettings, disk: &Option<Vec<u8>>) -> SystemEmulator {
+        let mut emu = SystemEmulator::with_harts(settings.ram_size, settings.harts);
+        emu.set_parallel(self.parallel);
+        emu.set_jit(settings.jit);
+        if let Some(image) = disk {
+            emu.load_disk(image.clone());
+        }
+        emu.set_net_mac(settings.net_mac);
+        emu.set_net_backend(settings.net_backend);
+        emu.set_sound_backend(settings.sound_backend.clone());
+        emu
+    }
+
     fn do_load(&mut self, spec: LoadSpec, tx: &Sender<Event>) {
         let mode = spec.mode();
         let loaded = match &spec {
@@ -507,12 +566,12 @@ impl ThreadState {
                     }
                 }
             }
-            LoadSpec::System { bytes, disk } => {
-                let mut emu = SystemEmulator::new(self.ram_size);
-                emu.set_parallel(self.parallel);
-                if let Some(image) = disk {
-                    emu.load_disk(image.clone());
-                }
+            LoadSpec::System {
+                bytes,
+                disk,
+                settings,
+            } => {
+                let mut emu = self.build_system(settings, disk);
                 match emu.load_elf(bytes) {
                     Ok(_) => Some(Loaded::System(emu)),
                     Err(e) => {
@@ -526,12 +585,9 @@ impl ThreadState {
                 initrd,
                 bootargs,
                 disk,
+                settings,
             } => {
-                let mut emu = SystemEmulator::new(self.ram_size);
-                emu.set_parallel(self.parallel);
-                if let Some(image) = disk {
-                    emu.load_disk(image.clone());
-                }
+                let mut emu = self.build_system(settings, disk);
                 match emu.load_linux_kernel(kernel, initrd.as_deref(), bootargs) {
                     Ok(_) => Some(Loaded::System(emu)),
                     Err(e) => {
@@ -601,20 +657,33 @@ impl ThreadState {
             Command::LoadUser { bytes, argv } => {
                 self.do_load(LoadSpec::User { bytes, argv }, tx);
             }
-            Command::LoadSystem { bytes, disk } => {
-                self.do_load(LoadSpec::System { bytes, disk }, tx);
+            Command::LoadSystem {
+                bytes,
+                disk,
+                settings,
+            } => {
+                self.do_load(
+                    LoadSpec::System {
+                        bytes,
+                        disk,
+                        settings,
+                    },
+                    tx,
+                );
             }
             Command::LoadKernel {
                 kernel,
                 initrd,
                 bootargs,
                 disk,
+                settings,
             } => self.do_load(
                 LoadSpec::Kernel {
                     kernel,
                     initrd,
                     bootargs,
                     disk,
+                    settings,
                 },
                 tx,
             ),
@@ -666,15 +735,17 @@ impl ThreadState {
                 self.speed = v;
             }
             Command::SetRamSize(v) => {
-                self.ram_size = v;
                 // Applies at load time: a system-mode program
                 // already loaded is reloaded with the new size
-                // (a running guest restarts, like Reset). With
-                // nothing loaded — or a user-mode program, which
-                // has no bus — the size is remembered for the
-                // next system-mode load and nothing happens now.
-                if let Some(spec) = self.last_load.clone() {
-                    if matches!(spec.mode(), EmuMode::System | EmuMode::Kernel) {
+                // (a running guest restarts, like Reset), and
+                // the stored spec keeps the size for Reset.
+                // With nothing loaded — or a user-mode program,
+                // which has no bus — there is nothing to reload:
+                // the machine config owns the size and the next
+                // load command carries it.
+                if let Some(mut spec) = self.last_load.clone() {
+                    if let Some(settings) = spec.settings_mut() {
+                        settings.ram_size = v;
                         self.do_load(spec, tx);
                     }
                 }
@@ -783,6 +854,25 @@ mod tests {
         crate::app::demo_hello().expect("embedded demo hello must decode")
     }
 
+    /// A bare-metal load command with default machine settings
+    /// (128 MiB, 1 hart, interpreter, gateway net, sink sound).
+    fn system_cmd(bytes: Vec<u8>, disk: Option<Vec<u8>>) -> Command {
+        Command::LoadSystem {
+            bytes,
+            disk,
+            settings: MachineSettings::default(),
+        }
+    }
+
+    /// The same as a load spec, for driving `do_load` directly.
+    fn system_spec(bytes: Vec<u8>, disk: Option<Vec<u8>>) -> LoadSpec {
+        LoadSpec::System {
+            bytes,
+            disk,
+            settings: MachineSettings::default(),
+        }
+    }
+
     /// Collect events until `pred` matches one of them or the
     /// timeout fires. Returns all events seen.
     fn collect_until(
@@ -873,11 +963,7 @@ mod tests {
     #[test]
     fn system_demo_hello_prints_three_lines_via_thread() {
         let (tx, rx) = spawn_emulator();
-        tx.send(Command::LoadSystem {
-            bytes: demo_hello_bytes(),
-            disk: None,
-        })
-        .unwrap();
+        tx.send(system_cmd(demo_hello_bytes(), None)).unwrap();
         let loaded = collect_until(&rx, Duration::from_secs(5), |e| {
             matches!(e, Event::Loaded { .. })
         });
@@ -1071,11 +1157,7 @@ mod tests {
     #[test]
     fn system_frame_arrives_with_sane_dimensions() {
         let (tx, rx) = spawn_emulator();
-        tx.send(Command::LoadSystem {
-            bytes: demo_hello_bytes(),
-            disk: None,
-        })
-        .unwrap();
+        tx.send(system_cmd(demo_hello_bytes(), None)).unwrap();
         collect_until(&rx, Duration::from_secs(5), |e| {
             matches!(e, Event::Loaded { .. })
         });
@@ -1129,10 +1211,7 @@ mod tests {
     #[test]
     fn load_system_with_disk_attaches_virtio_blk() {
         let image = vec![0xabu8; 2048];
-        let (mut state, events) = load_state(LoadSpec::System {
-            bytes: demo_hello_bytes(),
-            disk: Some(image),
-        });
+        let (mut state, events) = load_state(system_spec(demo_hello_bytes(), Some(image)));
         assert!(
             events.iter().any(|e| matches!(
                 e,
@@ -1148,10 +1227,7 @@ mod tests {
 
     #[test]
     fn load_system_without_disk_leaves_blk_empty() {
-        let (mut state, events) = load_state(LoadSpec::System {
-            bytes: demo_hello_bytes(),
-            disk: None,
-        });
+        let (mut state, events) = load_state(system_spec(demo_hello_bytes(), None));
         assert!(
             events.iter().any(|e| matches!(
                 e,
@@ -1195,11 +1271,7 @@ mod tests {
     #[test]
     fn stop_twice_is_safe() {
         let (tx, rx) = spawn_emulator();
-        tx.send(Command::LoadSystem {
-            bytes: demo_hello_bytes(),
-            disk: None,
-        })
-        .unwrap();
+        tx.send(system_cmd(demo_hello_bytes(), None)).unwrap();
         collect_until(&rx, Duration::from_secs(5), |e| {
             matches!(e, Event::Loaded { .. })
         });
@@ -1234,11 +1306,7 @@ mod tests {
     #[test]
     fn stop_unloads_and_fresh_load_works() {
         let (tx, rx) = spawn_emulator();
-        tx.send(Command::LoadSystem {
-            bytes: demo_hello_bytes(),
-            disk: None,
-        })
-        .unwrap();
+        tx.send(system_cmd(demo_hello_bytes(), None)).unwrap();
         collect_until(&rx, Duration::from_secs(5), |e| {
             matches!(e, Event::Loaded { .. })
         });
@@ -1266,11 +1334,7 @@ mod tests {
         );
         // And a fresh load works exactly like the first one: same
         // three lines, same exit 0, no leftover state.
-        tx.send(Command::LoadSystem {
-            bytes: demo_hello_bytes(),
-            disk: None,
-        })
-        .unwrap();
+        tx.send(system_cmd(demo_hello_bytes(), None)).unwrap();
         let loaded = collect_until(&rx, Duration::from_secs(5), |e| {
             matches!(e, Event::Loaded { .. })
         });
@@ -1307,10 +1371,7 @@ mod tests {
         let (tx, rx) = mpsc::channel::<Event>();
         let mut state = ThreadState::new();
         state.do_load(
-            LoadSpec::System {
-                bytes: demo_hello_bytes(),
-                disk: Some(vec![0xabu8; 2048]),
-            },
+            system_spec(demo_hello_bytes(), Some(vec![0xabu8; 2048])),
             &tx,
         );
         assert_eq!(blk_state(&mut state), (4, 2048));
@@ -1318,13 +1379,7 @@ mod tests {
         assert!(state.loaded.is_none(), "Stop must drop the guest");
         assert!(state.last_load.is_none(), "Stop must forget the load");
         assert!(!state.running, "Stop must halt the guest");
-        state.do_load(
-            LoadSpec::System {
-                bytes: demo_hello_bytes(),
-                disk: None,
-            },
-            &tx,
-        );
+        state.do_load(system_spec(demo_hello_bytes(), None), &tx);
         assert_eq!(
             blk_state(&mut state),
             (0, 0),
@@ -1345,24 +1400,97 @@ mod tests {
     }
 
     #[test]
-    fn set_ram_size_applies_at_next_load() {
-        // Thread level, via `handle` directly: the size is
-        // remembered and the next system-mode load builds its
-        // machine with it — the DTB and the top-of-RAM SP follow
-        // from `ram_size`, so the guest sees the new size.
+    fn load_settings_size_the_machine() {
+        // Stage 1: the load command carries the complete machine
+        // definition from the config — RAM, harts, engine, net
+        // and sound all land on the built emulator.
         let (tx, _rx) = mpsc::channel::<Event>();
         let mut state = ThreadState::new();
-        assert_eq!(state.ram_size, RAM_SIZE_DEFAULT, "default is 128 MiB");
-        state.handle(Command::SetRamSize(512 * 1024 * 1024), &tx);
-        assert_eq!(state.ram_size, 512 * 1024 * 1024);
+        let settings = MachineSettings {
+            ram_size: 512 * 1024 * 1024,
+            harts: 4,
+            jit: true,
+            net_backend: rv_devices::NetBackend::Loopback,
+            net_mac: [0x52, 0x54, 0x00, 0xaa, 0xbb, 0xcc],
+            sound_backend: rv_devices::SoundBackend::Wav("/tmp/stage1.wav".to_string()),
+        };
         state.do_load(
             LoadSpec::System {
                 bytes: demo_hello_bytes(),
                 disk: None,
+                settings,
             },
             &tx,
         );
         assert_eq!(loaded_ram_size(&state), Some(512 * 1024 * 1024));
+        let Loaded::System(emu) = state.loaded.as_mut().expect("guest must be loaded") else {
+            panic!("expected a system-mode guest");
+        };
+        assert_eq!(emu.hart_count(), 4, "hart count from settings");
+        assert!(emu.is_jit(), "engine from settings");
+        assert_eq!(emu.net_mac(), [0x52, 0x54, 0x00, 0xaa, 0xbb, 0xcc]);
+        let (net_backend, sound_backend) = emu.cpu.bus.inner().with_devices(|d| {
+            (
+                d.virtio[3].net.as_ref().map(|n| n.backend),
+                d.virtio[5].snd.as_ref().map(|s| s.backend.clone()),
+            )
+        });
+        assert_eq!(net_backend, Some(rv_devices::NetBackend::Loopback));
+        assert_eq!(
+            sound_backend,
+            Some(rv_devices::SoundBackend::Wav("/tmp/stage1.wav".to_string()))
+        );
+    }
+
+    #[test]
+    fn status_snapshot_carries_hart_satp_and_devices() {
+        // The status bar reads hart/harts/satp/device state from
+        // the snapshot; all of it is real device-model state.
+        let (tx, rx) = mpsc::channel::<Event>();
+        let mut state = ThreadState::new();
+        // Nothing loaded: unloaded snapshot, no devices.
+        state.send_status(&tx);
+        let ev = rx.try_recv().expect("status event");
+        let Event::Status(s) = ev else {
+            panic!("expected Status, got {ev:?}");
+        };
+        assert!(!s.loaded);
+        assert_eq!(s.devices, DeviceState::default());
+        // System guest with a disk: fixed platform attached,
+        // blk present because a disk image is on the slot.
+        state.do_load(system_spec(demo_hello_bytes(), Some(vec![0u8; 2048])), &tx);
+        while rx.try_recv().is_ok() {}
+        state.send_status(&tx);
+        let ev = rx.try_recv().expect("status event");
+        let Event::Status(s) = ev else {
+            panic!("expected Status, got {ev:?}");
+        };
+        assert!(s.loaded);
+        assert_eq!(s.hart, 0);
+        assert_eq!(s.harts, 1);
+        assert_eq!(
+            s.devices,
+            DeviceState {
+                uart: true,
+                gpu: true,
+                net: true,
+                blk: true,
+                kbd: true,
+                snd: true,
+            }
+        );
+        // Without a disk the blk indicator is off; the rest of
+        // the fixed platform is still attached.
+        state.do_load(system_spec(demo_hello_bytes(), None), &tx);
+        while rx.try_recv().is_ok() {}
+        state.send_status(&tx);
+        let ev = rx.try_recv().expect("status event");
+        let Event::Status(s) = ev else {
+            panic!("expected Status, got {ev:?}");
+        };
+        assert!(!s.devices.blk, "no disk = blk indicator off");
+        assert!(s.devices.uart && s.devices.gpu && s.devices.net);
+        assert!(s.devices.kbd && s.devices.snd);
     }
 
     #[test]
@@ -1370,16 +1498,11 @@ mod tests {
         // A loaded system-mode guest is reloaded with the new
         // size (a running guest restarts, like Reset): the thread
         // reports a fresh Loaded event and the new guest has the
-        // new RAM size.
+        // new RAM size. The stored spec keeps the size, so a
+        // later Reset reloads at the new size too.
         let (tx, rx) = mpsc::channel::<Event>();
         let mut state = ThreadState::new();
-        state.do_load(
-            LoadSpec::System {
-                bytes: demo_hello_bytes(),
-                disk: None,
-            },
-            &tx,
-        );
+        state.do_load(system_spec(demo_hello_bytes(), None), &tx);
         assert_eq!(loaded_ram_size(&state), Some(128 * 1024 * 1024));
         // Drain the first load's events so only the reload's
         // Loaded event is visible below.
@@ -1399,24 +1522,35 @@ mod tests {
         }
         assert!(reloaded, "SetRamSize must reload the loaded program");
         assert_eq!(loaded_ram_size(&state), Some(512 * 1024 * 1024));
+        // Reset keeps the slider's size (the spec was updated).
+        state.handle(Command::Reset, &tx);
+        assert_eq!(loaded_ram_size(&state), Some(512 * 1024 * 1024));
     }
 
     #[test]
     fn set_ram_size_without_load_does_not_reload() {
-        // Nothing loaded: the size is remembered for the next
-        // load and no reload happens now.
+        // Nothing loaded: no reload happens now. The machine
+        // config owns the size and the next load command carries
+        // it (stage 1: RAM moved from thread state into the
+        // config), so the thread remembers nothing.
         let (tx, rx) = mpsc::channel::<Event>();
         let mut state = ThreadState::new();
         state.handle(Command::SetRamSize(1024 * 1024 * 1024), &tx);
-        assert_eq!(state.ram_size, 1024 * 1024 * 1024);
         assert!(
             !matches!(rx.try_recv(), Ok(Event::Loaded { .. })),
             "no load must happen with nothing loaded"
         );
+        assert!(state.loaded.is_none());
+        // The next load's settings decide the size.
+        let settings = MachineSettings {
+            ram_size: 1024 * 1024 * 1024,
+            ..Default::default()
+        };
         state.do_load(
             LoadSpec::System {
                 bytes: demo_hello_bytes(),
                 disk: None,
+                settings,
             },
             &tx,
         );

@@ -17,6 +17,126 @@ push manifest; it is regenerable from
 `riscv-emulator-android/sample/hello/hello.elf`. `target/` is never
 pushed.
 
+## Risky GUI rebuild stage 1 — shell + machine list (2026-12-11)
+
+Joel sent the Risky GUI mockup (interactive HTML + rationale,
+`risky-gui-mockup.html` in the emulator goal folder) and ordered:
+"build it start stage one do it in order that does much less
+rewriting as possible". Staged order: (1) shell + machine list,
+(2) detachable tabs, (3) Hardware device tree, (4) Debug tab,
+(5) Snapshots/checkpoint tree, (6) Performance + engine toggle,
+(7) Console (virtio-console core device) + power states
+(Sleep/Power Off). This entry is stage 1, architected so stages
+2–7 slot in: panes are self-contained modules with own state and
+message types, tab strips / machine list / toolbar are
+data-driven, the config schema is complete now, and the
+emu_thread channel was extended, not replaced.
+
+What landed:
+
+- **Shell** (`src/app.rs` rewritten, `src/theme.rs` new): left
+  machine rail, title-bar tabs (Display, Serial / UART, Emulator
+  Log, Debug — no Console until virtio-console exists, stage 7),
+  main-area strip (Hardware only; Snapshots/Performance append in
+  stages 5–6), toolbar, status bar. Mockup palette (dark
+  blue-grey #0d1218/#17202a family, teal #35c9a7/#7fe3c8, amber
+  #e8a33d, light text #dbe4ee) as a custom libcosmic theme plus
+  exact-color shell styles. Header title `risky — <machine>
+  (<state>)`; mode pill (privilege · paging) at header end.
+- **Machines** (`src/machine.rs` new): saved configs with live
+  state (running / paused / powered off / finished — finished is
+  the halted-but-loaded state, registers stay inspectable),
+  + New machine dialog (name + load kind), rename dialog, delete
+  with confirm. One instance at a time; the model is a list with
+  an active one. **Switch semantics:** selecting another machine
+  while a guest is loaded (running, paused, or finished) is
+  refused with a note — Stop first; a guest is never silently
+  killed. Create is allowed anytime and selects only when
+  switching is allowed. Delete is refused for the last machine
+  and for a loaded machine.
+- **Config schema complete now:** name, load kind (user ELF /
+  bare-metal ELF / Linux kernel), ELF path and kernel path
+  (separate fields, switching kind preserves both), initrd path,
+  disk path, bootargs, RAM MiB, hart count, engine
+  (interpreter/JIT), net backend + MAC, sound backend (sink /
+  WAV path). Persisted as one versioned JSON file under the XDG
+  config dir, tolerant of unknown/missing fields; corrupt files
+  are moved aside to `machines.json.corrupt` and a seed machine
+  used. **Every field is honored at load** — hart count, engine,
+  net backend/MAC and sound backend were wired through
+  `MachineSettings` into the existing rv-devices API
+  (`with_harts`, `set_jit`, `set_net_mac`, `set_net_backend`,
+  `set_sound_backend`); zero rv-devices changes. GUI-only deps
+  added: `serde` + `serde_json` (already in the workspace
+  lockfile via libcosmic); core crates stay zero-dependency.
+- **Panes** (`src/panes/` new): Display (frame, touch/drag,
+  keyboard arm, Send Ctrl+Alt+Del, show/hide window — same view
+  in tab and display window), Serial / UART (terminal + input +
+  Clear; tail-cap UTF-8 boundary panic from the old shell fixed),
+  Emulator Log (real events, level filter all/info+/warn+,
+  Clear, cap 500), Debug (registers view moved unchanged; hart
+  picker/disassembly/memory/breakpoints are stage 4), Hardware
+  (settings form; sections named after the stage-3 tree nodes).
+- **Toolbar:** Run/Pause ONE toggle (label + color follow state:
+  teal Run, amber Pause), Step, Reset, Stop, Speed + Budget +
+  Apply with the exact old semantics (fields inert until Apply,
+  Speed 0 = unpaced; Budget kept next to Speed though the mockup
+  doesn't draw it — dropping a working auto-pause feature was
+  judged worse). No Sleep/Power Off yet (stage 7); no dead
+  controls anywhere.
+- **Status bar:** state dot + label, real MIPS from instret
+  deltas, hart/privilege/paging/satp (emu_thread status event
+  extended with hart, harts, satp via `gdb_satp`, and real
+  device attached state read from the bus), device indicators
+  UART/GPU/NET/BLK/KBD/SND as plain indicators (BLK only when a
+  disk is attached; click-to-disconnect is a later stage), note
+  line at the right (mirrored into the Emulator Log).
+- **Semantics changes, deliberate:** Stop halts + unloads and
+  **keeps the configuration** (old Stop cleared the path fields);
+  Reset reloads the machine's config fresh (old Reset reloaded
+  the thread's last-load bytes — so Reset after demo hello loads
+  the config program, not the demo); Run from powered off /
+  finished loads the config and runs it; Step from powered off
+  loads staged and steps once. Preserved exactly: demo hello,
+  Browse pickers in every mode (pick = fill + load staged; new
+  initrd picker too), disk pick reloads a loaded system-mode
+  guest, RAM slider steps/reserve/release-reload/survives-Stop,
+  Speed/Apply, display second window with shell background,
+  terminal input, registers, pause-on-fault. Config edits apply
+  at next load except the disk-pick and RAM-release reloads; the
+  Hardware form says so in a hint line. Persistence happens on
+  every mutation including per-keystroke text fields (the file
+  is a few KB).
+- **Deliberately omitted from the mockup in stage 1:** Console
+  tab (stage 7), Sleep/Power Off (stage 7), Snapshots and
+  Performance tabs (stages 5–6), engine toggle in the toolbar
+  (stage 6; engine lives in Hardware), monitor line in the Log
+  (needs real monitor commands — Debug stage), Serial/Log Save
+  buttons, Display Screenshot/Fullscreen, diff indicator (no
+  live harness), reverse step (waits for checkpoints).
+
+**Test changes (legitimate structure changes):** Stop tests now
+assert config persistence instead of field clearing; RAM slider
+tests drive Hardware messages; pick tests assert on the machine
+config; `set_ram_size_applies_at_next_load` removed because RAM
+moved from thread state into the config (the two remaining
+`set_ram_size_*` tests cover reload + no-load); the stale-disk
+hazard test was rewritten — the disk belongs to the machine now,
+so Stop keeping it is the design, not a hazard.
+
+**Verification:** baseline at head `34a43f11` was
+`cargo test --workspace` 557 passed / 0 failed (GUI crate 56).
+After stage 1: **565 passed / 0 failed** (GUI crate 64: machine
+config round-trip/corrupt/clamp, state transitions,
+select-while-loaded refusal, create/delete/rename rules,
+Run/Pause label logic, tab-strip data model, MIPS tracker, plus
+adapted pick/disk/RAM/Stop/demo tests). `cargo clippy
+--workspace --all-targets`: 0 errors; pre-existing warnings only
+(rv-devices 3 lib + 2 test, rv-core 1, GUI large-enum 1), none
+new. `rustfmt --check` clean on every touched file. Remote head
+re-verified `34a43f11` before starting; nothing pushed — Joel's
+on-box run is the visual verdict, and the push waits for his tap.
+
 ## Stop button — halt + clean slate (2026-12-07)
 
 Joel asked: "can we add a stop button to the gui and it stops the

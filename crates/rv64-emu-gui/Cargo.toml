@@ -12,6 +12,11 @@ license = "MIT OR Apache-2.0"
 # dialogs) for the kernel Browse button; the deps were already in
 # Cargo.lock, so this resolves offline.
 libcosmic = { git = "https://github.com/pop-os/libcosmic", rev = "ecc5fe4164e1c9024b932382d24ea41f24147e75", default-features = false, features = ["wgpu", "tokio", "wayland", "xdg-portal", "multi-window"] }
+# Machine-config persistence (GUI only; the emulator core crates stay
+# zero-dependency). Both crates are already in the workspace lockfile
+# via libcosmic, so this resolves offline.
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 # Emulator crates from the sibling repos (path deps).
 rv-core = { path = "../rv-core" }
 rv-devices = { path = "../rv-devices" }

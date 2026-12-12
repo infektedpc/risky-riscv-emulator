@@ -1,0 +1,307 @@
+//! Display pane: the guest framebuffer / virtio-gpu scanout.
+//!
+//! Moved from the old shell (step 4) unchanged in behavior:
+//! click/drag is touch + relative mouse through virtio-input,
+//! and host keyboard forwarding is armable (arming is a
+//! deliberate click, so typing in text fields never leaks keys
+//! into the guest). The same view renders in the Display tab
+//! and in the separate display window; stage 2's detach moves
+//! this pane between windows without touching its internals.
+//!
+//! Input events are returned to the shell as actions; the
+//! shell owns the emulator channel and the window itself.
+
+use cosmic::iced::widget::image::Handle as ImageHandle;
+use cosmic::iced::{keyboard, Length, Point};
+use cosmic::widget;
+use cosmic::Element;
+
+use crate::emu_thread::{EmuMode, Frame};
+use crate::theme;
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    Pressed,
+    Released,
+    Moved(Point),
+    ToggleKeyboard,
+    /// Show/hide the separate display window (shell-owned).
+    ToggleWindow,
+    /// Send Ctrl+Alt+Del to the guest via virtio-input.
+    SendCtrlAltDel,
+}
+
+/// What the shell must do on the pane's behalf.
+#[derive(Debug, Clone)]
+pub enum Action {
+    /// Forward virtio-input events to the guest, in order.
+    InputEvents(Vec<rv_devices::InputEvent>),
+    /// Keyboard forwarding was armed/disarmed (for the note/log).
+    KeyboardArmed(bool),
+    /// Toggle the separate display window.
+    ToggleWindow,
+}
+
+#[derive(Debug, Default)]
+pub struct DisplayPane {
+    frame: Option<(u32, u32, ImageHandle)>,
+    pressed: bool,
+    last_point: Option<Point>,
+    keyboard_armed: bool,
+}
+
+impl DisplayPane {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set_frame(&mut self, frame: Frame) {
+        let Frame {
+            width,
+            height,
+            rgba,
+        } = frame;
+        self.frame = Some((width, height, ImageHandle::from_rgba(width, height, rgba)));
+    }
+
+    /// Drop the frame and any in-progress press (Stop, load,
+    /// machine switch). The window itself stays as it is.
+    pub fn clear(&mut self) {
+        self.frame = None;
+        self.pressed = false;
+        self.last_point = None;
+    }
+
+    #[cfg(test)]
+    pub fn has_frame(&self) -> bool {
+        self.frame.is_some()
+    }
+
+    pub fn resolution(&self) -> Option<(u32, u32)> {
+        self.frame.as_ref().map(|(w, h, _)| (*w, *h))
+    }
+
+    pub fn keyboard_armed(&self) -> bool {
+        self.keyboard_armed
+    }
+
+    pub fn disarm_keyboard(&mut self) {
+        self.keyboard_armed = false;
+        self.pressed = false;
+        self.last_point = None;
+    }
+
+    pub fn update(&mut self, message: Message) -> Option<Action> {
+        match message {
+            Message::Pressed => {
+                self.pressed = true;
+                // Clicking the display arms the keyboard, as
+                // before: focus follows the click.
+                self.keyboard_armed = true;
+                Some(Action::InputEvents(vec![
+                    rv_devices::InputEvent::touch(true),
+                    rv_devices::InputEvent::syn(),
+                ]))
+            }
+            Message::Released => {
+                self.pressed = false;
+                Some(Action::InputEvents(vec![
+                    rv_devices::InputEvent::touch(false),
+                    rv_devices::InputEvent::syn(),
+                ]))
+            }
+            Message::Moved(point) => {
+                let mut events = Vec::new();
+                if self.pressed {
+                    if let Some(last) = self.last_point {
+                        let dx = (point.x - last.x) as i32;
+                        let dy = (point.y - last.y) as i32;
+                        if dx != 0 {
+                            events.push(rv_devices::InputEvent::rel_x(dx));
+                        }
+                        if dy != 0 {
+                            events.push(rv_devices::InputEvent::rel_y(dy));
+                        }
+                        if dx != 0 || dy != 0 {
+                            events.push(rv_devices::InputEvent::syn());
+                        }
+                    }
+                }
+                self.last_point = Some(point);
+                if events.is_empty() {
+                    None
+                } else {
+                    Some(Action::InputEvents(events))
+                }
+            }
+            Message::ToggleKeyboard => {
+                self.keyboard_armed = !self.keyboard_armed;
+                Some(Action::KeyboardArmed(self.keyboard_armed))
+            }
+            Message::ToggleWindow => Some(Action::ToggleWindow),
+            Message::SendCtrlAltDel => {
+                // evdev: KEY_LEFTCTRL 29, KEY_LEFTALT 56,
+                // KEY_DELETE 111. Press in order, release in
+                // reverse, one sync at the end.
+                let mut events = Vec::new();
+                for code in [29u16, 56, 111] {
+                    events.push(rv_devices::InputEvent::key(code, true));
+                }
+                for code in [111u16, 56, 29] {
+                    events.push(rv_devices::InputEvent::key(code, false));
+                }
+                events.push(rv_devices::InputEvent::syn());
+                Some(Action::InputEvents(events))
+            }
+        }
+    }
+
+    /// Map a host key to a Linux input key code (evdev) for
+    /// virtio-input. Returns None for keys with no mapping.
+    pub fn key_code(key: &keyboard::Key) -> Option<u16> {
+        match key {
+            keyboard::Key::Named(named) => match named {
+                keyboard::key::Named::Enter => Some(28),
+                keyboard::key::Named::Escape => Some(1),
+                keyboard::key::Named::Tab => Some(15),
+                keyboard::key::Named::Backspace => Some(14),
+                keyboard::key::Named::ArrowUp => Some(103),
+                keyboard::key::Named::ArrowDown => Some(108),
+                keyboard::key::Named::ArrowLeft => Some(105),
+                keyboard::key::Named::ArrowRight => Some(106),
+                _ => None,
+            },
+            keyboard::Key::Character(c) => {
+                let ch = c.chars().next()?;
+                let code = match ch {
+                    'a'..='z' => [
+                        30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50, 49, 24, 25, 16, 19, 31,
+                        20, 22, 47, 17, 45, 21, 44,
+                    ][(ch as u8 - b'a') as usize],
+                    '0'..='9' => [11, 2, 3, 4, 5, 6, 7, 8, 9, 10][(ch as u8 - b'0') as usize],
+                    ' ' => 57,
+                    _ => return None,
+                };
+                Some(code)
+            }
+            keyboard::Key::Unidentified => None,
+        }
+    }
+
+    /// The pane view, shared by the Display tab and the display
+    /// window. `loaded_mode` picks the no-frame placeholder;
+    /// `window_open` labels the show/hide button.
+    pub fn view(&self, loaded_mode: Option<EmuMode>, window_open: bool) -> Element<'_, Message> {
+        let head = widget::row(vec![
+            widget::text("Display").size(15).into(),
+            widget::text(match self.resolution() {
+                Some((w, h)) => format!("virtio-gpu · {w}×{h} · scanout live"),
+                None => "virtio-gpu · no scanout".to_string(),
+            })
+            .size(12)
+            .class(theme::text_color(theme::APP_MUTED))
+            .into(),
+            widget::space::horizontal().into(),
+            widget::button::text("Send Ctrl+Alt+Del")
+                .on_press(Message::SendCtrlAltDel)
+                .into(),
+            widget::button::text(if self.keyboard_armed {
+                "Keyboard → guest: ON"
+            } else {
+                "Keyboard → guest: OFF"
+            })
+            .on_press(Message::ToggleKeyboard)
+            .into(),
+            widget::button::text(if window_open {
+                "Hide window"
+            } else {
+                "Show window"
+            })
+            .on_press(Message::ToggleWindow)
+            .into(),
+        ])
+        .spacing(8)
+        .align_y(cosmic::iced::Alignment::Center);
+        let content: Element<'_, Message> = match &self.frame {
+            Some((_, _, handle)) => widget::mouse_area(
+                widget::image(handle.clone())
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .content_fit(cosmic::iced::ContentFit::Contain),
+            )
+            .on_press(Message::Pressed)
+            .on_release(Message::Released)
+            .on_move(Message::Moved)
+            .into(),
+            None => widget::container(
+                widget::text(match loaded_mode {
+                    Some(EmuMode::User) => "No frame: user mode has no framebuffer.",
+                    Some(_) => "No frame yet — load a system-mode program.",
+                    None => "No frame yet — load a program first.",
+                })
+                .class(theme::text_color(theme::APP_MUTED)),
+            )
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .into(),
+        };
+        widget::column(vec![
+            head.into(),
+            widget::container(content)
+                .class(theme::panel(theme::BG))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
+        ])
+        .spacing(8)
+        .padding(12)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn press_arms_keyboard_and_reports_touch() {
+        let mut pane = DisplayPane::new();
+        assert!(!pane.keyboard_armed());
+        let action = pane.update(Message::Pressed);
+        assert!(pane.keyboard_armed(), "click arms the keyboard");
+        assert!(matches!(action, Some(Action::InputEvents(ref evs)) if evs.len() == 2));
+        let action = pane.update(Message::Released);
+        assert!(matches!(action, Some(Action::InputEvents(ref evs)) if evs.len() == 2));
+    }
+
+    #[test]
+    fn drag_reports_relative_motion_only_while_pressed() {
+        let mut pane = DisplayPane::new();
+        // Move without press: nothing.
+        assert!(pane
+            .update(Message::Moved(Point::new(10.0, 10.0)))
+            .is_none());
+        pane.update(Message::Pressed);
+        // First move after press only anchors.
+        assert!(pane
+            .update(Message::Moved(Point::new(10.0, 10.0)))
+            .is_none());
+        let action = pane.update(Message::Moved(Point::new(14.0, 7.0)));
+        assert!(
+            matches!(action, Some(Action::InputEvents(ref evs)) if evs.len() == 3),
+            "dx + dy + syn"
+        );
+    }
+
+    #[test]
+    fn ctrl_alt_del_is_a_full_key_sequence() {
+        let mut pane = DisplayPane::new();
+        let action = pane.update(Message::SendCtrlAltDel);
+        assert!(
+            matches!(action, Some(Action::InputEvents(ref evs)) if evs.len() == 7),
+            "3 down + 3 up + syn"
+        );
+    }
+}

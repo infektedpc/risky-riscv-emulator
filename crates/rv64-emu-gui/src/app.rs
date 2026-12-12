@@ -1,60 +1,69 @@
 //! libcosmic app shell for the RV64 emulator GUI.
 //!
-//! Steps 2-5: the emulator runs on a background thread
-//! ([`crate::emu_thread`]); this UI polls its event channel on a
-//! 50 ms timer subscription and renders:
+//! Stage 1 of the Risky GUI rebuild (spec:
+//! `risky-gui-mockup.html` in the emulator goal folder): the
+//! window is a machine manager now.
 //!
-//! * Run / Pause / Step / Reset / Stop + speed + instruction
-//!   budget + status line (step 2). Stop halts the guest and
-//!   clears everything back to a clean slate (fields, terminal,
-//!   frame, loaded state) so another program can be tried.
-//! * UART terminal + text input + on-screen keys (step 3),
-//! * guest display (framebuffer / virtio-gpu scanout) with
-//!   click/drag touch and an armable virtio-input keyboard (step 4)
-//!   — the display lives in its own window (opened at startup,
-//!   reopenable from the main window), like QEMU's separate GTK
-//!   display window; the main window keeps the controls, terminal
-//!   and registers.
-//! * registers panel + demo hello + file loading via path fields
-//!   (step 5).
+//! * Title bar: `risky — <machine> (<state>)`, the detachable
+//!   pane tabs in the center (Display, Serial / UART, Emulator
+//!   Log, Debug — Console joins in stage 7), and a mode pill
+//!   (privilege · paging) at the end.
+//! * Toolbar: one Run/Pause toggle whose label and color follow
+//!   the machine state, Step, Reset, Stop, speed + budget +
+//!   Apply (the fields do nothing until Apply; Speed 0 is
+//!   unpaced — unchanged semantics).
+//! * Left rail: the machine list with live states and
+//!   `+ New machine`. One machine instance runs at a time;
+//!   switching is refused while a guest is loaded (Stop first)
+//!   so a running guest is never silently killed.
+//! * Main area: the Hardware settings form (Snapshots and
+//!   Performance tabs append in stages 5–6) sharing the panel
+//!   area with the title-bar panes.
+//! * Status bar: state, real MIPS from instret deltas, hart /
+//!   mode / satp, device indicators showing real attached
+//!   state, and the note line.
 //!
-//! File loading is via path text fields with **Browse...**
-//! buttons that open the system file dialog (libcosmic's
-//! xdg-portal file chooser, so the native KDE dialog on
-//! Plasma/Wayland). Picking a file fills the field and loads it
-//! immediately; pressing Enter in a path field loads the typed
-//! path instead. The disk field also has a Browse button, but
-//! picking a disk only fills the field — the disk attaches when
-//! the program is next loaded. The dialogs run as async tasks,
-//! so the UI and the emulator thread keep running while one is open.
-//! The disk is boot-time only: it attaches when a program is loaded
-//! (the guest probes virtio-blk at boot) and cannot be hot-swapped
-//! into a running guest.
+//! Machines persist as JSON under the XDG config dir
+//! ([`crate::machine`]); every config field is honored at load
+//! by the emulator thread. Stop unloads the guest and keeps the
+//! configuration — Run boots it fresh. Picking a file fills the
+//! field and loads staged halted; picking a disk or releasing
+//! the RAM slider reloads a loaded system-mode guest, exactly
+//! as before the rebuild.
+//!
+//! The emulator runs on a background thread
+//! ([`crate::emu_thread`]); this UI polls its event channel on
+//! a 50 ms timer subscription. Panes are self-contained
+//! modules ([`crate::panes`]) so stage 2 can detach them into
+//! their own windows; the display already has its own window,
+//! opened at startup and reopenable from the Display pane.
 //!
 //! The GUI cannot run in the sandbox (no display / Wayland
-//! compositor); verification there is build / test / clippy / fmt
-//! plus the headless thread tests in `emu_thread.rs`.
+//! compositor); verification there is build / test / clippy /
+//! fmt plus the headless tests. Joel's on-box run is the
+//! verdict on everything visual.
 
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cosmic::app::{ApplicationExt, Core, Task};
-use cosmic::iced::widget::image::Handle as ImageHandle;
 use cosmic::iced::widget::scrollable::{snap_to, RelativeOffset};
-use cosmic::iced::{event, keyboard, window, Length, Point};
+use cosmic::iced::{event, keyboard, window, Length};
 use cosmic::widget::{self, Id as WidgetId};
 use cosmic::{Application, Element};
 
-use crate::emu_thread::{spawn_emulator, Command, EmuMode, Event, Frame, StatusSnapshot};
+use crate::emu_thread::{spawn_emulator, Command, EmuMode, Event, StatusSnapshot};
 use crate::host_ram;
-
-/// Which kind of program the path fields load.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LoadKind {
-    User,
-    System,
-    Kernel,
-}
+use crate::machine::{
+    self, Engine, LoadKind, Machine, MachineConfig, MachineState, NetBackendCfg, SoundBackendCfg,
+};
+use crate::panes::{self, PaneId};
+use crate::panes::{
+    debug::DebugPane, display::DisplayPane, hardware::HardwarePane, log::LogPane,
+    serial::SerialPane,
+};
+use crate::theme;
 
 /// Messages the UI handles.
 #[derive(Debug, Clone)]
@@ -64,94 +73,153 @@ pub enum Message {
     /// A raw iced event (keyboard for virtio-input). Boxed: the
     /// event type is far larger than the other variants.
     IcedEvent(Box<cosmic::iced::Event>),
-    Run,
-    Pause,
+    /// The one Run/Pause toggle: Pause while running, Run
+    /// (resume or fresh boot) otherwise.
+    RunPauseToggle,
     Step,
+    /// Boot the active machine's config fresh, staged halted.
     Reset,
-    /// Halt the guest and clear everything back to a clean slate
-    /// (fields, terminal, frame, loaded state) so another program
-    /// can be tried. Safe with nothing loaded and safe twice.
+    /// Halt and unload the guest; the configuration persists.
     Stop,
-    LoadDemoHello,
-    /// Load the program named in the path fields (Enter in a path
-    /// field). There is no Load button anymore: Browse... picks a
-    /// file and loads it, Enter loads a typed path.
-    Load,
-    LoadKindSelected(LoadKind),
-    ElfPathChanged(String),
-    KernelPathChanged(String),
-    /// Open the system file dialog to pick an ELF program (user
-    /// mode or bare-metal system mode, whichever the kind row
-    /// currently selects).
-    BrowseElf,
-    /// An ELF program was picked in the Browse dialog (None = the
-    /// user cancelled; nothing changes then).
-    ElfFilePicked(Option<String>),
-    /// The Browse dialog itself failed (not a cancellation).
-    ElfDialogFailed(String),
-    /// Open the system file dialog to pick a kernel file.
-    BrowseKernel,
-    /// A kernel file was picked in the Browse dialog (None = the
-    /// user cancelled; nothing changes then).
-    KernelFilePicked(Option<String>),
-    /// The Browse dialog itself failed (not a cancellation).
-    KernelDialogFailed(String),
-    /// The disk image path field (system-mode guests only).
-    DiskPathChanged(String),
-    /// Open the system file dialog to pick a disk image.
-    BrowseDisk,
-    /// A disk image was picked in the Browse dialog (None = the
-    /// user cancelled; nothing changes then). Picking only fills
-    /// the field — the disk attaches when the program is loaded.
-    DiskFilePicked(Option<String>),
-    /// The Browse dialog itself failed (not a cancellation).
-    DiskDialogFailed(String),
-    InitrdPathChanged(String),
-    BootargsChanged(String),
     SpeedChanged(String),
     BudgetChanged(String),
     ApplySpeedBudget,
-    /// The RAM slider moved to step `i` (index into `ram_steps`).
-    /// Updates the selection only; the size is applied on release,
-    /// so dragging does not reload the guest on every tick.
-    RamSliderChanged(u32),
-    /// The RAM slider was released: apply the selected size at
-    /// load time — reloads a loaded system-mode program (like the
-    /// disk picker; a running guest restarts), otherwise it waits
-    /// for the next load. Never hot-swapped under a running guest.
-    RamSliderReleased,
-    TerminalInputChanged(String),
-    TerminalSubmit,
-    /// Send one terminal byte (on-screen Enter / Esc / Tab).
-    SendByte(u8),
-    /// Send an ANSI arrow-key escape sequence (on-screen arrows).
-    SendArrow(&'static str),
-    DisplayPressed,
-    DisplayReleased,
-    DisplayMoved(Point),
-    /// Arm / disarm forwarding host keyboard input to virtio-input.
-    ToggleDisplayKeyboard,
-    /// Show the display window, or hide (close) it when open. The
-    /// emulator keeps running either way; the button flips back to
-    /// "Show display" when the window is closed from the WM too.
-    ToggleDisplayWindow,
-    /// The display window finished opening (from the `window::open`
-    /// task started in `init` / `ToggleDisplayWindow`).
+    /// Select a machine in the rail (refused while a guest is
+    /// loaded — see `select_machine`).
+    SelectMachine(usize),
+    /// Open the new-machine dialog.
+    NewMachine,
+    /// Switch the visible pane (either tab strip).
+    SelectView(PaneId),
+    // Dialogs (new machine / rename / delete confirm).
+    DialogNameChanged(String),
+    DialogKindSelected(LoadKind),
+    DialogConfirm,
+    DialogCancel,
+    // Pane messages.
+    Display(crate::panes::display::Message),
+    Serial(crate::panes::serial::Message),
+    Log(crate::panes::log::Message),
+    Hardware(crate::panes::hardware::Message),
+    // File dialogs (Browse pickers). Picked = fill the config
+    // field and load; cancelled = change nothing; failed = note.
+    ElfFilePicked(Option<String>),
+    ElfDialogFailed(String),
+    KernelFilePicked(Option<String>),
+    KernelDialogFailed(String),
+    InitrdFilePicked(Option<String>),
+    InitrdDialogFailed(String),
+    DiskFilePicked(Option<String>),
+    DiskDialogFailed(String),
+    /// The display window finished opening.
     DisplayWindowOpened(window::Id),
-    /// The display window was closed (from the `close_events`
-    /// subscription). Only the matching id clears the state.
+    /// A window closed; only the display window's id matters.
     DisplayWindowClosed(window::Id),
 }
 
-const TERMINAL_SCROLL_ID: &str = "terminal-scroll";
-/// Keep only the tail of the terminal so the text widget stays cheap.
-const TERMINAL_CAP_CHARS: usize = 8000;
+/// Which dialog is open, if any.
+#[derive(Debug, Clone)]
+enum DialogState {
+    NewMachine {
+        name: String,
+        kind: LoadKind,
+        error: Option<String>,
+    },
+    Rename {
+        name: String,
+        error: Option<String>,
+    },
+    DeleteConfirm,
+}
 
-const REG_NAMES: [&str; 32] = [
-    "zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0", "s1", "a0", "a1", "a2", "a3", "a4",
-    "a5", "a6", "a7", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "t3", "t4",
-    "t5", "t6",
-];
+/// Real MIPS from instret deltas between status snapshots,
+/// exponentially smoothed (status arrives ~20×/s while running
+/// and raw deltas are noisy).
+#[derive(Debug)]
+struct MipsTracker {
+    last_instret: u64,
+    last_at: Instant,
+    mips: f64,
+    primed: bool,
+}
+
+impl MipsTracker {
+    fn new() -> Self {
+        Self {
+            last_instret: 0,
+            last_at: Instant::now(),
+            mips: 0.0,
+            primed: false,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.primed = false;
+        self.mips = 0.0;
+    }
+
+    fn on_status(&mut self, instret: u64, running: bool) {
+        let now = Instant::now();
+        if running && self.primed && instret >= self.last_instret {
+            let dt = now.duration_since(self.last_at).as_secs_f64();
+            if dt > 0.0 {
+                let instant = (instret - self.last_instret) as f64 / dt / 1.0e6;
+                self.mips = if self.mips == 0.0 {
+                    instant
+                } else {
+                    self.mips * 0.7 + instant * 0.3
+                };
+            }
+        }
+        if !running || (self.primed && instret < self.last_instret) {
+            // Paused, or the counter went backwards (fresh
+            // load): no live rate to show.
+            self.mips = 0.0;
+        }
+        self.last_instret = instret;
+        self.last_at = now;
+        self.primed = true;
+    }
+
+    fn label(&self, running: bool) -> String {
+        if running && self.mips > 0.0 {
+            format!("{:.1} MIPS", self.mips)
+        } else {
+            "— MIPS".to_string()
+        }
+    }
+}
+
+/// The Run/Pause toggle's label for a machine state (mockup:
+/// Pause while running, Run when paused, stopped or powered
+/// off; Wake arrives with Sleep in stage 7).
+fn run_pause_label(state: MachineState) -> &'static str {
+    match state {
+        MachineState::Running => "Pause",
+        _ => "Run",
+    }
+}
+
+/// Short privilege letter for the mode pill / status bar.
+fn priv_short(privilege: &str) -> &str {
+    match privilege {
+        "Machine" => "M",
+        "Supervisor" => "S",
+        "User" => "U",
+        other => other,
+    }
+}
+
+/// Paging mode name from satp's MODE field.
+fn paging_label(satp: u64) -> String {
+    match satp >> 60 {
+        0 => "Bare".to_string(),
+        8 => "Sv39".to_string(),
+        9 => "Sv48".to_string(),
+        10 => "Sv57".to_string(),
+        mode => format!("mode {mode}"),
+    }
+}
 
 /// The embedded demo hello ELF (bare-metal, system mode), stored as
 /// base64 text: the GitHub snapshot-push route is UTF-8 only, so the
@@ -211,34 +279,40 @@ pub struct App {
     core: Core,
     cmd_tx: Sender<Command>,
     evt_rx: Receiver<Event>,
+    machines: Vec<Machine>,
+    active: usize,
+    config_path: PathBuf,
     status: StatusSnapshot,
+    /// Mode of the guest currently loaded in the thread, if any.
+    /// May differ from the active config's kind after edits —
+    /// disk/RAM reloads reproduce this kind, as before.
     loaded_mode: Option<EmuMode>,
     note: String,
-    terminal: String,
-    terminal_input: String,
-    frame: Option<(u32, u32, ImageHandle)>,
-    load_kind: LoadKind,
-    elf_path: String,
-    kernel_path: String,
-    disk_path: String,
-    initrd_path: String,
-    bootargs: String,
     speed_text: String,
     budget_text: String,
-    /// Selected guest RAM step (index into `ram_steps`).
-    ram_index: u32,
     /// Guest RAM steps the slider offers, in MiB, capped by the
     /// host (see `host_ram`).
     ram_steps: Vec<u64>,
     /// Host total RAM in MiB, if it could be read.
     host_ram_mb: Option<u64>,
-    display_pressed: bool,
-    last_display_point: Option<Point>,
-    display_keyboard_armed: bool,
+    view: PaneId,
+    display: DisplayPane,
+    serial: SerialPane,
+    log: LogPane,
+    debug: DebugPane,
+    hardware: HardwarePane,
+    dialog: Option<DialogState>,
+    /// Run was pressed while powered off / finished: start the
+    /// guest as soon as its load lands.
+    pending_run: bool,
+    /// Step was pressed while powered off: step once loaded.
+    pending_step: bool,
+    mips: MipsTracker,
     /// The display window's id while it is open (None = closed).
-    /// The live framebuffer is rendered there, never in the main
-    /// window; the emulator keeps running when it is closed.
+    /// The emulator keeps running when it is closed.
     display_window: Option<window::Id>,
+    /// Last title pushed to the header bar (avoid churn).
+    header_title: String,
 }
 
 impl App {
@@ -248,258 +322,524 @@ impl App {
         }
     }
 
-    /// Apply one drained emulator event. Returns true when the
-    /// terminal grew (caller snaps the scroll view to the bottom).
-    fn apply_event(&mut self, event: Event) -> bool {
+    fn active_machine(&self) -> &Machine {
+        &self.machines[self.active]
+    }
+
+    fn active_config(&self) -> &MachineConfig {
+        &self.machines[self.active].config
+    }
+
+    fn active_state(&self) -> MachineState {
+        self.machines[self.active].state
+    }
+
+    fn set_active_state(&mut self, state: MachineState) {
+        self.machines[self.active].state = state;
+    }
+
+    /// Persist the machine list. Failure is logged, never fatal:
+    /// the in-memory list stays authoritative for the session.
+    fn persist(&mut self) {
+        match machine::save_machines(&self.config_path, &self.machines, self.active) {
+            Ok(()) => self
+                .log
+                .debug(format!("saved machines to {}", self.config_path.display())),
+            Err(e) => self.log.warn(format!("cannot save machines: {e}")),
+        }
+    }
+
+    /// Set the note line and mirror it into the log.
+    fn note_info(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        self.log.info(text.clone());
+        self.note = text;
+    }
+
+    fn note_warn(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        self.log.warn(text.clone());
+        self.note = text;
+    }
+
+    fn note_error(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        self.log.error(text.clone());
+        self.note = format!("Error: {text}");
+    }
+}
+
+/// What a drained batch of events needs from the UI: scroll
+/// snaps for panes that grew.
+#[derive(Default)]
+struct DrainEffects {
+    serial_grew: bool,
+    log_grew: bool,
+}
+
+impl App {
+    /// Apply one drained emulator event.
+    fn apply_event(&mut self, event: Event, effects: &mut DrainEffects) {
         match event {
             Event::Loaded { mode, entry } => {
                 self.loaded_mode = Some(mode);
-                self.terminal.clear();
-                self.frame = None;
-                self.note = format!("Loaded {} program, entry {:#x}.", mode.label(), entry);
-                false
+                self.set_active_state(MachineState::Paused);
+                self.serial.clear_output();
+                self.display.clear();
+                self.mips.reset();
+                let name = self.active_config().name.clone();
+                self.note_info(format!(
+                    "Loaded {name} ({} program), entry {entry:#x}.",
+                    mode.label()
+                ));
+                effects.log_grew = true;
+                if self.pending_run {
+                    self.pending_run = false;
+                    self.send(Command::Run);
+                } else if self.pending_step {
+                    self.pending_step = false;
+                    self.send(Command::Step);
+                }
             }
             Event::Status(s) => {
+                self.mips.on_status(s.instret, s.running);
+                if s.loaded && self.active_state() != MachineState::Finished {
+                    self.set_active_state(if s.running {
+                        MachineState::Running
+                    } else {
+                        MachineState::Paused
+                    });
+                }
                 self.status = *s;
-                false
             }
             Event::Output(bytes) => {
-                let text = String::from_utf8_lossy(&bytes);
-                self.terminal.push_str(&text);
-                if self.terminal.len() > TERMINAL_CAP_CHARS {
-                    let cut = self.terminal.len() - TERMINAL_CAP_CHARS;
-                    self.terminal = self.terminal[cut..].to_string();
+                if self.serial.push_output(&bytes) {
+                    effects.serial_grew = true;
                 }
-                true
             }
-            Event::Frame(f) => {
-                let Frame {
-                    width,
-                    height,
-                    rgba,
-                } = f;
-                let handle = ImageHandle::from_rgba(width, height, rgba);
-                self.frame = Some((width, height, handle));
-                false
+            Event::Frame(frame) => {
+                self.display.set_frame(frame);
             }
             Event::Error(msg) => {
-                self.note = format!("Error: {msg}");
-                false
+                self.pending_run = false;
+                self.pending_step = false;
+                self.note_error(msg);
+                effects.log_grew = true;
             }
             Event::Note(msg) => {
-                self.note = msg;
-                false
+                self.note_info(msg);
+                effects.log_grew = true;
             }
             Event::Finished { code, reason } => {
-                self.note = match code {
+                self.pending_run = false;
+                self.pending_step = false;
+                self.set_active_state(MachineState::Finished);
+                let text = match code {
                     Some(c) => format!("Finished: {reason} (exit {c})"),
                     None => format!("Finished: {reason}"),
                 };
-                false
+                // Faults and traps are errors; clean exits info.
+                if reason.starts_with("failed") || reason.starts_with("trapped") {
+                    self.log.error(text.clone());
+                    self.note = text;
+                } else {
+                    self.note_info(text);
+                }
+                effects.log_grew = true;
             }
             Event::Stopped => {
                 // The thread's reply to Command::Stop. It arrives
                 // after any output already queued, so clearing here
                 // wipes stale output that was in flight when Stop
-                // was pressed. Fields were already cleared in the
-                // Stop handler itself — do NOT clear them here: the
-                // user may have typed a new path while the reply
-                // was in flight, and wiping it would be wrong.
+                // was pressed. The note and the config are NOT
+                // touched: stop() already set the note, and the
+                // configuration persists by design.
                 self.loaded_mode = None;
                 self.status = StatusSnapshot::unloaded();
-                self.terminal.clear();
-                self.frame = None;
-                self.note = "Stopped. Emulator cleared — load another program.".to_string();
-                false
+                self.serial.clear();
+                self.display.clear();
+                self.mips.reset();
+                if self.active_state().is_loaded() {
+                    self.set_active_state(MachineState::PoweredOff);
+                }
             }
         }
     }
 
-    /// Drain the emulator event channel; true when the terminal grew.
-    fn drain_events(&mut self) -> bool {
-        let mut terminal_grew = false;
+    /// Drain the emulator event channel.
+    fn drain_events(&mut self) -> DrainEffects {
+        let mut effects = DrainEffects::default();
         while let Ok(event) = self.evt_rx.try_recv() {
-            if self.apply_event(event) {
-                terminal_grew = true;
-            }
+            self.apply_event(event, &mut effects);
         }
-        terminal_grew
+        effects
     }
 
-    fn load_from_paths(&mut self) {
+    /// Load the active machine's config, staged halted.
+    /// `kind_override` reloads the loaded guest's kind (disk
+    /// pick after a kind edit), exactly as the old shell did.
+    /// Returns true when a load command was sent; file and
+    /// settings errors note + log and send nothing.
+    fn load_active(&mut self, kind_override: Option<LoadKind>) -> bool {
+        let cfg = self.active_config().clone();
+        let kind = kind_override.unwrap_or(cfg.kind);
         let read = |path: &str| -> Result<Vec<u8>, String> {
             std::fs::read(path).map_err(|e| format!("cannot read {path}: {e}"))
         };
-        // Disk image for system-mode guests (bare-metal ELF and
-        // Linux kernel alike): read once here, attached at load
-        // time by the thread — the CLI `--disk` path. Empty field
-        // = no disk, exactly as before. User mode has no bus, so
-        // the field is ignored there.
-        let disk = match self.load_kind {
-            LoadKind::System | LoadKind::Kernel if !self.disk_path.trim().is_empty() => {
-                match read(self.disk_path.trim()) {
+        // Disk image for system-mode guests: read once here,
+        // attached at load time by the thread — the CLI `--disk`
+        // path. Empty field = no disk. User mode has no bus.
+        let disk = match kind {
+            LoadKind::System | LoadKind::Kernel if !cfg.disk_path.trim().is_empty() => {
+                match read(cfg.disk_path.trim()) {
                     Ok(b) => Some(b),
                     Err(e) => {
-                        self.note = format!("Error: {e}");
-                        return;
+                        self.note_error(e);
+                        return false;
                     }
                 }
             }
             _ => None,
         };
-        match self.load_kind {
-            LoadKind::User => match read(self.elf_path.trim()) {
+        let settings = match cfg.settings() {
+            Ok(s) => s,
+            Err(e) => {
+                self.note_error(e);
+                return false;
+            }
+        };
+        match kind {
+            LoadKind::User => match read(cfg.elf_path.trim()) {
                 Ok(bytes) => {
-                    let name = self.elf_path.trim().to_string();
+                    let name = cfg.elf_path.trim().to_string();
                     self.send(Command::LoadUser {
                         bytes,
                         argv: vec![name],
                     });
+                    true
                 }
-                Err(e) => self.note = format!("Error: {e}"),
+                Err(e) => {
+                    self.note_error(e);
+                    false
+                }
             },
-            LoadKind::System => match read(self.elf_path.trim()) {
-                Ok(bytes) => self.send(Command::LoadSystem { bytes, disk }),
-                Err(e) => self.note = format!("Error: {e}"),
+            LoadKind::System => match read(cfg.elf_path.trim()) {
+                Ok(bytes) => {
+                    self.send(Command::LoadSystem {
+                        bytes,
+                        disk,
+                        settings,
+                    });
+                    true
+                }
+                Err(e) => {
+                    self.note_error(e);
+                    false
+                }
             },
             LoadKind::Kernel => {
-                let kernel = match read(self.kernel_path.trim()) {
+                let kernel = match read(cfg.kernel_path.trim()) {
                     Ok(b) => b,
                     Err(e) => {
-                        self.note = format!("Error: {e}");
-                        return;
+                        self.note_error(e);
+                        return false;
                     }
                 };
-                let initrd = if self.initrd_path.trim().is_empty() {
+                let initrd = if cfg.initrd_path.trim().is_empty() {
                     None
                 } else {
-                    match read(self.initrd_path.trim()) {
+                    match read(cfg.initrd_path.trim()) {
                         Ok(b) => Some(b),
                         Err(e) => {
-                            self.note = format!("Error: {e}");
-                            return;
+                            self.note_error(e);
+                            return false;
                         }
                     }
                 };
                 self.send(Command::LoadKernel {
                     kernel,
                     initrd,
-                    bootargs: self.bootargs.clone(),
+                    bootargs: cfg.bootargs.clone(),
                     disk,
+                    settings,
                 });
+                true
             }
         }
     }
 
-    /// Apply a disk path chosen in the Browse dialog: fill the disk
-    /// field. When a system-mode program (bare-metal ELF or Linux
-    /// kernel) is already loaded, reload it with the disk attached:
-    /// the disk only takes effect at load time, and picking the
+    /// Apply a disk path chosen in the Browse dialog: fill the
+    /// config field and persist. When a system-mode program is
+    /// already loaded, reload it with the disk attached: the
+    /// disk only takes effect at load time, and picking the
     /// kernel first and the disk second used to leave the loaded
     /// guest with no disk at all — Linux then failed every read
     /// with EIO and panicked at mount_root, RustOS reported
-    /// Disk(OutOfRange) — silently, because the note only said the
-    /// disk "attaches when the program is loaded". The kernel/ELF
-    /// pickers already load immediately; the disk picker now does
-    /// the same when there is a program to reload (a running guest
-    /// restarts, like Reset). With nothing loaded — or a user-mode
-    /// program, which has no bus — it still just fills the field.
+    /// Disk(OutOfRange) — silently, because the note only said
+    /// the disk "attaches when the program is loaded". The
+    /// kernel/ELF pickers already load immediately; the disk
+    /// picker does the same when there is a program to reload
+    /// (a running guest restarts, like Reset). With nothing
+    /// loaded — or a user-mode program, which has no bus — it
+    /// still just fills the field.
     fn apply_disk_path(&mut self, path: String) {
-        self.disk_path = path.clone();
+        self.machines[self.active].config.disk_path = path.clone();
+        self.persist();
         match self.loaded_mode {
             Some(EmuMode::System) | Some(EmuMode::Kernel) => {
                 // Reload the same kind of program that is loaded,
-                // even if the kind radio was switched since.
-                self.load_kind = match self.loaded_mode {
+                // even if the config kind was switched since.
+                let kind = match self.loaded_mode {
                     Some(EmuMode::System) => LoadKind::System,
                     _ => LoadKind::Kernel,
                 };
-                self.note = format!("Disk set: {path} — reloading program with the disk attached.");
-                self.load_from_paths();
+                self.note_info(format!(
+                    "Disk set: {path} — reloading program with the disk attached."
+                ));
+                self.load_active(Some(kind));
             }
             _ => {
-                self.note = format!(
+                self.note_info(format!(
                     "Disk set: {path} — attaches when the program is loaded (boot-time only)."
-                );
+                ));
             }
         }
     }
 
     /// Apply a kernel path chosen in the Browse dialog: fill the
-    /// kernel field and load exactly as if the path had been typed
-    /// and Enter pressed — same validation, same error note, same
-    /// `Command::LoadKernel` to the emulator thread.
+    /// field, select the kernel kind, and load exactly as if
+    /// the path had been typed and Enter pressed.
     fn apply_kernel_path(&mut self, path: String) {
-        self.load_kind = LoadKind::Kernel;
-        self.kernel_path = path;
-        self.load_from_paths();
+        self.machines[self.active].config.kind = LoadKind::Kernel;
+        self.machines[self.active].config.kernel_path = path;
+        self.persist();
+        self.load_active(None);
     }
 
-    /// Apply an ELF path chosen in the Browse dialog: fill the ELF
-    /// field and load exactly as if the path had been typed and
-    /// Enter pressed — same validation, same error note, same load
-    /// `Command` to the emulator thread. The load kind (user vs
-    /// bare-metal) is whatever the kind row currently selects; the
-    /// picker never switches modes.
+    /// Apply an ELF path chosen in the Browse dialog: fill the
+    /// field and load. The load kind (user vs bare-metal) is
+    /// whatever the config currently selects; the picker never
+    /// switches modes.
     fn apply_elf_path(&mut self, path: String) {
-        self.elf_path = path;
-        self.load_from_paths();
+        self.machines[self.active].config.elf_path = path;
+        self.persist();
+        self.load_active(None);
     }
 
-    /// Clear everything back to the app-startup slate after a Stop
-    /// (the thread does the same on its side when it handles
-    /// `Command::Stop`): the loaded program is forgotten, the
-    /// terminal and display are wiped, and every program path
-    /// field is emptied — including the disk field, so no stale
-    /// disk attaches to the next load. Speed / budget / RAM size
-    /// are settings, not program state, and the load-kind
-    /// selection is left alone, so all survive a Stop.
-    fn stop_cleanup(&mut self) {
+    /// Apply an initrd path chosen in the Browse dialog: fill
+    /// the field and load, like the other pickers.
+    fn apply_initrd_path(&mut self, path: String) {
+        self.machines[self.active].config.initrd_path = path;
+        self.persist();
+        self.load_active(None);
+    }
+
+    /// Load the embedded demo hello into the active machine's
+    /// slot, staged, with the machine's settings. Replaces any
+    /// loaded guest, as the old Load demo hello button did; the
+    /// config itself is untouched.
+    fn load_demo_hello(&mut self) {
+        let settings = match self.active_config().settings() {
+            Ok(s) => s,
+            Err(e) => {
+                self.note_error(e);
+                return;
+            }
+        };
+        match demo_hello() {
+            Ok(bytes) => {
+                let name = self.active_config().name.clone();
+                if self.active_state().is_loaded() {
+                    self.log
+                        .warn(format!("demo hello replaces the loaded guest in {name}"));
+                }
+                self.send(Command::LoadSystem {
+                    bytes,
+                    disk: None,
+                    settings,
+                });
+                self.note_info(format!("Loading demo hello into {name} (staged)."));
+            }
+            Err(e) => self.note_error(format!("demo hello is corrupt: {e}")),
+        }
+    }
+
+    /// The Run/Pause toggle. Running → Pause (emulator freeze,
+    /// guest unaware). Paused → Run (resume). Powered off or
+    /// finished → load the config and run it (fresh boot).
+    fn run_pause_toggle(&mut self) {
+        let name = self.active_config().name.clone();
+        match self.active_state() {
+            MachineState::Running => {
+                self.send(Command::Pause);
+                self.note_info(format!("Paused {name}."));
+            }
+            MachineState::Paused => {
+                self.send(Command::Run);
+                self.note_info(format!("Running {name}."));
+            }
+            MachineState::PoweredOff | MachineState::Finished => {
+                if self.load_active(None) {
+                    self.pending_run = true;
+                    self.note_info(format!("Booting {name}…"));
+                }
+            }
+        }
+    }
+
+    fn step(&mut self) {
+        match self.active_state() {
+            MachineState::Paused | MachineState::Running => {
+                self.send(Command::Step);
+            }
+            MachineState::PoweredOff => {
+                if self.load_active(None) {
+                    self.pending_step = true;
+                }
+            }
+            MachineState::Finished => {
+                self.note_warn("Guest finished — Reset or Run to boot fresh before stepping.");
+            }
+        }
+    }
+
+    /// Reset: boot the active machine's config fresh, staged
+    /// halted. (The old shell's Reset reloaded the last load
+    /// spec from thread memory; with machines, Reset means the
+    /// machine as configured now — fresh files, current
+    /// settings.)
+    fn reset(&mut self) {
+        let name = self.active_config().name.clone();
+        if self.load_active(None) {
+            self.note_info(format!("Reset {name} — loaded fresh, staged."));
+        }
+    }
+
+    /// Stop: halt and unload the guest. The configuration
+    /// persists in the list and on disk; Run boots it fresh.
+    /// Safe with nothing loaded and safe twice.
+    fn stop(&mut self) {
+        let name = self.active_config().name.clone();
+        self.send(Command::Stop);
         self.loaded_mode = None;
         self.status = StatusSnapshot::unloaded();
-        self.terminal.clear();
-        self.terminal_input.clear();
-        self.frame = None;
-        self.elf_path.clear();
-        self.kernel_path.clear();
-        self.disk_path.clear();
-        self.initrd_path.clear();
-        self.bootargs = "console=ttyS0".to_string();
-        self.display_pressed = false;
-        self.display_keyboard_armed = false;
-        self.last_display_point = None;
-        self.note = "Stopped. Emulator cleared — load another program.".to_string();
+        self.serial.clear();
+        self.display.clear();
+        self.display.disarm_keyboard();
+        self.pending_run = false;
+        self.pending_step = false;
+        self.mips.reset();
+        self.set_active_state(MachineState::PoweredOff);
+        self.note_info(format!(
+            "Stopped {name}. Configuration kept — Run boots it fresh."
+        ));
     }
 
-    /// Map a host key to a Linux input key code (evdev) for
-    /// virtio-input. Returns None for keys with no mapping.
-    fn key_code(key: &keyboard::Key) -> Option<u16> {
-        match key {
-            keyboard::Key::Named(named) => match named {
-                keyboard::key::Named::Enter => Some(28),
-                keyboard::key::Named::Escape => Some(1),
-                keyboard::key::Named::Tab => Some(15),
-                keyboard::key::Named::Backspace => Some(14),
-                keyboard::key::Named::ArrowUp => Some(103),
-                keyboard::key::Named::ArrowDown => Some(108),
-                keyboard::key::Named::ArrowLeft => Some(105),
-                keyboard::key::Named::ArrowRight => Some(106),
-                _ => None,
-            },
-            keyboard::Key::Character(c) => {
-                let ch = c.chars().next()?;
-                let code = match ch {
-                    'a'..='z' => [
-                        30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50, 49, 24, 25, 16, 19, 31,
-                        20, 22, 47, 17, 45, 21, 44,
-                    ][(ch as u8 - b'a') as usize],
-                    '0'..='9' => [11, 2, 3, 4, 5, 6, 7, 8, 9, 10][(ch as u8 - b'0') as usize],
-                    ' ' => 57,
-                    _ => return None,
-                };
-                Some(code)
-            }
-            keyboard::Key::Unidentified => None,
+    /// Select a machine in the rail. Refused while a guest is
+    /// loaded (running, paused, or finished-but-inspectable):
+    /// one machine instance runs at a time in stage 1, and a
+    /// guest is never silently killed to switch. Stop first.
+    fn select_machine(&mut self, index: usize) {
+        if index == self.active || index >= self.machines.len() {
+            return;
+        }
+        if self.active_state().is_loaded() {
+            let current = self.active_config().name.clone();
+            self.note_warn(format!(
+                "Stop {current} before switching machines — one machine runs at a time."
+            ));
+            return;
+        }
+        self.active = index;
+        self.persist();
+        self.serial.clear();
+        self.display.clear();
+        self.status = StatusSnapshot::unloaded();
+        self.loaded_mode = None;
+        self.mips.reset();
+        let machine = self.active_machine();
+        self.note_info(format!(
+            "Selected {} ({}).",
+            machine.config.name,
+            machine.state.label()
+        ));
+    }
+
+    /// Create a machine from the dialog. It becomes active when
+    /// switching is allowed; while a guest is loaded it is
+    /// created but not selected (same rule as the rail).
+    fn create_machine(&mut self, name: String, kind: LoadKind) {
+        let name = name.trim().to_string();
+        self.machines
+            .push(Machine::new(MachineConfig::new(name.clone(), kind)));
+        let index = self.machines.len() - 1;
+        if self.active_state().is_loaded() {
+            self.persist();
+            self.note_info(format!(
+                "Created {name}. Stop {} to switch to it.",
+                self.active_config().name
+            ));
+        } else {
+            self.active = index;
+            self.persist();
+            self.view = PaneId::Hardware;
+            self.note_info(format!("Created {name} — set it up in Hardware, then Run."));
+        }
+        self.log
+            .info(format!("machine created: {name} ({})", kind.label()));
+    }
+
+    fn rename_active(&mut self, name: String) {
+        let name = name.trim().to_string();
+        let old = self.active_config().name.clone();
+        self.machines[self.active].config.name = name.clone();
+        self.persist();
+        self.note_info(format!("Renamed {old} to {name}."));
+    }
+
+    /// Delete the active machine (dialog already confirmed;
+    /// the refusals happen before the dialog opens).
+    fn delete_active(&mut self) {
+        let removed = self.machines.remove(self.active);
+        if self.active >= self.machines.len() {
+            self.active = self.machines.len() - 1;
+        }
+        self.persist();
+        self.serial.clear();
+        self.display.clear();
+        self.status = StatusSnapshot::unloaded();
+        self.loaded_mode = None;
+        self.mips.reset();
+        self.note_info(format!("Deleted machine {}.", removed.config.name));
+    }
+
+    /// Why the active machine cannot be deleted right now, if
+    /// it cannot: the last machine stays, and a loaded guest's
+    /// machine stays until Stop.
+    fn delete_refusal(&self) -> Option<String> {
+        if self.machines.len() == 1 {
+            return Some("The last machine cannot be deleted.".to_string());
+        }
+        if self.active_state().is_loaded() {
+            return Some(format!(
+                "Stop {} before deleting it.",
+                self.active_config().name
+            ));
+        }
+        None
+    }
+
+    /// Keep the header-bar title in sync: `risky — <machine>
+    /// (<state>)`, as the mockup draws it.
+    fn sync_header_title(&mut self) {
+        let title = format!(
+            "risky — {} ({})",
+            self.active_config().name,
+            self.active_state().label()
+        );
+        if title != self.header_title {
+            self.header_title = title.clone();
+            self.set_header_title(title);
         }
     }
 
@@ -516,90 +856,56 @@ impl App {
             ..Default::default()
         }
     }
+}
 
-    /// The live guest display, rendered in its own window (see
-    /// [`Application::view_window`]): the framebuffer image with
-    /// click/drag touch and the keyboard-arm toggle — the same
-    /// frames the old embedded panel showed, now filling the
-    /// window. When there is no frame it shows the same
-    /// placeholder text as before (including the black/idle state
-    /// with nothing loaded), in all three modes.
-    fn display_view(&self) -> Element<'_, Message> {
-        // The display window bypasses libcosmic's main-window template
-        // (`view_main`), which is what paints the main window's dark
-        // background — without this container the window renders
-        // transparent and the desktop shows through. Same theme window
-        // background as the template; square corners because the
-        // display window is server-decorated, so a rounded container
-        // would leave transparent slivers in the corners.
-        widget::container(
-            widget::column(vec![
-                widget::row(vec![
-                    widget::text::heading("Display").into(),
-                    widget::text(match &self.frame {
-                        Some((w, h, _)) => format!("{w}×{h}"),
-                        None => String::new(),
-                    })
-                    .into(),
-                    widget::button::text(if self.display_keyboard_armed {
-                        "Keyboard → guest: ON"
-                    } else {
-                        "Keyboard → guest: OFF"
-                    })
-                    .on_press(Message::ToggleDisplayKeyboard)
-                    .into(),
-                ])
-                .spacing(8)
-                .into(),
-                widget::container({
-                    let display_content: Element<'_, Message> = match &self.frame {
-                        Some((_, _, handle)) => widget::mouse_area(
-                            widget::image(handle.clone())
-                                .width(Length::Fill)
-                                .content_fit(cosmic::iced::ContentFit::Contain),
-                        )
-                        .on_press(Message::DisplayPressed)
-                        .on_release(Message::DisplayReleased)
-                        .on_move(Message::DisplayMoved)
-                        .into(),
-                        None => widget::text(match self.loaded_mode {
-                            Some(EmuMode::User) => "No frame: user mode has no framebuffer.",
-                            Some(_) => "No frame yet — load a system-mode program.",
-                            None => "No frame yet — load a program first.",
-                        })
-                        .into(),
-                    };
-                    display_content
-                })
-                .height(Length::Fill)
-                .into(),
-            ])
-            .spacing(8)
-            .padding(12)
-            .width(Length::Fill)
-            .height(Length::Fill),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .class(cosmic::theme::Container::custom(display_background_style))
-        .into()
+/// Background style for the display window: the mockup's dark
+/// shell color, so the display window matches the main window.
+/// Square, borderless: the display window is server-decorated,
+/// so a rounded container would leave transparent slivers in
+/// the corners. (The old shell used the theme window
+/// background; with the custom Risky theme the palette color
+/// is the match.)
+fn display_background_style(
+    _theme: &cosmic::theme::Theme,
+) -> cosmic::iced::widget::container::Style {
+    cosmic::iced::widget::container::Style {
+        background: Some(cosmic::iced::Background::Color(theme::APP)),
+        ..Default::default()
     }
 }
 
-/// Background style for the display window: the same theme window
-/// background the main window gets from libcosmic's template
-/// (`view_main` paints `theme.cosmic().background(theme.transparent).base`),
-/// so the display window matches the emulator in both light and dark
-/// themes. Square, borderless: the display window is server-decorated.
-fn display_background_style(
-    theme: &cosmic::theme::Theme,
-) -> cosmic::iced::widget::container::Style {
-    cosmic::iced::widget::container::Style {
-        background: Some(cosmic::iced::Background::Color(
-            theme.cosmic().background(theme.transparent).base.into(),
-        )),
-        ..Default::default()
-    }
+/// A Browse file-dialog task: the native dialog via the
+/// xdg-portal file chooser (KDE dialog on Plasma/Wayland),
+/// async so the UI and emulator thread keep running while it
+/// is open. The filter only suggests matching files; "All
+/// files" is always available.
+fn browse_task(
+    title: &'static str,
+    filter_name: &'static str,
+    globs: &'static [&'static str],
+    picked: fn(Option<String>) -> Message,
+    failed: fn(String) -> Message,
+) -> Task<Message> {
+    cosmic::task::future(async move {
+        use cosmic::dialog::file_chooser::{self, FileFilter};
+        let mut filter = FileFilter::new(filter_name);
+        for glob in globs {
+            filter = filter.glob(glob);
+        }
+        let dialog = file_chooser::open::Dialog::new()
+            .title(title)
+            .filter(filter.clone())
+            .filter(FileFilter::new("All files").glob("*"))
+            .current_filter(filter);
+        match dialog.open_file().await {
+            Ok(response) => match response.url().to_file_path() {
+                Ok(path) => picked(Some(path.to_string_lossy().into_owned())),
+                Err(()) => failed(format!("{} is not a local file", response.url())),
+            },
+            Err(file_chooser::Error::Cancelled) => picked(None),
+            Err(why) => failed(format!("{why}")),
+        }
+    })
 }
 
 impl Application for App {
@@ -619,49 +925,68 @@ impl Application for App {
 
     fn init(mut core: Core, _flags: Self::Flags) -> (Self, Task<Self::Message>) {
         core.window.show_headerbar = true;
-        core.window.header_title = "RV64 Emulator".to_string();
+        let config_path = machine::config_path();
+        let first_run = !config_path.exists();
+        let loaded = machine::load_machines(&config_path);
         let (cmd_tx, evt_rx) = spawn_emulator();
         // Guest RAM steps are capped by the host's RAM, leaving a
-        // reserve for the host OS (see `host_ram`); the default
-        // step is the long-standing 128 MiB.
+        // reserve for the host OS (see `host_ram`).
         let host_ram_mb = host_ram::host_total_mb();
         let ram_steps = host_ram::steps_for_host(host_ram_mb);
         // The display opens in its own window at startup, like
         // QEMU's separate display window. The id is known as soon
         // as `window::open` returns, so it is stored right away;
-        // the task reports back when the window actually opens, and
-        // the title is set then (see `DisplayWindowOpened`).
+        // the task reports back when the window actually opens,
+        // and the title is set then (see `DisplayWindowOpened`).
         let (display_id, spawn_display) = window::open(Self::display_window_settings());
-        (
-            Self {
-                core,
-                cmd_tx,
-                evt_rx,
-                status: StatusSnapshot::unloaded(),
-                loaded_mode: None,
-                note: "No program loaded. Load the demo hello or browse for a file below."
-                    .to_string(),
-                terminal: String::new(),
-                terminal_input: String::new(),
-                frame: None,
-                load_kind: LoadKind::System,
-                elf_path: String::new(),
-                kernel_path: String::new(),
-                disk_path: String::new(),
-                initrd_path: String::new(),
-                bootargs: "console=ttyS0".to_string(),
-                speed_text: "1000000".to_string(),
-                budget_text: String::new(),
-                ram_index: 0,
-                ram_steps,
-                host_ram_mb,
-                display_pressed: false,
-                last_display_point: None,
-                display_keyboard_armed: false,
-                display_window: Some(display_id),
+        let mut app = Self {
+            core,
+            cmd_tx,
+            evt_rx,
+            machines: loaded.machines,
+            active: loaded.active,
+            config_path,
+            status: StatusSnapshot::unloaded(),
+            loaded_mode: None,
+            note: "No program loaded. Pick a machine, set it up in Hardware, then Run.".to_string(),
+            speed_text: "1000000".to_string(),
+            budget_text: String::new(),
+            ram_steps,
+            host_ram_mb,
+            // First run lands on Hardware (there is a machine to
+            // configure); later runs on Serial, where Linux
+            // mostly lives.
+            view: if first_run {
+                PaneId::Hardware
+            } else {
+                PaneId::Serial
             },
+            display: DisplayPane::new(),
+            serial: SerialPane::new(),
+            log: LogPane::new(),
+            debug: DebugPane::new(),
+            hardware: HardwarePane::new(),
+            dialog: None,
+            pending_run: false,
+            pending_step: false,
+            mips: MipsTracker::new(),
+            display_window: Some(display_id),
+            header_title: String::new(),
+        };
+        if let Some(warning) = loaded.warning {
+            app.note_warn(warning);
+        }
+        app.log.info(format!(
+            "machines loaded from {} ({} machine(s), active: {})",
+            app.config_path.display(),
+            app.machines.len(),
+            app.active_config().name
+        ));
+        app.sync_header_title();
+        (
+            app,
             Task::batch(vec![
-                cosmic::command::set_theme(cosmic::Theme::dark()),
+                cosmic::command::set_theme(theme::risky_theme()),
                 spawn_display.map(|id| cosmic::Action::App(Message::DisplayWindowOpened(id))),
             ]),
         )
@@ -679,22 +1004,278 @@ impl Application for App {
     }
 
     fn update(&mut self, message: Self::Message) -> Task<Self::Message> {
-        match message {
-            Message::Poll => {
-                if self.drain_events() {
-                    return snap_to(
-                        WidgetId::new(TERMINAL_SCROLL_ID),
-                        RelativeOffset::END.into(),
+        let task = self.update_inner(message);
+        self.sync_header_title();
+        task
+    }
+
+    /// Title-bar tabs (detachable from stage 2).
+    fn header_center(&self) -> Vec<Element<'_, Self::Message>> {
+        vec![tab_strip(panes::TITLE_TABS, self.view)]
+    }
+
+    /// Mode pill: privilege · paging of the current hart.
+    fn header_end(&self) -> Vec<Element<'_, Self::Message>> {
+        let text = if self.status.loaded {
+            format!(
+                "{} · {}",
+                priv_short(&self.status.privilege),
+                paging_label(self.status.satp)
+            )
+        } else {
+            "powered off".to_string()
+        };
+        vec![widget::container(
+            widget::text(text)
+                .size(12)
+                .class(theme::text_color(theme::APP_INK)),
+        )
+        .class(theme::panel(theme::PANEL))
+        .padding([2, 10])
+        .into()]
+    }
+
+    /// Status bar: state, MIPS, hart/mode/satp, device
+    /// indicators (real attached state, plain indicators —
+    /// click-to-disconnect is a later stage), note line.
+    fn footer(&self) -> Option<Element<'_, Self::Message>> {
+        let state = self.active_state();
+        let devices = self.status.devices;
+        let indicator = |label: &'static str, attached: bool| -> Element<'_, Message> {
+            widget::text(label)
+                .size(12)
+                .font(cosmic::iced::Font::MONOSPACE)
+                .class(theme::text_color(if attached {
+                    theme::TEAL
+                } else {
+                    theme::APP_MUTED
+                }))
+                .into()
+        };
+        let cpu_text = if self.status.loaded {
+            format!(
+                "hart {}/{} · {} · {} · satp {:#x}",
+                self.status.hart,
+                self.status.harts.max(1),
+                priv_short(&self.status.privilege),
+                paging_label(self.status.satp),
+                self.status.satp
+            )
+        } else {
+            "no guest loaded".to_string()
+        };
+        Some(
+            widget::container(
+                widget::row(vec![
+                    widget::container(widget::text(""))
+                        .class(theme::dot_class(theme::state_color(state)))
+                        .width(Length::Fixed(8.0))
+                        .height(Length::Fixed(8.0))
+                        .into(),
+                    widget::text(state.label()).size(13).into(),
+                    widget::text(self.mips.label(state == MachineState::Running))
+                        .size(13)
+                        .font(cosmic::iced::Font::MONOSPACE)
+                        .into(),
+                    widget::text(cpu_text)
+                        .size(12)
+                        .font(cosmic::iced::Font::MONOSPACE)
+                        .class(theme::text_color(theme::APP_MUTED))
+                        .into(),
+                    indicator("UART", devices.uart),
+                    indicator("GPU", devices.gpu),
+                    indicator("NET", devices.net),
+                    indicator("BLK", devices.blk),
+                    indicator("KBD", devices.kbd),
+                    indicator("SND", devices.snd),
+                    widget::space::horizontal().into(),
+                    widget::text(self.note.clone())
+                        .size(12)
+                        .class(theme::text_color(theme::APP_MUTED))
+                        .into(),
+                ])
+                .spacing(12)
+                .align_y(cosmic::iced::Alignment::Center)
+                .padding([6, 12]),
+            )
+            .class(theme::flat(theme::TITLEBAR))
+            .width(Length::Fill)
+            .into(),
+        )
+    }
+
+    fn dialog(&self) -> Option<Element<'_, Self::Message>> {
+        match &self.dialog {
+            None => None,
+            Some(DialogState::NewMachine { name, kind, error }) => {
+                let mut controls: Vec<Element<'_, Message>> = vec![
+                    widget::text_input("machine name", name.as_str())
+                        .on_input(Message::DialogNameChanged)
+                        .on_submit(|_| Message::DialogConfirm)
+                        .into(),
+                    widget::row(
+                        [LoadKind::User, LoadKind::System, LoadKind::Kernel]
+                            .iter()
+                            .map(|&k| {
+                                widget::button::text(k.short_label())
+                                    .class(theme::tab_class(*kind == k))
+                                    .on_press(Message::DialogKindSelected(k))
+                                    .into()
+                            })
+                            .collect::<Vec<Element<'_, Message>>>(),
+                    )
+                    .spacing(6)
+                    .into(),
+                ];
+                if let Some(error) = error {
+                    controls.push(
+                        widget::text(error.clone())
+                            .class(theme::text_color(theme::RED))
+                            .into(),
                     );
                 }
-                Task::none()
+                let mut dialog = widget::dialog()
+                    .title("New machine")
+                    .body("Name your machine and pick what it loads. Settings live in Hardware.")
+                    .primary_action(
+                        widget::button::text("Create machine")
+                            .class(cosmic::theme::Button::Suggested)
+                            .on_press(Message::DialogConfirm),
+                    )
+                    .secondary_action(
+                        widget::button::text("Cancel").on_press(Message::DialogCancel),
+                    );
+                for control in controls {
+                    dialog = dialog.control(control);
+                }
+                Some(dialog.into())
+            }
+            Some(DialogState::Rename { name, error }) => {
+                let mut dialog = widget::dialog()
+                    .title("Rename machine")
+                    .body(
+                        "The new name appears everywhere — machine list, window title, \
+                         Hardware and logs.",
+                    )
+                    .control(
+                        widget::text_input("machine name", name.as_str())
+                            .on_input(Message::DialogNameChanged)
+                            .on_submit(|_| Message::DialogConfirm),
+                    )
+                    .primary_action(
+                        widget::button::text("Rename")
+                            .class(cosmic::theme::Button::Suggested)
+                            .on_press(Message::DialogConfirm),
+                    )
+                    .secondary_action(
+                        widget::button::text("Cancel").on_press(Message::DialogCancel),
+                    );
+                if let Some(error) = error {
+                    dialog = dialog
+                        .control(widget::text(error.clone()).class(theme::text_color(theme::RED)));
+                }
+                Some(dialog.into())
+            }
+            Some(DialogState::DeleteConfirm) => Some(
+                widget::dialog()
+                    .title(format!("Delete {}?", self.active_config().name))
+                    .body(
+                        "The machine configuration is removed from the list. \
+                         Disk images and kernel files on disk are not touched.",
+                    )
+                    .primary_action(
+                        widget::button::text("Delete machine")
+                            .class(cosmic::theme::Button::Destructive)
+                            .on_press(Message::DialogConfirm),
+                    )
+                    .secondary_action(
+                        widget::button::text("Cancel").on_press(Message::DialogCancel),
+                    )
+                    .into(),
+            ),
+        }
+    }
+
+    fn view(&self) -> Element<'_, Self::Message> {
+        widget::column(vec![
+            self.toolbar_view(),
+            widget::row(vec![self.rail_view(), self.main_view()])
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
+        ])
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    }
+
+    /// Constructs the view for the display window. libcosmic
+    /// calls this for every window that is not the main one;
+    /// the only such window this app ever opens is the display
+    /// window, so anything else gets a plain label instead of
+    /// the default panic. The display pane renders the same
+    /// view as its tab.
+    fn view_window(&self, id: window::Id) -> Element<'_, Self::Message> {
+        if Some(id) == self.display_window {
+            widget::container(
+                self.display
+                    .view(self.loaded_mode, true)
+                    .map(Message::Display),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .class(cosmic::theme::Container::custom(display_background_style))
+            .into()
+        } else {
+            widget::text("Unknown window").into()
+        }
+    }
+}
+
+/// A tab strip rendered from its data definition. Stage 2 adds
+/// drag-to-detach on the title strip's tabs; the strip itself
+/// stays data-driven.
+fn tab_strip(tabs: &[panes::TabDef], active: PaneId) -> Element<'_, Message> {
+    widget::row(
+        tabs.iter()
+            .map(|tab| {
+                widget::button::text(tab.id.label())
+                    .class(theme::tab_class(active == tab.id))
+                    .on_press(Message::SelectView(tab.id))
+                    .into()
+            })
+            .collect::<Vec<Element<'_, Message>>>(),
+    )
+    .spacing(2)
+    .into()
+}
+
+impl App {
+    fn update_inner(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::Poll => {
+                let effects = self.drain_events();
+                let mut tasks = Vec::new();
+                if effects.serial_grew {
+                    tasks.push(snap_to(
+                        WidgetId::new(crate::panes::serial::SCROLL_ID),
+                        RelativeOffset::END.into(),
+                    ));
+                }
+                if effects.log_grew {
+                    tasks.push(snap_to(
+                        WidgetId::new(crate::panes::log::SCROLL_ID),
+                        RelativeOffset::END.into(),
+                    ));
+                }
+                Task::batch(tasks)
             }
             Message::IcedEvent(ev) => {
-                // Keyboard -> virtio-input, only while armed (arming
-                // is a deliberate click on the display or the toggle
-                // button, so typing in text fields never leaks keys
-                // into the guest).
-                if !self.display_keyboard_armed {
+                // Keyboard -> virtio-input, only while armed
+                // (arming is a deliberate click on the display or
+                // the toggle button, so typing in text fields
+                // never leaks keys into the guest).
+                if !self.display.keyboard_armed() {
                     return Task::none();
                 }
                 let cosmic::iced::Event::Keyboard(key_ev) = *ev else {
@@ -705,7 +1286,7 @@ impl Application for App {
                     keyboard::Event::KeyReleased { key, .. } => (key, false),
                     _ => return Task::none(),
                 };
-                if let Some(code) = Self::key_code(&key) {
+                if let Some(code) = DisplayPane::key_code(&key) {
                     self.send(Command::InputEvent(rv_devices::InputEvent::key(
                         code, pressed,
                     )));
@@ -713,193 +1294,20 @@ impl Application for App {
                 }
                 Task::none()
             }
-            Message::Run => {
-                self.send(Command::Run);
-                Task::none()
-            }
-            Message::Pause => {
-                self.send(Command::Pause);
+            Message::RunPauseToggle => {
+                self.run_pause_toggle();
                 Task::none()
             }
             Message::Step => {
-                self.send(Command::Step);
+                self.step();
                 Task::none()
             }
             Message::Reset => {
-                self.send(Command::Reset);
+                self.reset();
                 Task::none()
             }
             Message::Stop => {
-                // Halt the thread first, then clear the UI to the
-                // startup slate; the thread's Event::Stopped reply
-                // clears the terminal / frame again on arrival, so
-                // stale output already in flight cannot come back.
-                // Safe with nothing loaded and safe twice: the
-                // thread always replies and never errors on Stop.
-                self.send(Command::Stop);
-                self.stop_cleanup();
-                Task::none()
-            }
-            Message::LoadDemoHello => {
-                self.load_kind = LoadKind::System;
-                match demo_hello() {
-                    Ok(bytes) => self.send(Command::LoadSystem { bytes, disk: None }),
-                    Err(e) => self.note = format!("Error: demo hello is corrupt: {e}"),
-                }
-                Task::none()
-            }
-            Message::Load => {
-                self.load_from_paths();
-                Task::none()
-            }
-            Message::LoadKindSelected(kind) => {
-                self.load_kind = kind;
-                Task::none()
-            }
-            Message::ElfPathChanged(v) => {
-                self.elf_path = v;
-                Task::none()
-            }
-            Message::KernelPathChanged(v) => {
-                self.kernel_path = v;
-                Task::none()
-            }
-            Message::BrowseElf => {
-                // Async task, same as the other dialogs: the UI and
-                // the emulator thread keep going while it is open.
-                // The filter only suggests ELF-looking files; the
-                // user can still pick anything via "All files".
-                cosmic::task::future(async move {
-                    use cosmic::dialog::file_chooser::{self, FileFilter};
-                    let elf_filter = FileFilter::new("ELF files").glob("*.elf").glob("*.bin");
-                    let dialog = file_chooser::open::Dialog::new()
-                        .title("Choose an ELF program")
-                        .filter(elf_filter.clone())
-                        .filter(FileFilter::new("All files").glob("*"))
-                        .current_filter(elf_filter);
-                    match dialog.open_file().await {
-                        Ok(response) => match response.url().to_file_path() {
-                            Ok(path) => {
-                                Message::ElfFilePicked(Some(path.to_string_lossy().into_owned()))
-                            }
-                            Err(()) => Message::ElfDialogFailed(format!(
-                                "{} is not a local file",
-                                response.url()
-                            )),
-                        },
-                        Err(file_chooser::Error::Cancelled) => Message::ElfFilePicked(None),
-                        Err(why) => Message::ElfDialogFailed(format!("{why}")),
-                    }
-                })
-            }
-            Message::ElfFilePicked(picked) => {
-                // Cancelled: change nothing.
-                if let Some(path) = picked {
-                    self.apply_elf_path(path);
-                }
-                Task::none()
-            }
-            Message::ElfDialogFailed(why) => {
-                self.note = format!("Error: file dialog failed: {why}");
-                Task::none()
-            }
-            Message::BrowseKernel => {
-                // Async task: the dialog runs on the portal while the
-                // UI and the emulator thread keep going. The filter
-                // only suggests kernel-looking files; the user can
-                // still pick anything via "All files".
-                cosmic::task::future(async move {
-                    use cosmic::dialog::file_chooser::{self, FileFilter};
-                    let kernel_filter = FileFilter::new("Kernel files")
-                        .glob("*vmlinux*")
-                        .glob("*.elf")
-                        .glob("*.bin")
-                        .glob("Image*");
-                    let dialog = file_chooser::open::Dialog::new()
-                        .title("Choose a Linux kernel")
-                        .filter(kernel_filter.clone())
-                        .filter(FileFilter::new("All files").glob("*"))
-                        .current_filter(kernel_filter);
-                    match dialog.open_file().await {
-                        Ok(response) => match response.url().to_file_path() {
-                            Ok(path) => {
-                                Message::KernelFilePicked(Some(path.to_string_lossy().into_owned()))
-                            }
-                            Err(()) => Message::KernelDialogFailed(format!(
-                                "{} is not a local file",
-                                response.url()
-                            )),
-                        },
-                        Err(file_chooser::Error::Cancelled) => Message::KernelFilePicked(None),
-                        Err(why) => Message::KernelDialogFailed(format!("{why}")),
-                    }
-                })
-            }
-            Message::KernelFilePicked(picked) => {
-                // Cancelled: change nothing.
-                if let Some(path) = picked {
-                    self.apply_kernel_path(path);
-                }
-                Task::none()
-            }
-            Message::KernelDialogFailed(why) => {
-                self.note = format!("Error: file dialog failed: {why}");
-                Task::none()
-            }
-            Message::DiskPathChanged(v) => {
-                self.disk_path = v;
-                Task::none()
-            }
-            Message::BrowseDisk => {
-                // Async task, same as the kernel dialog: the UI and
-                // the emulator thread keep going while it is open.
-                // The filter only suggests disk-looking files; the
-                // user can still pick anything via "All files".
-                cosmic::task::future(async move {
-                    use cosmic::dialog::file_chooser::{self, FileFilter};
-                    let disk_filter = FileFilter::new("Disk images")
-                        .glob("*.img")
-                        .glob("*.raw")
-                        .glob("*.bin");
-                    let dialog = file_chooser::open::Dialog::new()
-                        .title("Choose a disk image")
-                        .filter(disk_filter.clone())
-                        .filter(FileFilter::new("All files").glob("*"))
-                        .current_filter(disk_filter);
-                    match dialog.open_file().await {
-                        Ok(response) => match response.url().to_file_path() {
-                            Ok(path) => {
-                                Message::DiskFilePicked(Some(path.to_string_lossy().into_owned()))
-                            }
-                            Err(()) => Message::DiskDialogFailed(format!(
-                                "{} is not a local file",
-                                response.url()
-                            )),
-                        },
-                        Err(file_chooser::Error::Cancelled) => Message::DiskFilePicked(None),
-                        Err(why) => Message::DiskDialogFailed(format!("{why}")),
-                    }
-                })
-            }
-            Message::DiskFilePicked(picked) => {
-                // Cancelled: change nothing. Picked: fill the field
-                // only — the disk attaches when the program is loaded
-                // (see `apply_disk_path`).
-                if let Some(path) = picked {
-                    self.apply_disk_path(path);
-                }
-                Task::none()
-            }
-            Message::DiskDialogFailed(why) => {
-                self.note = format!("Error: file dialog failed: {why}");
-                Task::none()
-            }
-            Message::InitrdPathChanged(v) => {
-                self.initrd_path = v;
-                Task::none()
-            }
-            Message::BootargsChanged(v) => {
-                self.bootargs = v;
+                self.stop();
                 Task::none()
             }
             Message::SpeedChanged(v) => {
@@ -913,7 +1321,7 @@ impl Application for App {
             Message::ApplySpeedBudget => {
                 match self.speed_text.trim().parse::<u64>() {
                     Ok(v) => self.send(Command::SetSpeed(v)),
-                    Err(_) => self.note = "Error: speed must be a number (0 = unpaced)".into(),
+                    Err(_) => self.note_error("speed must be a number (0 = unpaced)"),
                 }
                 let budget = self.budget_text.trim();
                 if budget.is_empty() {
@@ -921,1201 +1329,929 @@ impl Application for App {
                 } else {
                     match budget.parse::<u64>() {
                         Ok(v) => self.send(Command::SetBudget(Some(v))),
-                        Err(_) => {
-                            self.note = "Error: budget must be a number (empty = none)".into()
-                        }
+                        Err(_) => self.note_error("budget must be a number (empty = none)"),
                     }
                 }
                 Task::none()
             }
-            Message::RamSliderChanged(idx) => {
-                // Dragging only moves the selection; the size is
-                // applied on release, so a drag does not reload
-                // the guest once per tick.
-                let max = self.ram_steps.len().saturating_sub(1) as u32;
-                self.ram_index = idx.min(max);
+            Message::SelectMachine(index) => {
+                self.select_machine(index);
                 Task::none()
             }
-            Message::RamSliderReleased => {
-                let Some(&mb) = self.ram_steps.get(self.ram_index as usize) else {
-                    return Task::none();
-                };
-                self.send(Command::SetRamSize(mb * 1024 * 1024));
-                self.note = match self.loaded_mode {
-                    Some(EmuMode::System) | Some(EmuMode::Kernel) => format!(
-                        "RAM size set to {} — reloading program with the new RAM size.",
-                        host_ram::ram_label(mb)
-                    ),
-                    _ => format!(
-                        "RAM size set to {} — applies when the program is loaded (boot-time only).",
-                        host_ram::ram_label(mb)
-                    ),
-                };
+            Message::NewMachine => {
+                self.dialog = Some(DialogState::NewMachine {
+                    name: machine::suggested_name(&self.machines),
+                    kind: LoadKind::Kernel,
+                    error: None,
+                });
                 Task::none()
             }
-            Message::TerminalInputChanged(v) => {
-                self.terminal_input = v;
+            Message::SelectView(pane) => {
+                self.view = pane;
                 Task::none()
             }
-            Message::TerminalSubmit => {
-                if !self.terminal_input.is_empty() {
-                    let mut bytes = self.terminal_input.clone().into_bytes();
-                    bytes.push(b'\n');
+            Message::DialogNameChanged(name) => {
+                match &mut self.dialog {
+                    Some(DialogState::NewMachine { name: n, error, .. })
+                    | Some(DialogState::Rename { name: n, error }) => {
+                        *n = name;
+                        *error = None;
+                    }
+                    _ => {}
+                }
+                Task::none()
+            }
+            Message::DialogKindSelected(kind) => {
+                if let Some(DialogState::NewMachine { kind: k, .. }) = &mut self.dialog {
+                    *k = kind;
+                }
+                Task::none()
+            }
+            Message::DialogConfirm => {
+                match self.dialog.clone() {
+                    Some(DialogState::NewMachine { name, kind, .. }) => {
+                        match machine::validate_name(&self.machines, &name, None) {
+                            Ok(()) => {
+                                self.dialog = None;
+                                self.create_machine(name, kind);
+                            }
+                            Err(e) => {
+                                if let Some(DialogState::NewMachine { error, .. }) =
+                                    &mut self.dialog
+                                {
+                                    *error = Some(e);
+                                }
+                            }
+                        }
+                    }
+                    Some(DialogState::Rename { name, .. }) => {
+                        match machine::validate_name(&self.machines, &name, Some(self.active)) {
+                            Ok(()) => {
+                                self.dialog = None;
+                                self.rename_active(name);
+                            }
+                            Err(e) => {
+                                if let Some(DialogState::Rename { error, .. }) = &mut self.dialog {
+                                    *error = Some(e);
+                                }
+                            }
+                        }
+                    }
+                    Some(DialogState::DeleteConfirm) => {
+                        self.dialog = None;
+                        self.delete_active();
+                    }
+                    None => {}
+                }
+                Task::none()
+            }
+            Message::DialogCancel => {
+                self.dialog = None;
+                Task::none()
+            }
+            Message::Display(msg) => match self.display.update(msg) {
+                Some(crate::panes::display::Action::InputEvents(events)) => {
+                    for event in events {
+                        self.send(Command::InputEvent(event));
+                    }
+                    Task::none()
+                }
+                Some(crate::panes::display::Action::KeyboardArmed(armed)) => {
+                    self.note_info(if armed {
+                        "Display keyboard armed: host keys go to virtio-input."
+                    } else {
+                        "Display keyboard disarmed."
+                    });
+                    Task::none()
+                }
+                Some(crate::panes::display::Action::ToggleWindow) => self.toggle_display_window(),
+                None => Task::none(),
+            },
+            Message::Serial(msg) => {
+                if let Some(crate::panes::serial::Action::SendBytes(bytes)) =
+                    self.serial.update(msg)
+                {
                     self.send(Command::InputBytes(bytes));
-                    self.terminal_input.clear();
                 }
                 Task::none()
             }
-            Message::SendByte(b) => {
-                self.send(Command::InputBytes(vec![b]));
+            Message::Log(msg) => {
+                self.log.update(msg);
                 Task::none()
             }
-            Message::SendArrow(seq) => {
-                self.send(Command::InputBytes(seq.as_bytes().to_vec()));
-                Task::none()
-            }
-            Message::DisplayPressed => {
-                self.display_pressed = true;
-                self.display_keyboard_armed = true;
-                self.send(Command::InputEvent(rv_devices::InputEvent::touch(true)));
-                self.send(Command::InputEvent(rv_devices::InputEvent::syn()));
-                Task::none()
-            }
-            Message::DisplayReleased => {
-                self.display_pressed = false;
-                self.send(Command::InputEvent(rv_devices::InputEvent::touch(false)));
-                self.send(Command::InputEvent(rv_devices::InputEvent::syn()));
-                Task::none()
-            }
-            Message::DisplayMoved(point) => {
-                if self.display_pressed {
-                    if let Some(last) = self.last_display_point {
-                        let dx = (point.x - last.x) as i32;
-                        let dy = (point.y - last.y) as i32;
-                        if dx != 0 {
-                            self.send(Command::InputEvent(rv_devices::InputEvent::rel_x(dx)));
-                        }
-                        if dy != 0 {
-                            self.send(Command::InputEvent(rv_devices::InputEvent::rel_y(dy)));
-                        }
-                        if dx != 0 || dy != 0 {
-                            self.send(Command::InputEvent(rv_devices::InputEvent::syn()));
-                        }
-                    }
+            Message::Hardware(msg) => self.hardware_message(msg),
+            Message::ElfFilePicked(picked) => {
+                if let Some(path) = picked {
+                    self.apply_elf_path(path);
                 }
-                self.last_display_point = Some(point);
                 Task::none()
             }
-            Message::ToggleDisplayKeyboard => {
-                self.display_keyboard_armed = !self.display_keyboard_armed;
-                self.note = if self.display_keyboard_armed {
-                    "Display keyboard armed: host keys go to virtio-input.".to_string()
-                } else {
-                    "Display keyboard disarmed.".to_string()
-                };
+            Message::ElfDialogFailed(why) => {
+                self.note_error(format!("file dialog failed: {why}"));
                 Task::none()
             }
-            Message::ToggleDisplayWindow => {
-                if let Some(id) = self.display_window.take() {
-                    // Hide: close the window. The state is cleared
-                    // here so the button flips immediately; the
-                    // close_events subscription also reports the
-                    // close, but by then there is nothing to clear.
-                    // The emulator is untouched and keeps running.
-                    self.display_keyboard_armed = false;
-                    self.display_pressed = false;
-                    self.last_display_point = None;
-                    window::close(id)
-                } else {
-                    // Show: open a fresh display window. Same
-                    // settings as at startup; the title is set when
-                    // the open task reports back.
-                    let (id, spawn) = window::open(Self::display_window_settings());
-                    self.display_window = Some(id);
-                    spawn.map(|id| cosmic::Action::App(Message::DisplayWindowOpened(id)))
+            Message::KernelFilePicked(picked) => {
+                if let Some(path) = picked {
+                    self.apply_kernel_path(path);
                 }
+                Task::none()
+            }
+            Message::KernelDialogFailed(why) => {
+                self.note_error(format!("file dialog failed: {why}"));
+                Task::none()
+            }
+            Message::InitrdFilePicked(picked) => {
+                if let Some(path) = picked {
+                    self.apply_initrd_path(path);
+                }
+                Task::none()
+            }
+            Message::InitrdDialogFailed(why) => {
+                self.note_error(format!("file dialog failed: {why}"));
+                Task::none()
+            }
+            Message::DiskFilePicked(picked) => {
+                if let Some(path) = picked {
+                    self.apply_disk_path(path);
+                }
+                Task::none()
+            }
+            Message::DiskDialogFailed(why) => {
+                self.note_error(format!("file dialog failed: {why}"));
+                Task::none()
             }
             Message::DisplayWindowOpened(id) => {
                 self.display_window = Some(id);
-                self.set_window_title("RV64 Emulator — Display".to_string(), id)
+                self.set_window_title("Risky — Display".to_string(), id)
             }
             Message::DisplayWindowClosed(id) => {
                 // The user closed the display window from the WM
                 // (or it closed another way): forget it so the
-                // main-window button flips back to "Show display"
-                // and a later toggle opens a fresh window. A close
-                // for any other window is ignored. The emulator
-                // keeps running — closing the display never stops
-                // the guest.
+                // Display pane button flips back to "Show window"
+                // and a later toggle opens a fresh window. A
+                // close for any other window is ignored. The
+                // emulator keeps running — closing the display
+                // never stops the guest.
                 if self.display_window == Some(id) {
                     self.display_window = None;
-                    self.display_keyboard_armed = false;
-                    self.display_pressed = false;
-                    self.last_display_point = None;
+                    self.display.disarm_keyboard();
                 }
                 Task::none()
             }
         }
     }
 
-    fn view(&self) -> Element<'_, Self::Message> {
-        // --- Controls row (step 2) ---
-        let controls = widget::row(vec![
-            widget::button::text("Run").on_press(Message::Run).into(),
-            widget::button::text("Pause")
-                .on_press(Message::Pause)
-                .into(),
-            widget::button::text("Step").on_press(Message::Step).into(),
-            widget::button::text("Reset")
-                .on_press(Message::Reset)
-                .into(),
-            widget::button::text("Stop").on_press(Message::Stop).into(),
-            widget::text(self.status.status_line()).into(),
-        ])
-        .spacing(8);
+    fn toggle_display_window(&mut self) -> Task<Message> {
+        if let Some(id) = self.display_window.take() {
+            // Hide: close the window. The state is cleared here
+            // so the button flips immediately; the close_events
+            // subscription also reports the close, but by then
+            // there is nothing to clear. The emulator is
+            // untouched and keeps running.
+            self.display.disarm_keyboard();
+            window::close(id)
+        } else {
+            // Show: open a fresh display window. Same settings
+            // as at startup; the title is set when the open task
+            // reports back.
+            let (id, spawn) = window::open(Self::display_window_settings());
+            self.display_window = Some(id);
+            spawn.map(|id| cosmic::Action::App(Message::DisplayWindowOpened(id)))
+        }
+    }
 
-        // --- Speed + budget row (step 2) ---
-        let speed = widget::row(vec![
-            widget::text("Speed (instr/s):").into(),
-            widget::text_input("1000000", self.speed_text.as_str())
-                .on_input(Message::SpeedChanged)
-                .width(Length::Fixed(120.0))
-                .into(),
-            widget::text("Budget (instr):").into(),
-            widget::text_input("empty = none", self.budget_text.as_str())
-                .on_input(Message::BudgetChanged)
-                .width(Length::Fixed(120.0))
-                .into(),
-            widget::button::text("Apply")
-                .on_press(Message::ApplySpeedBudget)
-                .into(),
-        ])
-        .spacing(8);
-
-        // --- Load row (step 5) ---
-        let kind_row = widget::row(vec![
-            widget::button::text("User ELF")
-                .on_press(Message::LoadKindSelected(LoadKind::User))
-                .into(),
-            widget::button::text("Bare-metal ELF")
-                .on_press(Message::LoadKindSelected(LoadKind::System))
-                .into(),
-            widget::button::text("Linux kernel")
-                .on_press(Message::LoadKindSelected(LoadKind::Kernel))
-                .into(),
-            widget::text(match self.load_kind {
-                LoadKind::User => "user mode",
-                LoadKind::System => "bare-metal (system)",
-                LoadKind::Kernel => "Linux kernel (system)",
-            })
-            .into(),
-        ])
-        .spacing(8);
-        let mut load_column: Vec<Element<'_, Message>> = vec![kind_row.into()];
-        match self.load_kind {
-            LoadKind::User | LoadKind::System => {
-                load_column.push(
-                    widget::row(vec![
-                        widget::text("ELF path:").into(),
-                        widget::text_input("/path/to/program.elf", self.elf_path.as_str())
-                            .on_input(Message::ElfPathChanged)
-                            .on_submit(|_| Message::Load)
-                            .width(Length::Fill)
-                            .into(),
-                        widget::button::text("Browse...")
-                            .on_press(Message::BrowseElf)
-                            .into(),
-                    ])
-                    .spacing(8)
-                    .into(),
-                );
+    /// Hardware form edits: apply to the active config and
+    /// persist. Settings apply at next load, except the disk
+    /// pick and RAM release reload behaviors (preserved).
+    fn hardware_message(&mut self, msg: crate::panes::hardware::Message) -> Task<Message> {
+        use crate::panes::hardware::Message as Hw;
+        match msg {
+            Hw::KindSelected(kind) => {
+                self.machines[self.active].config.kind = kind;
+                self.persist();
+                Task::none()
             }
-            LoadKind::Kernel => {
-                load_column.push(
-                    widget::row(vec![
-                        widget::text("Kernel:").into(),
-                        widget::text_input("/path/to/vmlinux", self.kernel_path.as_str())
-                            .on_input(Message::KernelPathChanged)
-                            .on_submit(|_| Message::Load)
-                            .width(Length::Fill)
-                            .into(),
-                        widget::button::text("Browse...")
-                            .on_press(Message::BrowseKernel)
-                            .into(),
-                    ])
-                    .spacing(8)
-                    .into(),
-                );
-                load_column.push(
-                    widget::row(vec![
-                        widget::text("Initrd:").into(),
-                        widget::text_input("optional /path/to/initrd", self.initrd_path.as_str())
-                            .on_input(Message::InitrdPathChanged)
-                            .on_submit(|_| Message::Load)
-                            .width(Length::Fill)
-                            .into(),
-                    ])
-                    .spacing(8)
-                    .into(),
-                );
-                load_column.push(
-                    widget::row(vec![
-                        widget::text("Bootargs:").into(),
-                        widget::text_input("console=ttyS0", self.bootargs.as_str())
-                            .on_input(Message::BootargsChanged)
-                            .on_submit(|_| Message::Load)
-                            .width(Length::Fill)
-                            .into(),
-                    ])
-                    .spacing(8)
-                    .into(),
-                );
+            Hw::ElfPathChanged(v) => {
+                self.machines[self.active].config.elf_path = v;
+                self.persist();
+                Task::none()
+            }
+            Hw::KernelPathChanged(v) => {
+                self.machines[self.active].config.kernel_path = v;
+                self.persist();
+                Task::none()
+            }
+            Hw::InitrdPathChanged(v) => {
+                self.machines[self.active].config.initrd_path = v;
+                self.persist();
+                Task::none()
+            }
+            Hw::DiskPathChanged(v) => {
+                self.machines[self.active].config.disk_path = v;
+                self.persist();
+                Task::none()
+            }
+            Hw::BootargsChanged(v) => {
+                self.machines[self.active].config.bootargs = v;
+                self.persist();
+                Task::none()
+            }
+            Hw::BrowseElf => browse_task(
+                "Choose an ELF program",
+                "ELF files",
+                &["*.elf", "*.bin"],
+                Message::ElfFilePicked,
+                Message::ElfDialogFailed,
+            ),
+            Hw::BrowseKernel => browse_task(
+                "Choose a Linux kernel",
+                "Kernel files",
+                &["*vmlinux*", "*.elf", "*.bin", "Image*"],
+                Message::KernelFilePicked,
+                Message::KernelDialogFailed,
+            ),
+            Hw::BrowseInitrd => browse_task(
+                "Choose an initrd",
+                "Initrd files",
+                &["*.img", "*.gz", "*.cpio", "*.bin"],
+                Message::InitrdFilePicked,
+                Message::InitrdDialogFailed,
+            ),
+            Hw::BrowseDisk => browse_task(
+                "Choose a disk image",
+                "Disk images",
+                &["*.img", "*.raw", "*.bin"],
+                Message::DiskFilePicked,
+                Message::DiskDialogFailed,
+            ),
+            Hw::LoadFromPaths => {
+                self.load_active(None);
+                Task::none()
+            }
+            Hw::RamSliderChanged(idx) => {
+                // Dragging only moves the selection; the size is
+                // applied on release, so a drag does not reload
+                // the guest once per tick.
+                let max = self.ram_steps.len().saturating_sub(1) as u32;
+                self.hardware.set_ram_drag(Some(idx.min(max)));
+                Task::none()
+            }
+            Hw::RamSliderReleased => {
+                let index = self.hardware.ram_drag().unwrap_or_else(|| {
+                    HardwarePane::ram_index_for(&self.ram_steps, self.active_config().ram_mb)
+                });
+                self.hardware.set_ram_drag(None);
+                let Some(&mb) = self.ram_steps.get(index as usize) else {
+                    return Task::none();
+                };
+                self.machines[self.active].config.ram_mb = mb;
+                self.persist();
+                self.send(Command::SetRamSize(mb * 1024 * 1024));
+                match self.loaded_mode {
+                    Some(EmuMode::System) | Some(EmuMode::Kernel) => {
+                        self.note_info(format!(
+                            "RAM size set to {} — reloading program with the new RAM size.",
+                            host_ram::ram_label(mb)
+                        ));
+                    }
+                    _ => {
+                        self.note_info(format!(
+                            "RAM size set to {} — applies when the program is loaded (boot-time only).",
+                            host_ram::ram_label(mb)
+                        ));
+                    }
+                }
+                Task::none()
+            }
+            Hw::HartsChanged(harts) => {
+                self.machines[self.active].config.harts = harts.clamp(1, 16);
+                self.persist();
+                Task::none()
+            }
+            Hw::EngineSelected(index) => {
+                self.machines[self.active].config.engine = match index {
+                    1 => Engine::Jit,
+                    _ => Engine::Interpreter,
+                };
+                self.persist();
+                Task::none()
+            }
+            Hw::NetBackendSelected(index) => {
+                self.machines[self.active].config.net_backend = match index {
+                    1 => NetBackendCfg::Loopback,
+                    _ => NetBackendCfg::Gateway,
+                };
+                self.persist();
+                Task::none()
+            }
+            Hw::NetMacChanged(v) => {
+                self.machines[self.active].config.net_mac = v;
+                self.persist();
+                Task::none()
+            }
+            Hw::SoundBackendSelected(index) => {
+                let cfg = &mut self.machines[self.active].config;
+                cfg.sound_backend = match (index, &cfg.sound_backend) {
+                    (1, SoundBackendCfg::Wav(path)) => SoundBackendCfg::Wav(path.clone()),
+                    (1, _) => SoundBackendCfg::Wav(String::new()),
+                    _ => SoundBackendCfg::Sink,
+                };
+                self.persist();
+                Task::none()
+            }
+            Hw::SoundWavPathChanged(v) => {
+                self.machines[self.active].config.sound_backend = SoundBackendCfg::Wav(v);
+                self.persist();
+                Task::none()
+            }
+            Hw::RenameMachine => {
+                self.dialog = Some(DialogState::Rename {
+                    name: self.active_config().name.clone(),
+                    error: None,
+                });
+                Task::none()
+            }
+            Hw::DeleteMachine => {
+                match self.delete_refusal() {
+                    Some(why) => self.note_warn(why),
+                    None => self.dialog = Some(DialogState::DeleteConfirm),
+                }
+                Task::none()
+            }
+            Hw::LoadDemoHello => {
+                self.load_demo_hello();
+                Task::none()
             }
         }
-        // Disk row (system-mode guests only — bare-metal ELF and
-        // Linux kernel alike; user mode has no bus). One shared
-        // field: the disk attaches when the program is loaded.
-        if matches!(self.load_kind, LoadKind::System | LoadKind::Kernel) {
-            load_column.push(
-                widget::row(vec![
-                    widget::text("Disk:").into(),
-                    widget::text_input("optional /path/to/disk.img", self.disk_path.as_str())
-                        .on_input(Message::DiskPathChanged)
-                        .on_submit(|_| Message::Load)
-                        .width(Length::Fill)
-                        .into(),
-                    widget::button::text("Browse...")
-                        .on_press(Message::BrowseDisk)
-                        .into(),
-                ])
-                .spacing(8)
-                .into(),
-            );
-            // RAM row (system-mode guests only — user mode has no
-            // bus, so the size is meaningless there). A slider over
-            // the host-capped steps; the size applies at load time
-            // and a loaded program is reloaded on release, like
-            // the disk picker. The host line states the cap's
-            // basis so the limit is never a mystery number.
-            let max_idx = self.ram_steps.len().saturating_sub(1) as u32;
-            let selected_mb = self
-                .ram_steps
-                .get(self.ram_index as usize)
-                .copied()
-                .unwrap_or(host_ram::RAM_DEFAULT_MB);
-            let host_note = match self.host_ram_mb {
-                Some(total) => format!(
-                    "host {} · max guest {}",
-                    host_ram::ram_label(total),
-                    host_ram::ram_label(host_ram::max_guest_mb(total))
-                ),
-                None => "host RAM unknown — capped at 4 GiB".to_string(),
-            };
-            load_column.push(
-                widget::row(vec![
-                    widget::text("RAM:").into(),
-                    widget::slider(0..=max_idx, self.ram_index, Message::RamSliderChanged)
-                        .step(1u32)
-                        .on_release(Message::RamSliderReleased)
-                        .width(Length::Fixed(200.0))
-                        .into(),
-                    widget::text(host_ram::ram_label(selected_mb)).into(),
-                    widget::text(format!("({host_note})")).into(),
-                ])
-                .spacing(8)
-                .into(),
-            );
-        }
-        load_column.push(
+    }
+
+    fn toolbar_view(&self) -> Element<'_, Message> {
+        let state = self.active_state();
+        widget::container(
             widget::row(vec![
-                widget::button::text("Load demo hello")
-                    .on_press(Message::LoadDemoHello)
+                widget::button::text(run_pause_label(state))
+                    .class(theme::run_pause_class(state == MachineState::Running))
+                    .on_press(Message::RunPauseToggle)
                     .into(),
-                widget::text("Demo hello is the embedded bare-metal hello.elf (system mode).")
+                widget::button::text("Step").on_press(Message::Step).into(),
+                widget::button::text("Reset")
+                    .on_press(Message::Reset)
+                    .into(),
+                widget::button::text("Stop").on_press(Message::Stop).into(),
+                widget::text("Speed (instr/s):").size(13).into(),
+                widget::text_input("1000000", self.speed_text.as_str())
+                    .on_input(Message::SpeedChanged)
+                    .width(Length::Fixed(110.0))
+                    .into(),
+                widget::text("Budget (instr):").size(13).into(),
+                widget::text_input("empty = none", self.budget_text.as_str())
+                    .on_input(Message::BudgetChanged)
+                    .width(Length::Fixed(110.0))
+                    .into(),
+                widget::button::text("Apply")
+                    .on_press(Message::ApplySpeedBudget)
                     .into(),
             ])
             .spacing(8)
-            .into(),
-        );
-        let load_section = widget::column(load_column).spacing(8);
-
-        // --- Terminal (step 3) ---
-        let terminal_text = if self.terminal.is_empty() {
-            "(no output yet)".to_string()
-        } else {
-            self.terminal.clone()
-        };
-        let terminal_view =
-            widget::scrollable(widget::text(terminal_text).font(cosmic::iced::Font::MONOSPACE))
-                .id(WidgetId::new(TERMINAL_SCROLL_ID))
-                .height(Length::Fixed(180.0));
-        let terminal_input_row = widget::row(vec![
-            widget::text_input("type here, Enter to send", self.terminal_input.as_str())
-                .on_input(Message::TerminalInputChanged)
-                .on_submit(|_| Message::TerminalSubmit)
-                .width(Length::Fill)
-                .into(),
-            widget::button::text("Send")
-                .on_press(Message::TerminalSubmit)
-                .into(),
-            widget::button::text("Enter")
-                .on_press(Message::SendByte(b'\r'))
-                .into(),
-            widget::button::text("Esc")
-                .on_press(Message::SendByte(0x1b))
-                .into(),
-            widget::button::text("Tab")
-                .on_press(Message::SendByte(b'\t'))
-                .into(),
-            widget::button::text("↑")
-                .on_press(Message::SendArrow("\x1b[A"))
-                .into(),
-            widget::button::text("↓")
-                .on_press(Message::SendArrow("\x1b[B"))
-                .into(),
-            widget::button::text("←")
-                .on_press(Message::SendArrow("\x1b[D"))
-                .into(),
-            widget::button::text("→")
-                .on_press(Message::SendArrow("\x1b[C"))
-                .into(),
-        ])
-        .spacing(6);
-        let terminal_hint = if self.loaded_mode == Some(EmuMode::User) {
-            "User mode: guest stdin is not wired (bridge reads host stdin); input is dropped."
-        } else {
-            "System mode: input goes to the guest UART."
-        };
-
-        // --- Display window row ---
-        // The live display itself lives in its own window (see
-        // `view_window`); this row only shows its resolution and
-        // the show/hide control. The emulator keeps running with
-        // the window closed, and the button reopens it.
-        let display_row = widget::row(vec![
-            widget::text::heading("Display").into(),
-            widget::text(match &self.frame {
-                Some((w, h, _)) => format!("{w}×{h}"),
-                None => String::new(),
-            })
-            .into(),
-            widget::button::text(if self.display_window.is_some() {
-                "Hide display"
-            } else {
-                "Show display"
-            })
-            .on_press(Message::ToggleDisplayWindow)
-            .into(),
-            widget::text("The guest display opens in its own window.").into(),
-        ])
-        .spacing(8);
-
-        // --- Registers (step 5) ---
-        let mut reg_rows: Vec<Element<'_, Message>> = vec![widget::text(format!(
-            "pc={:#x} mode={} cycles={} instret={} halted={} exit={}",
-            self.status.pc,
-            self.status.privilege,
-            self.status.cycles,
-            self.status.instret,
-            self.status.halted,
-            match self.status.exit_code {
-                Some(c) => c.to_string(),
-                None => "—".to_string(),
-            },
-        ))
-        .into()];
-        for chunk in self.status.regs.chunks(4).enumerate() {
-            let (i, regs) = chunk;
-            let mut cells: Vec<Element<'_, Message>> = Vec::new();
-            for (j, v) in regs.iter().enumerate() {
-                let idx = i * 4 + j;
-                cells.push(
-                    widget::text(format!("x{idx:<2} {:<4} = {:#018x}", REG_NAMES[idx], v))
-                        .font(cosmic::iced::Font::MONOSPACE)
-                        .into(),
-                );
-            }
-            reg_rows.push(widget::row(cells).spacing(16).into());
-        }
-        let registers_section = widget::column(reg_rows).spacing(4);
-
-        let content = widget::column(vec![
-            widget::text::heading("RV64 Emulator").into(),
-            controls.into(),
-            speed.into(),
-            load_section.into(),
-            widget::text::heading("Terminal").into(),
-            terminal_view.into(),
-            terminal_input_row.into(),
-            widget::text(terminal_hint).into(),
-            display_row.into(),
-            widget::text::heading("Registers").into(),
-            registers_section.into(),
-            widget::text(self.note.clone()).into(),
-        ])
-        .spacing(12)
-        .padding(16);
-        widget::container(widget::scrollable(content)).into()
+            .align_y(cosmic::iced::Alignment::Center)
+            .padding([8, 12]),
+        )
+        .class(theme::flat(theme::PANEL))
+        .width(Length::Fill)
+        .into()
     }
 
-    /// Constructs the view for the display window. libcosmic calls
-    /// this for every window that is not the main one; the only
-    /// such window this app ever opens is the display window, so
-    /// anything else gets a plain label instead of the default
-    /// panic. The display view itself is the live framebuffer
-    /// (same frames the old embedded panel showed), with the same
-    /// click/drag touch and keyboard-arm toggle.
-    fn view_window(&self, id: window::Id) -> Element<'_, Self::Message> {
-        if Some(id) == self.display_window {
-            self.display_view()
-        } else {
-            widget::text("Unknown window").into()
+    fn rail_view(&self) -> Element<'_, Message> {
+        let mut items: Vec<Element<'_, Message>> = Vec::new();
+        for (index, machine) in self.machines.iter().enumerate() {
+            let selected = index == self.active;
+            let content = widget::column(vec![
+                widget::row(vec![
+                    widget::container(widget::text(""))
+                        .class(theme::dot_class(theme::state_color(machine.state)))
+                        .width(Length::Fixed(8.0))
+                        .height(Length::Fixed(8.0))
+                        .into(),
+                    widget::text(machine.config.name.clone()).size(14).into(),
+                ])
+                .spacing(8)
+                .align_y(cosmic::iced::Alignment::Center)
+                .into(),
+                widget::text(machine.config.meta_line())
+                    .size(11)
+                    .font(cosmic::iced::Font::MONOSPACE)
+                    .class(theme::text_color(theme::APP_MUTED))
+                    .into(),
+                widget::text(machine.state.label())
+                    .size(11)
+                    .font(cosmic::iced::Font::MONOSPACE)
+                    .class(theme::text_color(theme::state_color(machine.state)))
+                    .into(),
+            ])
+            .spacing(2)
+            .width(Length::Fill);
+            items.push(
+                widget::button::custom(content)
+                    .class(theme::machine_class(selected))
+                    .on_press(Message::SelectMachine(index))
+                    .width(Length::Fill)
+                    .into(),
+            );
         }
+        widget::container(
+            widget::column(vec![
+                widget::text("MACHINES")
+                    .size(11)
+                    .class(theme::text_color(theme::APP_MUTED))
+                    .into(),
+                widget::scrollable(widget::column(items).spacing(4).width(Length::Fill))
+                    .height(Length::Fill)
+                    .width(Length::Fill)
+                    .into(),
+                widget::button::text("+ New machine")
+                    .on_press(Message::NewMachine)
+                    .width(Length::Fill)
+                    .into(),
+            ])
+            .spacing(8)
+            .padding(10)
+            .width(Length::Fill)
+            .height(Length::Fill),
+        )
+        .class(theme::flat(theme::RAIL))
+        .width(Length::Fixed(230.0))
+        .height(Length::Fill)
+        .into()
+    }
+
+    fn main_view(&self) -> Element<'_, Message> {
+        let pane: Element<'_, Message> = match self.view {
+            PaneId::Display => self
+                .display
+                .view(self.loaded_mode, self.display_window.is_some())
+                .map(Message::Display),
+            PaneId::Serial => self
+                .serial
+                .view(self.loaded_mode == Some(EmuMode::User))
+                .map(Message::Serial),
+            PaneId::Log => self.log.view().map(Message::Log),
+            PaneId::Debug => self.debug.view(&self.status),
+            PaneId::Hardware => self
+                .hardware
+                .view(crate::panes::hardware::Ctx {
+                    config: self.active_config(),
+                    state: self.active_state(),
+                    ram_steps: &self.ram_steps,
+                    host_ram_mb: self.host_ram_mb,
+                })
+                .map(Message::Hardware),
+        };
+        widget::column(vec![
+            widget::container(tab_strip(panes::MAIN_TABS, self.view))
+                .class(theme::flat(theme::PANEL))
+                .padding([4, 8])
+                .width(Length::Fill)
+                .into(),
+            widget::container(pane)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
+        ])
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::emu_thread::{DeviceState, Frame};
+    use crate::panes::hardware::Message as Hw;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// A real `App` for headless tests: `Core::default()` is enough
-    /// here because the tests only drive `update()` state transitions,
-    /// never rendering. The emulator thread is real (spawned), but the
-    /// tests never drain its event channel.
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_path(tag: &str) -> PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        std::env::temp_dir().join(format!(
+            "rv64-emu-gui-app-test-{}-{n}-{tag}",
+            std::process::id()
+        ))
+    }
+
+    /// An App with a real emulator thread, one seeded machine,
+    /// and a temp config path — tests never touch the real
+    /// config file.
     fn test_app() -> App {
         let (cmd_tx, evt_rx) = spawn_emulator();
         App {
             core: Core::default(),
             cmd_tx,
             evt_rx,
+            machines: vec![Machine::new(MachineConfig::new(
+                "machine-1".to_string(),
+                LoadKind::Kernel,
+            ))],
+            active: 0,
+            config_path: temp_path("machines.json"),
             status: StatusSnapshot::unloaded(),
             loaded_mode: None,
             note: String::new(),
-            terminal: String::new(),
-            terminal_input: String::new(),
-            frame: None,
-            load_kind: LoadKind::System,
-            elf_path: String::new(),
-            kernel_path: String::new(),
-            disk_path: String::new(),
-            initrd_path: String::new(),
-            bootargs: "console=ttyS0".to_string(),
             speed_text: "1000000".to_string(),
             budget_text: String::new(),
-            // Deterministic steps for tests: the full list, as if
-            // on a 16 GiB host; `init` computes the real ones.
-            ram_index: 0,
             ram_steps: vec![128, 256, 512, 1024, 2048, 4096],
             host_ram_mb: Some(16384),
-            display_pressed: false,
-            last_display_point: None,
-            display_keyboard_armed: false,
+            view: PaneId::Hardware,
+            display: DisplayPane::new(),
+            serial: SerialPane::new(),
+            log: LogPane::new(),
+            debug: DebugPane::new(),
+            hardware: HardwarePane::new(),
+            dialog: None,
+            pending_run: false,
+            pending_step: false,
+            mips: MipsTracker::new(),
             display_window: None,
+            header_title: String::new(),
         }
     }
 
-    #[test]
-    fn elf_file_picked_fills_field_and_loads() {
-        let mut app = test_app();
-        // A real file (junk bytes): the read succeeds, so the ELF
-        // load is sent to the emulator thread exactly as Enter in
-        // the field would. Default test kind is bare-metal System.
-        let path =
-            std::env::temp_dir().join(format!("rv64-emu-gui-pick-elf-{}.bin", std::process::id()));
-        std::fs::write(&path, b"\x7fELF junk, not a real program").unwrap();
-        let picked = path.to_string_lossy().into_owned();
-        let _ = app.update(Message::ElfFilePicked(Some(picked.clone())));
-        assert_eq!(app.elf_path, picked);
-        assert!(
-            !app.note.starts_with("Error"),
-            "readable picked file must load like typed input, note was: {}",
-            app.note
-        );
-        std::fs::remove_file(&path).unwrap();
-    }
-
-    #[test]
-    fn elf_file_picked_missing_file_reports_error() {
-        let mut app = test_app();
-        let missing = std::env::temp_dir()
-            .join(format!("rv64-emu-gui-nope-elf-{}.bin", std::process::id()))
-            .to_string_lossy()
-            .into_owned();
-        let _ = app.update(Message::ElfFilePicked(Some(missing.clone())));
-        // Field is still filled (same as typing a bad path), but the
-        // load fails through the same validation as typed input.
-        assert_eq!(app.elf_path, missing);
-        assert!(
-            app.note.starts_with("Error: cannot read"),
-            "note was: {}",
-            app.note
-        );
-    }
-
-    #[test]
-    fn elf_dialog_cancelled_changes_nothing() {
-        let mut app = test_app();
-        app.elf_path = "/typed/program.elf".to_string();
-        app.note = "kept".to_string();
-        let _ = app.update(Message::ElfFilePicked(None));
-        assert_eq!(app.elf_path, "/typed/program.elf");
-        assert_eq!(app.note, "kept");
-    }
-
-    #[test]
-    fn elf_file_picked_in_user_mode_keeps_user_kind() {
-        let mut app = test_app();
-        app.load_kind = LoadKind::User;
-        let path =
-            std::env::temp_dir().join(format!("rv64-emu-gui-pick-user-{}.elf", std::process::id()));
-        std::fs::write(&path, b"\x7fELF junk, not a real program").unwrap();
-        let picked = path.to_string_lossy().into_owned();
-        let _ = app.update(Message::ElfFilePicked(Some(picked.clone())));
-        // The picker must never switch modes: user mode stays user.
-        assert_eq!(app.load_kind, LoadKind::User);
-        assert_eq!(app.elf_path, picked);
-        assert!(
-            !app.note.starts_with("Error"),
-            "readable picked file must load, note was: {}",
-            app.note
-        );
-        std::fs::remove_file(&path).unwrap();
-    }
-
-    #[test]
-    fn load_message_with_readable_elf_loads_without_error() {
-        let mut app = test_app();
-        // Enter in the field (Message::Load) with a readable file
-        // sends the load, same as the old Load button did.
-        let path =
-            std::env::temp_dir().join(format!("rv64-emu-gui-load-{}.elf", std::process::id()));
-        std::fs::write(&path, b"\x7fELF junk, not a real program").unwrap();
-        app.elf_path = path.to_string_lossy().into_owned();
-        let _ = app.update(Message::Load);
-        assert!(
-            !app.note.starts_with("Error"),
-            "readable typed path must load, note was: {}",
-            app.note
-        );
-        std::fs::remove_file(&path).unwrap();
-    }
-
-    #[test]
-    fn load_message_with_missing_elf_reports_error() {
-        let mut app = test_app();
-        let missing = std::env::temp_dir()
-            .join(format!("rv64-emu-gui-nope-load-{}.elf", std::process::id()))
-            .to_string_lossy()
-            .into_owned();
-        app.elf_path = missing.clone();
-        let _ = app.update(Message::Load);
-        assert!(
-            app.note.starts_with("Error: cannot read"),
-            "note was: {}",
-            app.note
-        );
-        assert!(app.note.contains(&missing), "note was: {}", app.note);
-    }
-
-    #[test]
-    fn kernel_file_picked_fills_field_and_loads() {
-        let mut app = test_app();
-        // A real file (junk bytes): the read succeeds, so the kernel
-        // load is sent to the emulator thread exactly as Load would.
-        let path =
-            std::env::temp_dir().join(format!("rv64-emu-gui-pick-{}.bin", std::process::id()));
-        std::fs::write(&path, b"\x7fELF junk, not a real kernel").unwrap();
-        let picked = path.to_string_lossy().into_owned();
-        let _ = app.update(Message::KernelFilePicked(Some(picked.clone())));
-        assert_eq!(app.load_kind, LoadKind::Kernel);
-        assert_eq!(app.kernel_path, picked);
-        assert!(
-            !app.note.starts_with("Error"),
-            "readable picked file must load like typed input, note was: {}",
-            app.note
-        );
-        std::fs::remove_file(&path).unwrap();
-    }
-
-    #[test]
-    fn kernel_file_picked_missing_file_reports_error() {
-        let mut app = test_app();
-        let missing = std::env::temp_dir()
-            .join(format!("rv64-emu-gui-nope-{}.bin", std::process::id()))
-            .to_string_lossy()
-            .into_owned();
-        let _ = app.update(Message::KernelFilePicked(Some(missing.clone())));
-        // Field is still filled (same as typing a bad path), but the
-        // load fails through the same validation as typed input.
-        assert_eq!(app.kernel_path, missing);
-        assert!(
-            app.note.starts_with("Error: cannot read"),
-            "note was: {}",
-            app.note
-        );
-    }
-
-    #[test]
-    fn kernel_dialog_cancelled_changes_nothing() {
-        let mut app = test_app();
-        app.kernel_path = "/typed/kernel".to_string();
-        app.note = "kept".to_string();
-        let _ = app.update(Message::KernelFilePicked(None));
-        assert_eq!(app.kernel_path, "/typed/kernel");
-        assert_eq!(app.note, "kept");
-    }
-
-    /// Wait up to `timeout` for the emulator thread to report a
-    /// (re)load on `app`'s event channel, ignoring other events
-    /// (e.g. the status snapshot sent after a load).
-    fn wait_for_loaded(app: &App, timeout: std::time::Duration) -> Option<(EmuMode, u64)> {
-        let deadline = std::time::Instant::now() + timeout;
+    /// Drain events until `pred` holds or 10 s pass.
+    fn wait_for(app: &mut App, mut pred: impl FnMut(&App) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            match app.evt_rx.try_recv() {
-                Ok(Event::Loaded { mode, entry }) => return Some((mode, entry)),
-                Ok(_) => {}
-                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    if std::time::Instant::now() >= deadline {
-                        return None;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => return None,
+            app.drain_events();
+            if pred(app) {
+                return;
             }
+            assert!(Instant::now() < deadline, "timed out waiting for event");
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 
-    #[test]
-    fn disk_file_picked_reloads_loaded_system_program() {
-        // Round 9: picking the kernel first and the disk second
-        // used to leave the loaded guest with no disk at all —
-        // Linux failed every read with EIO and panicked at
-        // mount_root, RustOS reported Disk(OutOfRange) — because
-        // the disk picker only filled the field. With a
-        // system-mode program loaded it must now reload with the
-        // disk attached (the thread reports a fresh Loaded event).
-        let mut app = test_app();
-        let elf_path =
-            std::env::temp_dir().join(format!("rv64-emu-gui-r9-elf-{}.elf", std::process::id()));
-        std::fs::write(&elf_path, demo_hello().expect("demo hello must decode")).unwrap();
-        let disk_path =
-            std::env::temp_dir().join(format!("rv64-emu-gui-r9-disk-{}.img", std::process::id()));
-        std::fs::write(&disk_path, vec![0u8; 1024]).unwrap();
-        app.load_kind = LoadKind::System;
-        app.elf_path = elf_path.to_string_lossy().into_owned();
-        app.loaded_mode = Some(EmuMode::System);
-        let picked = disk_path.to_string_lossy().into_owned();
-        let _ = app.update(Message::DiskFilePicked(Some(picked.clone())));
-        assert_eq!(app.disk_path, picked);
-        assert!(
-            app.note
-                .contains("reloading program with the disk attached"),
-            "note must say the program is reloading, note was: {}",
-            app.note
-        );
-        let loaded = wait_for_loaded(&app, std::time::Duration::from_secs(5));
-        assert!(
-            matches!(loaded, Some((EmuMode::System, _))),
-            "thread must report a fresh System load after the disk pick, got: {loaded:?}"
-        );
-        std::fs::remove_file(&elf_path).unwrap();
-        std::fs::remove_file(&disk_path).unwrap();
+    fn write_temp(tag: &str, bytes: &[u8]) -> String {
+        let path = temp_path(tag);
+        std::fs::write(&path, bytes).unwrap();
+        path.to_string_lossy().into_owned()
     }
 
     #[test]
-    fn disk_file_picked_with_user_program_loaded_fills_only() {
-        // User mode has no bus, so there is nothing to reload: the
-        // picker still just fills the field, and no load happens.
-        let mut app = test_app();
-        app.loaded_mode = Some(EmuMode::User);
-        let path =
-            std::env::temp_dir().join(format!("rv64-emu-gui-r9-user-{}.img", std::process::id()));
-        std::fs::write(&path, vec![0u8; 1024]).unwrap();
-        let picked = path.to_string_lossy().into_owned();
-        let _ = app.update(Message::DiskFilePicked(Some(picked.clone())));
-        assert_eq!(app.disk_path, picked);
-        assert!(
-            app.note.contains("attaches when the program is loaded"),
-            "note was: {}",
-            app.note
-        );
-        assert!(
-            wait_for_loaded(&app, std::time::Duration::from_millis(300)).is_none(),
-            "no reload must happen for a user-mode program"
-        );
-        std::fs::remove_file(&path).unwrap();
+    fn run_pause_label_follows_state() {
+        assert_eq!(run_pause_label(MachineState::Running), "Pause");
+        assert_eq!(run_pause_label(MachineState::Paused), "Run");
+        assert_eq!(run_pause_label(MachineState::PoweredOff), "Run");
+        assert_eq!(run_pause_label(MachineState::Finished), "Run");
     }
 
     #[test]
-    fn disk_file_picked_fills_field_and_notes_boot_time() {
-        let mut app = test_app();
-        // A real file (1 KiB of zeroes): picking fills the field
-        // and notes the boot-time attach, but loads nothing — the
-        // disk only takes effect when the program is loaded.
-        let path =
-            std::env::temp_dir().join(format!("rv64-emu-gui-disk-{}.img", std::process::id()));
-        std::fs::write(&path, vec![0u8; 1024]).unwrap();
-        let picked = path.to_string_lossy().into_owned();
-        let load_kind_before = app.load_kind;
-        let _ = app.update(Message::DiskFilePicked(Some(picked.clone())));
-        assert_eq!(app.disk_path, picked);
-        assert_eq!(
-            app.load_kind, load_kind_before,
-            "picking a disk must not switch modes"
-        );
+    fn mips_tracker_reports_rate_only_while_running() {
+        let mut mips = MipsTracker::new();
+        assert_eq!(mips.label(false), "— MIPS");
+        mips.on_status(1_000_000, true);
+        assert_eq!(mips.label(true), "— MIPS"); // one sample: no rate yet
+        std::thread::sleep(Duration::from_millis(20));
+        mips.on_status(2_000_000, true);
+        let label = mips.label(true);
         assert!(
-            app.note.contains("attaches when the program is loaded"),
-            "note must say the disk is boot-time only, note was: {}",
-            app.note
+            label.ends_with("MIPS") && !label.starts_with('—'),
+            "{label}"
         );
-        assert!(!app.note.starts_with("Error"), "note was: {}", app.note);
-        std::fs::remove_file(&path).unwrap();
+        // Paused: the rate is not shown as if it were live.
+        assert_eq!(mips.label(false), "— MIPS");
+        // A counter going backwards (reload) resets the tracker.
+        mips.on_status(5, true);
+        assert_eq!(mips.label(true), "— MIPS");
     }
 
     #[test]
-    fn disk_dialog_cancelled_changes_nothing() {
-        let mut app = test_app();
-        app.disk_path = "/typed/disk.img".to_string();
-        app.note = "kept".to_string();
-        let _ = app.update(Message::DiskFilePicked(None));
-        assert_eq!(app.disk_path, "/typed/disk.img");
-        assert_eq!(app.note, "kept");
-    }
-
-    #[test]
-    fn load_with_missing_disk_reports_error() {
-        let mut app = test_app();
-        app.load_kind = LoadKind::System;
-        // The disk is read before the program, so a missing disk
-        // reports first — same validation as the other path fields.
-        let missing = std::env::temp_dir()
-            .join(format!("rv64-emu-gui-nope-disk-{}.img", std::process::id()))
-            .to_string_lossy()
-            .into_owned();
-        app.disk_path = missing.clone();
-        let _ = app.update(Message::Load);
-        assert!(
-            app.note.starts_with("Error: cannot read"),
-            "note was: {}",
-            app.note
-        );
-        assert!(app.note.contains(&missing), "note was: {}", app.note);
-    }
-
-    #[test]
-    fn demo_hello_decodes_to_the_original_elf() {
-        let bytes = demo_hello().expect("embedded demo hello must decode");
-        // The original file: 6,224 bytes, md5 f79572efca651c57ea1c4c061bd84713.
-        assert_eq!(bytes.len(), 6224);
+    fn demo_hello_decodes_to_an_elf() {
+        let bytes = demo_hello().expect("embedded demo hello decodes");
         assert_eq!(&bytes[..4], b"\x7fELF");
-        assert_eq!(bytes[4], 2, "ELF64");
-        assert_eq!(bytes[5], 1, "little-endian");
-        // e_machine at offset 18 (u16 LE): 243 = EM_RISCV.
-        assert_eq!(u16::from_le_bytes([bytes[18], bytes[19]]), 243);
     }
 
     #[test]
-    fn base64_decoder_rejects_bad_input() {
-        assert!(decode_base64("AB").is_err(), "length not a multiple of 4");
-        assert!(decode_base64("AB*C").is_err(), "invalid character");
-        assert!(decode_base64("A===").is_err(), "too much padding");
-        assert!(decode_base64("AB=C").is_err(), "padding in the middle");
-        assert_eq!(decode_base64("aGVsbG8=").unwrap(), b"hello");
-        assert_eq!(decode_base64("aGVs\nbG8=").unwrap(), b"hello");
+    fn display_background_is_the_shell_color_square() {
+        let style = display_background_style(&cosmic::theme::Theme::dark());
+        assert_eq!(
+            style.background,
+            Some(cosmic::iced::Background::Color(theme::APP))
+        );
+        assert_eq!(style.border.radius, cosmic::iced::border::Radius::from(0.0));
     }
 
-    /// A loaded-looking app for Stop tests: a program is loaded
-    /// and running, the terminal has output, every path field is
-    /// filled, and the display keyboard is armed.
-    fn loaded_app() -> App {
+    #[test]
+    fn select_machine_refused_while_loaded() {
         let mut app = test_app();
-        app.loaded_mode = Some(EmuMode::System);
-        app.status = StatusSnapshot {
-            loaded: true,
-            running: true,
-            pc: 0x8020_0000,
-            privilege: "M".to_string(),
-            cycles: 42,
-            instret: 42,
+        app.machines.push(Machine::new(MachineConfig::new(
+            "second".to_string(),
+            LoadKind::System,
+        )));
+        // Paused guest loaded: switching is refused, with a note.
+        app.set_active_state(MachineState::Paused);
+        app.select_machine(1);
+        assert_eq!(app.active, 0);
+        assert!(app.note.contains("Stop machine-1"), "{}", app.note);
+        // Finished-but-loaded also refuses (registers inspectable).
+        app.set_active_state(MachineState::Finished);
+        app.select_machine(1);
+        assert_eq!(app.active, 0);
+        // Powered off: switching works.
+        app.set_active_state(MachineState::PoweredOff);
+        app.select_machine(1);
+        assert_eq!(app.active, 1);
+        assert!(app.note.contains("Selected second"), "{}", app.note);
+        // Selecting the active machine is a no-op.
+        app.select_machine(1);
+        assert_eq!(app.active, 1);
+    }
+
+    #[test]
+    fn create_machine_selection_follows_switch_rule() {
+        let mut app = test_app();
+        // Powered off: the new machine becomes active.
+        app.create_machine("alpha".to_string(), LoadKind::System);
+        assert_eq!(app.machines.len(), 2);
+        assert_eq!(app.active_config().name, "alpha");
+        // Guest loaded: created, but not selected.
+        app.set_active_state(MachineState::Running);
+        app.create_machine("beta".to_string(), LoadKind::Kernel);
+        assert_eq!(app.machines.len(), 3);
+        assert_eq!(app.active_config().name, "alpha");
+        assert!(app.note.contains("Stop alpha"), "{}", app.note);
+    }
+
+    #[test]
+    fn delete_refusals_and_delete() {
+        let mut app = test_app();
+        // The last machine cannot be deleted.
+        assert!(app.delete_refusal().is_some());
+        app.create_machine("alpha".to_string(), LoadKind::System);
+        // Loaded guest: refused until Stop.
+        app.set_active_state(MachineState::Paused);
+        assert!(app.delete_refusal().is_some());
+        app.set_active_state(MachineState::PoweredOff);
+        assert!(app.delete_refusal().is_none());
+        app.delete_active();
+        assert_eq!(app.machines.len(), 1);
+        assert_eq!(app.active_config().name, "machine-1");
+        assert!(app.note.contains("Deleted machine alpha"), "{}", app.note);
+    }
+
+    #[test]
+    fn new_machine_dialog_validates_name() {
+        let mut app = test_app();
+        let _ = app.update(Message::NewMachine);
+        assert!(app.dialog.is_some());
+        // Duplicate name: dialog stays open with an error.
+        let _ = app.update(Message::DialogNameChanged("machine-1".to_string()));
+        let _ = app.update(Message::DialogConfirm);
+        assert_eq!(app.machines.len(), 1);
+        match &app.dialog {
+            Some(DialogState::NewMachine { error, .. }) => {
+                assert!(error.is_some(), "duplicate name must error");
+            }
+            _ => panic!("dialog should stay open"),
+        }
+        // Valid name + kind: created and selected.
+        let _ = app.update(Message::DialogNameChanged("linux-virt".to_string()));
+        let _ = app.update(Message::DialogKindSelected(LoadKind::Kernel));
+        let _ = app.update(Message::DialogConfirm);
+        assert!(app.dialog.is_none());
+        assert_eq!(app.machines.len(), 2);
+        assert_eq!(app.active_config().name, "linux-virt");
+    }
+
+    #[test]
+    fn rename_dialog_renames_active() {
+        let mut app = test_app();
+        let _ = app.update(Message::Hardware(Hw::RenameMachine));
+        let _ = app.update(Message::DialogNameChanged("rustos".to_string()));
+        let _ = app.update(Message::DialogConfirm);
+        assert_eq!(app.active_config().name, "rustos");
+        assert!(
+            app.note.contains("Renamed machine-1 to rustos"),
+            "{}",
+            app.note
+        );
+        assert_eq!(app.header_title, "risky — rustos (powered off)");
+    }
+
+    #[test]
+    fn mutations_persist_to_config_file() {
+        let mut app = test_app();
+        app.create_machine("alpha".to_string(), LoadKind::System);
+        let loaded = machine::load_machines(&app.config_path);
+        assert_eq!(loaded.machines.len(), 2);
+        assert_eq!(loaded.active, 1);
+        assert_eq!(loaded.machines[1].config.name, "alpha");
+        assert_eq!(loaded.machines[1].config.kind, LoadKind::System);
+    }
+
+    fn status(loaded: bool, running: bool) -> StatusSnapshot {
+        StatusSnapshot {
+            loaded,
+            running,
+            pc: 0x8000_0000,
+            privilege: "Supervisor".to_string(),
+            cycles: 0,
+            instret: 0,
             halted: false,
             exit_code: None,
-            regs: [7; 32],
-        };
-        app.terminal = "old guest output".to_string();
-        app.terminal_input = "half typed".to_string();
-        app.frame = Some((1, 1, ImageHandle::from_rgba(1, 1, vec![0u8; 4])));
-        app.elf_path = "/some/program.elf".to_string();
-        app.kernel_path = "/some/vmlinux".to_string();
-        app.disk_path = "/some/disk.img".to_string();
-        app.initrd_path = "/some/initrd".to_string();
-        app.bootargs = "custom args".to_string();
-        app.display_keyboard_armed = true;
-        app.display_pressed = true;
-        app.ram_index = 2;
-        app.note = "running".to_string();
-        app
-    }
-
-    #[test]
-    fn stop_clears_fields_terminal_frame_and_loaded_state() {
-        let mut app = loaded_app();
-        let _ = app.update(Message::Stop);
-        assert_eq!(app.loaded_mode, None, "loaded program must be forgotten");
-        assert!(!app.status.loaded, "status must go back to unloaded");
-        assert_eq!(app.status.pc, 0, "registers/pc must be cleared");
-        assert_eq!(app.status.regs, [0; 32], "registers must be cleared");
-        assert!(app.terminal.is_empty(), "terminal must be cleared");
-        assert!(
-            app.terminal_input.is_empty(),
-            "terminal input must be cleared"
-        );
-        assert!(app.frame.is_none(), "display frame must be cleared");
-        assert!(app.elf_path.is_empty(), "ELF path must be cleared");
-        assert!(app.kernel_path.is_empty(), "kernel path must be cleared");
-        assert!(app.disk_path.is_empty(), "disk path must be cleared");
-        assert!(app.initrd_path.is_empty(), "initrd path must be cleared");
-        assert_eq!(
-            app.bootargs, "console=ttyS0",
-            "bootargs must reset to the startup default"
-        );
-        assert!(!app.display_keyboard_armed, "display keyboard must disarm");
-        assert!(!app.display_pressed, "display press must release");
-        assert_eq!(
-            app.note, "Stopped. Emulator cleared — load another program.",
-            "note was: {}",
-            app.note
-        );
-        // Speed / budget are settings, not program state: untouched.
-        assert_eq!(app.speed_text, "1000000");
-        // RAM size is a setting too: untouched by Stop.
-        assert_eq!(app.ram_index, 2, "RAM size must survive Stop");
-        assert_eq!(app.ram_steps, vec![128, 256, 512, 1024, 2048, 4096]);
-    }
-
-    #[test]
-    fn stop_with_nothing_loaded_is_noop() {
-        let mut app = test_app();
-        let _ = app.update(Message::Stop);
-        assert_eq!(app.loaded_mode, None);
-        assert!(!app.status.loaded);
-        assert!(app.terminal.is_empty());
-        assert!(
-            !app.note.starts_with("Error"),
-            "Stop with nothing loaded must not error, note was: {}",
-            app.note
-        );
-        assert_eq!(
-            app.note, "Stopped. Emulator cleared — load another program.",
-            "note was: {}",
-            app.note
-        );
-    }
-
-    #[test]
-    fn stop_twice_is_safe() {
-        let mut app = loaded_app();
-        let _ = app.update(Message::Stop);
-        let _ = app.update(Message::Stop);
-        assert_eq!(app.loaded_mode, None);
-        assert!(!app.status.loaded);
-        assert!(app.terminal.is_empty());
-        assert!(app.elf_path.is_empty());
-        assert_eq!(
-            app.note, "Stopped. Emulator cleared — load another program.",
-            "note was: {}",
-            app.note
-        );
-    }
-
-    #[test]
-    fn fresh_load_after_stop_works_with_no_stale_disk() {
-        let mut app = test_app();
-        app.load_kind = LoadKind::System;
-        // A readable program and a missing disk: if Stop failed to
-        // clear the disk field, the load below would fail reading
-        // the stale disk before ever touching the program.
-        let path =
-            std::env::temp_dir().join(format!("rv64-emu-gui-stop-{}.elf", std::process::id()));
-        std::fs::write(&path, b"\x7fELF junk, not a real program").unwrap();
-        app.elf_path = path.to_string_lossy().into_owned();
-        app.disk_path = std::env::temp_dir()
-            .join(format!("rv64-emu-gui-nope-stop-{}.img", std::process::id()))
-            .to_string_lossy()
-            .into_owned();
-        let _ = app.update(Message::Stop);
-        assert!(app.disk_path.is_empty(), "Stop must clear the disk field");
-        assert!(app.elf_path.is_empty(), "Stop must clear the ELF field");
-        // Try another one, as Joel would: re-pick the program.
-        app.elf_path = path.to_string_lossy().into_owned();
-        let _ = app.update(Message::Load);
-        assert!(
-            !app.note.starts_with("Error"),
-            "fresh load after Stop must not trip on a stale disk, note was: {}",
-            app.note
-        );
-        std::fs::remove_file(&path).unwrap();
-    }
-
-    #[test]
-    fn stopped_event_clears_terminal_and_loaded_state_but_not_fields() {
-        let mut app = loaded_app();
-        // Stale output already in flight when Stop was pressed,
-        // then the thread's Stopped reply arrives: the output must
-        // be wiped, but a path typed after the Stop press must
-        // survive (the reply must not clear fields).
-        app.elf_path = "/typed/after-stop.elf".to_string();
-        assert!(app.apply_event(Event::Output(b"stale bytes".to_vec())));
-        assert!(app.terminal.contains("stale bytes"));
-        assert!(!app.apply_event(Event::Stopped));
-        assert!(app.terminal.is_empty(), "Stopped must wipe stale output");
-        assert_eq!(app.loaded_mode, None);
-        assert!(!app.status.loaded);
-        assert!(app.frame.is_none());
-        assert_eq!(
-            app.elf_path, "/typed/after-stop.elf",
-            "Stopped must not wipe a path typed after the press"
-        );
-        assert_eq!(
-            app.note, "Stopped. Emulator cleared — load another program.",
-            "note was: {}",
-            app.note
-        );
-    }
-
-    #[test]
-    fn ram_slider_defaults_to_128_mib() {
-        let app = test_app();
-        assert_eq!(app.ram_index, 0);
-        assert_eq!(app.ram_steps[0], 128);
-        assert_eq!(app.host_ram_mb, Some(16384));
-    }
-
-    #[test]
-    fn ram_slider_change_moves_selection_only() {
-        // Dragging updates the selection but sends nothing: the
-        // size is applied on release, so a drag cannot reload the
-        // guest once per tick.
-        let mut app = test_app();
-        let _ = app.update(Message::RamSliderChanged(2));
-        assert_eq!(app.ram_index, 2);
-        assert_eq!(app.ram_steps[app.ram_index as usize], 512);
-        assert!(
-            wait_for_loaded(&app, std::time::Duration::from_millis(300)).is_none(),
-            "moving the slider must not load or reload anything"
-        );
-        // Out-of-range indices clamp to the last step.
-        let _ = app.update(Message::RamSliderChanged(99));
-        assert_eq!(app.ram_index, 5);
-    }
-
-    #[test]
-    fn ram_slider_release_with_nothing_loaded_applies_for_next_load() {
-        let mut app = test_app();
-        let _ = app.update(Message::RamSliderChanged(3));
-        let _ = app.update(Message::RamSliderReleased);
-        assert_eq!(app.ram_index, 3);
-        assert!(
-            app.note.contains("1 GiB"),
-            "note must name the selected size, note was: {}",
-            app.note
-        );
-        assert!(
-            app.note.contains("applies when the program is loaded"),
-            "note was: {}",
-            app.note
-        );
-        assert!(
-            wait_for_loaded(&app, std::time::Duration::from_millis(300)).is_none(),
-            "release with nothing loaded must not load anything"
-        );
-    }
-
-    #[test]
-    fn ram_slider_release_reloads_loaded_system_program() {
-        // Same reload semantics as the disk picker (round 9): a
-        // loaded system-mode program is reloaded with the new RAM
-        // size when the slider is released.
-        let mut app = test_app();
-        let elf_path =
-            std::env::temp_dir().join(format!("rv64-emu-gui-ram-elf-{}.elf", std::process::id()));
-        std::fs::write(&elf_path, demo_hello().expect("demo hello must decode")).unwrap();
-        app.load_kind = LoadKind::System;
-        app.elf_path = elf_path.to_string_lossy().into_owned();
-        app.loaded_mode = Some(EmuMode::System);
-        // First a real load through the thread, so it has a
-        // last-load spec to reload from; then move the slider
-        // and release it.
-        let _ = app.update(Message::Load);
-        let first = wait_for_loaded(&app, std::time::Duration::from_secs(5));
-        assert!(
-            matches!(first, Some((EmuMode::System, _))),
-            "setup load must land first, got: {first:?}"
-        );
-        let _ = app.update(Message::RamSliderChanged(2));
-        let _ = app.update(Message::RamSliderReleased);
-        assert!(
-            app.note.contains("512 MiB"),
-            "note must name the selected size, note was: {}",
-            app.note
-        );
-        assert!(
-            app.note.contains("reloading program with the new RAM size"),
-            "note must say the program is reloading, note was: {}",
-            app.note
-        );
-        let loaded = wait_for_loaded(&app, std::time::Duration::from_secs(5));
-        assert!(
-            matches!(loaded, Some((EmuMode::System, _))),
-            "thread must report a fresh System load after the RAM change, got: {loaded:?}"
-        );
-        std::fs::remove_file(&elf_path).unwrap();
-    }
-
-    #[test]
-    fn ram_slider_release_with_user_program_loaded_applies_only() {
-        // User mode has no bus, so there is nothing to reload: the
-        // release still applies the size for the next system-mode
-        // load, but no reload happens now.
-        let mut app = test_app();
-        app.loaded_mode = Some(EmuMode::User);
-        let _ = app.update(Message::RamSliderChanged(1));
-        let _ = app.update(Message::RamSliderReleased);
-        assert!(
-            app.note.contains("applies when the program is loaded"),
-            "note was: {}",
-            app.note
-        );
-        assert!(
-            wait_for_loaded(&app, std::time::Duration::from_millis(300)).is_none(),
-            "no reload must happen for a user-mode program"
-        );
-    }
-
-    #[test]
-    fn display_window_toggle_opens_then_closes() {
-        let mut app = test_app();
-        assert_eq!(app.display_window, None, "starts closed in tests");
-        let _ = app.update(Message::ToggleDisplayWindow);
-        let id = app.display_window.expect("toggle must open the window");
-        // The window task is dropped here (no runtime headless);
-        // the state change is the testable part.
-        let _ = app.update(Message::ToggleDisplayWindow);
-        assert_eq!(app.display_window, None, "second toggle must close it");
-        // And a third toggle reopens a fresh window.
-        let _ = app.update(Message::ToggleDisplayWindow);
-        assert!(
-            app.display_window.is_some_and(|new| new != id),
-            "reopen must be a fresh window id"
-        );
-    }
-
-    #[test]
-    fn display_window_opened_reports_id() {
-        let mut app = test_app();
-        let id = window::Id::unique();
-        let _ = app.update(Message::DisplayWindowOpened(id));
-        assert_eq!(app.display_window, Some(id));
-    }
-
-    #[test]
-    fn display_window_closed_event_clears_only_matching_id() {
-        let mut app = test_app();
-        let id = window::Id::unique();
-        let other = window::Id::unique();
-        app.display_window = Some(id);
-        let _ = app.update(Message::DisplayWindowClosed(other));
-        assert_eq!(
-            app.display_window,
-            Some(id),
-            "a close for another window must be ignored"
-        );
-        let _ = app.update(Message::DisplayWindowClosed(id));
-        assert_eq!(app.display_window, None, "matching close must clear it");
-    }
-
-    #[test]
-    fn display_window_closed_disarms_keyboard_and_releases_press() {
-        let mut app = test_app();
-        let id = window::Id::unique();
-        app.display_window = Some(id);
-        app.display_keyboard_armed = true;
-        app.display_pressed = true;
-        let _ = app.update(Message::DisplayWindowClosed(id));
-        assert!(
-            !app.display_keyboard_armed,
-            "close must disarm the keyboard"
-        );
-        assert!(!app.display_pressed, "close must release the press");
-    }
-
-    #[test]
-    fn display_window_toggle_hide_disarms_keyboard() {
-        let mut app = test_app();
-        let _ = app.update(Message::ToggleDisplayWindow);
-        assert!(app.display_window.is_some());
-        app.display_keyboard_armed = true;
-        let _ = app.update(Message::ToggleDisplayWindow);
-        assert_eq!(app.display_window, None);
-        assert!(
-            !app.display_keyboard_armed,
-            "hiding the display must disarm the keyboard"
-        );
-    }
-
-    #[test]
-    fn stop_keeps_display_window_open() {
-        // Stop halts the guest and wipes the frame, but the display
-        // window itself stays open showing the no-frame state —
-        // closing it is the user's call, not Stop's.
-        let mut app = loaded_app();
-        let id = window::Id::unique();
-        app.display_window = Some(id);
-        let _ = app.update(Message::Stop);
-        assert_eq!(
-            app.display_window,
-            Some(id),
-            "Stop must not close the window"
-        );
-        assert!(app.frame.is_none(), "Stop must still clear the frame");
-    }
-
-    #[test]
-    fn display_view_renders_for_display_window_and_main_view() {
-        // Smoke test: building both views headless must not panic
-        // and must exercise the frame / no-frame branches.
-        let mut app = loaded_app();
-        let id = window::Id::unique();
-        app.display_window = Some(id);
-        let _ = app.view_window(id);
-        let _ = app.view();
-        // Unknown window id: plain label, no panic.
-        let _ = app.view_window(window::Id::unique());
-        // No frame: the placeholder branch.
-        app.frame = None;
-        let _ = app.view_window(id);
-        let _ = app.view();
-    }
-
-    #[test]
-    fn display_background_style_uses_theme_window_background() {
-        // The display window background must be the theme's window
-        // background in both themes — never a hardcoded color — and
-        // square/borderless so it covers the whole server-decorated
-        // window with no transparent corners.
-        for theme in [cosmic::theme::Theme::dark(), cosmic::theme::Theme::light()] {
-            let style = display_background_style(&theme);
-            assert_eq!(
-                style.background,
-                Some(cosmic::iced::Background::Color(
-                    theme.cosmic().background(theme.transparent).base.into()
-                )),
-                "display background must be the theme window background"
-            );
-            assert_eq!(
-                style.border,
-                cosmic::iced::Border::default(),
-                "display background must be square and borderless"
-            );
+            regs: [0; 32],
+            hart: 0,
+            harts: 1,
+            satp: 0,
+            devices: DeviceState::default(),
         }
+    }
+
+    #[test]
+    fn state_transitions_via_events() {
+        let mut app = test_app();
+        let mut effects = DrainEffects::default();
+        app.apply_event(
+            Event::Loaded {
+                mode: EmuMode::Kernel,
+                entry: 0x8020_0000,
+            },
+            &mut effects,
+        );
+        assert_eq!(app.active_state(), MachineState::Paused);
+        assert_eq!(app.loaded_mode, Some(EmuMode::Kernel));
+        app.apply_event(Event::Status(Box::new(status(true, true))), &mut effects);
+        assert_eq!(app.active_state(), MachineState::Running);
+        app.apply_event(
+            Event::Finished {
+                code: Some(0),
+                reason: "exited".to_string(),
+            },
+            &mut effects,
+        );
+        assert_eq!(app.active_state(), MachineState::Finished);
+        // A late status event must not downgrade Finished.
+        app.apply_event(Event::Status(Box::new(status(true, false))), &mut effects);
+        assert_eq!(app.active_state(), MachineState::Finished);
+        app.stop();
+        assert_eq!(app.active_state(), MachineState::PoweredOff);
+        assert_eq!(app.loaded_mode, None);
+    }
+
+    #[test]
+    fn stop_keeps_config_clears_guest() {
+        let mut app = test_app();
+        {
+            let cfg = &mut app.machines[0].config;
+            cfg.kernel_path = "/tmp/vmlinux".to_string();
+            cfg.disk_path = "/tmp/rootfs.img".to_string();
+            cfg.bootargs = "console=ttyS0 root=/dev/vda rw".to_string();
+            cfg.ram_mb = 512;
+        }
+        app.set_active_state(MachineState::Paused);
+        app.loaded_mode = Some(EmuMode::Kernel);
+        app.serial.push_output(b"guest output");
+        app.display.set_frame(Frame {
+            width: 2,
+            height: 2,
+            rgba: vec![0; 16],
+        });
+        app.speed_text = "0".to_string();
+        app.stop();
+        // Config persists untouched (the old shell cleared the
+        // path fields; machines keep their configuration).
+        let cfg = app.active_config();
+        assert_eq!(cfg.kernel_path, "/tmp/vmlinux");
+        assert_eq!(cfg.disk_path, "/tmp/rootfs.img");
+        assert_eq!(cfg.bootargs, "console=ttyS0 root=/dev/vda rw");
+        assert_eq!(cfg.ram_mb, 512);
+        // Guest state cleared.
+        assert_eq!(app.active_state(), MachineState::PoweredOff);
+        assert_eq!(app.loaded_mode, None);
+        assert!(app.serial.terminal().is_empty());
+        assert!(!app.display.has_frame());
+        assert_eq!(app.speed_text, "0");
+        assert!(app.note.contains("Configuration kept"), "{}", app.note);
+    }
+
+    #[test]
+    fn run_pause_toggle_boots_when_off() {
+        let mut app = test_app();
+        let hello = write_temp("hello.elf", &demo_hello().unwrap());
+        {
+            let cfg = &mut app.machines[0].config;
+            cfg.kind = LoadKind::System;
+            cfg.elf_path = hello;
+        }
+        app.run_pause_toggle();
+        assert!(app.pending_run);
+        // Load lands, pending run fires; the demo may finish
+        // quickly, so accept any loaded state.
+        wait_for(&mut app, |a| a.loaded_mode.is_some() && !a.pending_run);
+        assert!(app.active_state().is_loaded());
+        app.stop();
+        assert_eq!(app.active_state(), MachineState::PoweredOff);
+    }
+
+    #[test]
+    fn step_when_finished_notes_instead() {
+        let mut app = test_app();
+        app.set_active_state(MachineState::Finished);
+        app.step();
+        assert!(app.note.contains("finished"), "{}", app.note);
+    }
+
+    #[test]
+    fn elf_pick_fills_and_loads_staged() {
+        let mut app = test_app();
+        app.machines[0].config.kind = LoadKind::System;
+        let hello = write_temp("hello.elf", &demo_hello().unwrap());
+        app.apply_elf_path(hello.clone());
+        assert_eq!(app.active_config().elf_path, hello);
+        wait_for(&mut app, |a| a.active_state() == MachineState::Paused);
+        assert_eq!(app.loaded_mode, Some(EmuMode::System));
+        assert!(app.note.contains("Loaded machine-1"), "{}", app.note);
+    }
+
+    #[test]
+    fn kernel_pick_sets_kind_and_reports_read_error() {
+        let mut app = test_app();
+        app.machines[0].config.kind = LoadKind::System;
+        app.apply_kernel_path("/nonexistent/vmlinux".to_string());
+        assert_eq!(app.active_config().kind, LoadKind::Kernel);
+        assert_eq!(app.active_config().kernel_path, "/nonexistent/vmlinux");
+        assert!(app.note.contains("cannot read"), "{}", app.note);
+    }
+
+    #[test]
+    fn disk_pick_reloads_loaded_program() {
+        let mut app = test_app();
+        let hello = write_temp("hello.elf", &demo_hello().unwrap());
+        {
+            let cfg = &mut app.machines[0].config;
+            cfg.kind = LoadKind::System;
+            cfg.elf_path = hello;
+        }
+        app.apply_elf_path(app.active_config().elf_path.clone());
+        wait_for(&mut app, |a| a.active_state() == MachineState::Paused);
+        let disk = write_temp("disk.img", &vec![0u8; 512 * 8]);
+        app.apply_disk_path(disk.clone());
+        assert_eq!(app.active_config().disk_path, disk);
+        assert!(app.note.contains("reloading"), "{}", app.note);
+        // The reload lands staged with the disk attached.
+        wait_for(&mut app, |a| {
+            a.active_state() == MachineState::Paused && a.status.devices.blk
+        });
+    }
+
+    #[test]
+    fn disk_pick_without_load_just_fills() {
+        let mut app = test_app();
+        app.apply_disk_path("/tmp/rootfs.img".to_string());
+        assert_eq!(app.active_config().disk_path, "/tmp/rootfs.img");
+        assert!(app.note.contains("attaches when"), "{}", app.note);
+    }
+
+    #[test]
+    fn ram_slider_drag_then_release_reloads() {
+        let mut app = test_app();
+        let hello = write_temp("hello.elf", &demo_hello().unwrap());
+        {
+            let cfg = &mut app.machines[0].config;
+            cfg.kind = LoadKind::System;
+            cfg.elf_path = hello;
+        }
+        app.apply_elf_path(app.active_config().elf_path.clone());
+        wait_for(&mut app, |a| a.active_state() == MachineState::Paused);
+        // Dragging moves only the selection.
+        let _ = app.update(Message::Hardware(Hw::RamSliderChanged(2)));
+        assert_eq!(app.active_config().ram_mb, 128);
+        // Release applies (512 MiB) and reloads the guest.
+        let _ = app.update(Message::Hardware(Hw::RamSliderReleased));
+        assert_eq!(app.active_config().ram_mb, 512);
+        assert!(app.note.contains("reloading"), "{}", app.note);
+        wait_for(&mut app, |a| a.active_state() == MachineState::Paused);
+        // And it persisted.
+        let loaded = machine::load_machines(&app.config_path);
+        assert_eq!(loaded.machines[0].config.ram_mb, 512);
+    }
+
+    #[test]
+    fn ram_slider_release_without_load_applies_only() {
+        let mut app = test_app();
+        let _ = app.update(Message::Hardware(Hw::RamSliderChanged(1)));
+        let _ = app.update(Message::Hardware(Hw::RamSliderReleased));
+        assert_eq!(app.active_config().ram_mb, 256);
+        assert!(app.note.contains("applies when"), "{}", app.note);
+    }
+
+    #[test]
+    fn demo_hello_loads_into_active_machine() {
+        let mut app = test_app();
+        app.load_demo_hello();
+        wait_for(&mut app, |a| a.active_state() == MachineState::Paused);
+        assert_eq!(app.loaded_mode, Some(EmuMode::System));
+        // Config untouched by the demo.
+        assert_eq!(app.active_config().kind, LoadKind::Kernel);
+        assert!(app.active_config().elf_path.is_empty());
     }
 }

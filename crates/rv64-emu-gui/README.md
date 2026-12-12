@@ -1,113 +1,126 @@
 # rv64-emu-gui
 
-A libcosmic GUI frontend for `rv64-emu`, the Rust RISC-V emulator for
-Linux. Wayland only (no X11) — same libcosmic pin as Pluto, minus the
-`"x11"` feature.
+A libcosmic GUI frontend for the Risky RISC-V emulator. Wayland only
+(no X11) — same libcosmic pin as Pluto, minus the `"x11"` feature.
+Part of the `risky-riscv-emulator` monorepo workspace.
 
 ## Status
 
-Steps 1–5 are done (see `ROUNDLOG.md`): app shell, emulator thread
-with Run / Pause / Step / Reset + speed + instruction budget + status
-line, UART terminal with input, guest display (framebuffer /
-virtio-gpu scanout) with touch + keyboard in its own window (see
-below), registers panel, demo
-hello, and file loading via path fields with a **Browse...** button
-in every load section that opens the system file dialog
-(libcosmic xdg-portal chooser — the native KDE dialog on
-Plasma/Wayland), and a matching **Browse...** button for a disk
-image in the system-mode load sections. On-box 2026-12-07 Joel confirmed the GUI builds
-and runs; the dialog click itself is his check.
+Stage 1 of the Risky GUI rebuild (spec: `risky-gui-mockup.html` in
+the emulator goal folder; Joel's order 2026-12-11: "build it start
+stage one do it in order that does much less rewriting as possible").
+The window is a machine manager:
+
+- **Left rail:** saved machines with live state (running / paused /
+  powered off / finished), **+ New machine**. One machine instance
+  runs at a time; switching is refused while a guest is loaded
+  (Stop first) — a guest is never silently killed to switch.
+- **Title-bar tabs:** Display, Serial / UART, Emulator Log, Debug.
+  (Console joins in stage 7, when virtio-console exists in the
+  core; tabs are data-driven.)
+- **Main area:** Hardware — the active machine's settings form.
+  (Snapshots and Performance tabs append in stages 5–6.)
+- **Toolbar:** one Run/Pause toggle whose label and color follow
+  state, Step, Reset, Stop, Speed + Budget + Apply.
+- **Status bar:** state, real MIPS from instret deltas, hart /
+  privilege / paging / satp, device indicators (UART GPU NET BLK
+  KBD SND) showing real attached state, and the note line.
+
+Machine configs persist as JSON under the XDG config dir
+(`$XDG_CONFIG_HOME/rv64-emu-gui/machines.json`, fallback
+`~/.config/...`), versioned and tolerant of unknown/missing fields.
+The schema is complete now — name, load kind (user ELF / bare-metal
+ELF / Linux kernel), ELF path, kernel path, initrd path, disk path,
+bootargs, RAM MiB, hart count, engine (interpreter/JIT), net
+backend + MAC, sound backend — and **every field is honored at
+load**. Later stages (detachable tabs, Hardware device tree, Debug
+tab, snapshots, performance, console + power states) slot in
+without migrating the file or rewriting the panes: panes are
+self-contained modules with their own state and message types.
 
 ## Use
 
-- **Load demo hello** loads the embedded bare-metal `hello.elf`
-  (system mode) and prints its three lines in the terminal.
-- **User ELF / Bare-metal ELF / Linux kernel** switch the loader;
-  press **Browse...** to pick the file in the system dialog —
-  picking fills the field and loads it; or type a path and press
-  **Enter** (kernel: also initrd + bootargs). Cancelling the dialog
-  changes nothing.
-- **Disk** (bare-metal ELF and Linux kernel): type a disk image
-  path or press **Browse...** to pick one — it attaches to
-  virtio-blk when the program is loaded (boot-time only: the guest probes
-  the disk at boot, so it cannot be hot-swapped into a running
-  guest). Empty means no disk, exactly as before.
-- **Run / Pause / Step / Reset / Stop** drive the guest; **Speed** is the
-  approximate instructions-per-second target (0 = unpaced);
-  **Budget** auto-pauses after that many retired instructions.
-  **Stop** halts the guest and clears everything back to a clean
-  slate — fields, terminal, display, registers, memory — so
-  another program can be tried. Safe with nothing loaded and
-  safe twice.
-- Terminal input goes to the guest UART in system mode. In user
-  mode guest stdin is not wired (the syscall bridge reads host
-  stdin directly) — input is dropped with a note.
-- The guest display lives in its own window (opened at startup,
-  like QEMU's separate display window): the live framebuffer /
-  virtio-gpu scanout, 1024×768 by default, movable and resizable.
-  The main window shows the display resolution and a **Show /
-  Hide display** button — closing the display window (button or
-  WM close) leaves the emulator running, and the button reopens
-  it. With nothing loaded, or in user mode, the display window
-  shows the no-frame state.
-- Click the display to send touch; drag to send relative motion.
-  **Keyboard → guest** arms host-key forwarding to virtio-input
-  (letters, digits, Enter, Esc, Tab, Backspace, arrows, Space).
+- **+ New machine** creates a machine (name + load kind); set it up
+  in **Hardware**, then **Run**. Rename/Delete live in the Hardware
+  Machine section. The last machine cannot be deleted, and a loaded
+  machine must be Stopped before delete or switch.
+- **Hardware** edits the active machine: paths with **Browse...**
+  pickers (native KDE dialog on Plasma/Wayland), bootargs, RAM
+  slider (steps capped by host RAM with a reserve), hart count,
+  engine, net backend + MAC, sound backend. Settings apply at next
+  load — except picking a disk or releasing the RAM slider reloads
+  a loaded system-mode guest immediately, as before the rebuild.
+  Picking a file fills the field and loads staged halted; **Run**
+  starts it. **Load demo hello** (Hardware, Machine section) loads
+  the embedded bare-metal hello into the active machine's slot.
+- **Run/Pause** is one toggle: Pause while running, Run to resume,
+  boot fresh when powered off or finished. **Step** single-steps
+  (from powered off it loads staged and steps once). **Reset**
+  reloads the machine's config fresh, staged. **Stop** halts and
+  unloads the guest and clears terminal/display — the
+  configuration persists; Run boots it fresh. Safe with nothing
+  loaded and safe twice.
+- **Speed** is the approximate instructions-per-second target
+  (0 = unpaced); **Budget** auto-pauses after that many retired
+  instructions. Both fields do nothing until **Apply**.
+- **Serial / UART** is the guest UART terminal; input goes to the
+  guest in system mode. In user mode guest stdin is not wired (the
+  syscall bridge reads host stdin directly) — input is dropped
+  with a note.
+- **Display** shows the framebuffer / virtio-gpu scanout, and the
+  guest display also lives in its own window (opened at startup,
+  like QEMU's separate display window, 1024×768, movable and
+  resizable). Closing it leaves the emulator running; the Display
+  pane reopens it. Click the display to send touch; drag for
+  relative motion; **Keyboard → guest** arms host-key forwarding
+  to virtio-input; **Send Ctrl+Alt+Del** sends that sequence.
+- **Emulator Log** records load/run/pause/fault/machine events
+  with a level filter and Clear. **Debug** shows pc, privilege,
+  cycles, instret and the register file of the current hart
+  (hart picker, disassembly, memory and breakpoints are stage 4).
 
 ## Build
 
-Clone the four repos side by side first — this GUI depends on
-them through relative paths (`../rv-core`, `../rv-devices`,
-`../rv64-emu/rv-linux-user`), so they must be siblings of this
-repo, not nested inside it:
+From the monorepo root:
 
 ```sh
-git clone https://github.com/infektedpc/rv-core.git
-git clone https://github.com/infektedpc/rv-devices.git
-git clone https://github.com/infektedpc/rv64-emu.git
-git clone https://github.com/infektedpc/rv64-emu-gui.git
+cargo build --release -p rv64-emu-gui
+cargo test --workspace
+cargo clippy --workspace --all-targets
 ```
 
-Then:
-
-```sh
-cargo build
-cargo test
-cargo clippy
-cargo fmt --check
-```
-
-The sandbox has no display and no Wayland compositor, so the GUI cannot
-be run or screenshotted here. Verification in the sandbox is `cargo
-build` / `cargo test` / `cargo clippy` / `cargo fmt --check` plus
-headless smoke tests of the emulator wiring behind the UI. Joel's
-on-box run is the real visual verification.
+The sandbox has no display and no Wayland compositor, so the GUI
+cannot be run or screenshotted there. Verification in the sandbox
+is build / test / clippy / fmt plus headless tests driving the app
+and emulator thread. Joel's on-box run is the real visual
+verification.
 
 ## Layout
 
 - `src/main.rs` — entry point (`cosmic::app::run`).
-- `src/app.rs` — the libcosmic `Application` (state, messages, view).
+- `src/app.rs` — the libcosmic `Application`: shell composition
+  (rail, tab strips, toolbar, status bar, dialogs), message
+  routing, machine operations, event application.
+- `src/machine.rs` — machine config schema, runtime state,
+  persistence (XDG JSON, versioned, tolerant).
+- `src/theme.rs` — the mockup palette, custom libcosmic theme,
+  shell style helpers.
+- `src/panes/` — self-contained panes (Display, Serial, Log,
+  Debug, Hardware) with their own state/message types, so stage 2
+  can detach them into windows without rewriting internals. Tab
+  strips are data definitions in `src/panes/mod.rs`.
 - `src/emu_thread.rs` — the background emulator thread: command /
   event protocol, user + system emulators, output deltas, frame
-  snapshots, status snapshots; headless tests live here.
-- `assets/hello.elf.b64` — the demo hello ELF from the proven core's
-  sample (`riscv-emulator-android/sample/hello/hello.elf`), base64
-  text, decoded at runtime by a hand-written decoder in `src/app.rs`
-  (no new dependencies). The binary `assets/hello.elf` itself is
-  **not** pushed to GitHub — the snapshot-push route is UTF-8 only —
-  which is why the demo is stored this way (a fresh clone used to
-  fail to compile on the missing file). Regenerate the binary with
-  `base64 -d assets/hello.elf.b64 > assets/hello.elf`, or rebuild it
-  from the Android emulator's sample; the app does not need the
-  binary file present to build.
+  snapshots, status snapshots (hart, satp, device state); headless
+  tests live here.
+- `src/host_ram.rs` — host RAM detection and the guest RAM slider
+  steps/reserve rule.
+- `assets/hello.elf.b64` — the demo hello ELF, base64 text decoded
+  at runtime (the snapshot-push route is UTF-8 only, so the binary
+  is never pushed). Regenerate with
+  `base64 -d assets/hello.elf.b64 > assets/hello.elf`; the app does
+  not need the binary present to build.
 
-## Emulator crates
-
-Path dependencies on the sibling repos (all checked out side by
-side — see "Build" above):
-
-- `rv-core` — CPU, decoder, CSR file, memory buses.
-- `rv-devices` — system bus, UART, CLINT, PLIC, framebuffer,
-  virtio-MMIO, `SystemEmulator`.
-- `rv-linux-user` — user-mode ELF loader + syscall bridge,
-  `UserEmulator`.
+GUI-only dependencies: `serde` + `serde_json` for machine config
+persistence (already in the workspace lockfile via libcosmic). The
+core crates stay zero-dependency.

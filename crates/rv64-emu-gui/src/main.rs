@@ -1,6 +1,9 @@
 mod app;
 mod emu_thread;
 mod host_ram;
+mod machine;
+mod panes;
+mod theme;
 
 fn main() -> cosmic::iced::Result {
     cosmic::app::run::<app::App>(
