@@ -17,6 +17,92 @@ push manifest; it is regenerable from
 `riscv-emulator-android/sample/hello/hello.elf`. `target/` is never
 pushed.
 
+## Risky GUI rebuild stage 5 — Snapshots tab + checkpoint tree (2026-12-12)
+
+Stage 5 of Joel's staged order: named checkpoints in a
+branching tree, exactly the mockup workflow — restore one,
+run, take a new checkpoint, and it branches from the
+restored node. Base: stage 4 pushed at `873bf23a` (remote
+re-verified before starting and again before reporting;
+local tree matched plus the local-only haystack test,
+untouched). GUI-crate only; no rv-core/rv-devices changes.
+
+What landed:
+
+- **Storage/index** (new `src/checkpoints.rs`):
+  `<config dir>/snapshots/<stable machine id>/index.json` +
+  one `<checkpoint-id>.snap` per node. Machines gained a
+  stable `id` in `machines.json` (older configs derive a
+  deterministic legacy id on load; duplicate ids are
+  repaired with a warning), so renaming a machine never
+  orphans its checkpoints. Index records name, parent,
+  timestamp, file, RAM, harts, disk path + capacity, size,
+  steps at save, mode, and the current-lineage marker.
+  Reconciliation on open/refresh: hand-copied `.snap` files
+  import as roots, hand-deleted files stay as missing nodes
+  (never crash, never silently vanish), a corrupt index is
+  moved aside and rebuilt from the files with a warning,
+  stage-4 `snapshots/<machine-name>/` directories migrate
+  into the stable-id directory (duplicates stay put with a
+  warning, never overwritten).
+- **Snapshots pane** (`src/panes/snapshots.rs`, main strip
+  next to Hardware, never detaches): mockup header, count +
+  total size + whole-RAM/uncompressed honesty note, name
+  entry with timestamped default, tree rows (indent, branch
+  glyph, timestamp, size, RAM/harts, missing/orphan badges,
+  current-lineage/diverged/last-lineage markers), selected
+  details, Restore/Rename/Delete, Refresh from disk.
+- **Take**: GUI and monitor `savevm <name>` share one path
+  and one name grammar; duplicates/invalid names, no guest,
+  user-mode guest, and GDB-listening are refused visibly.
+  Running guest pauses → saves → resumes (also on failure);
+  paused/finished saves in place. The file lands via temp
+  sibling + rename; the index record is inserted only after
+  the save event returns real metadata.
+- **Restore**: shell pre-validates (missing file, header vs
+  index, RAM/hart adoptability, exact disk path + capacity
+  for known checkpoints); the thread then builds a fresh
+  candidate emulator and restores into it, swapping only on
+  full success — corrupt/truncated/mismatched restores leave
+  the current guest untouched and resumed if it was running.
+  **RAM/harts are adopted** from the checkpoint into the
+  machine config (stated in pane, log, and note); the disk
+  must match exactly. Diverged guest state asks for
+  confirmation first (after validation). Guest lands paused;
+  Serial pane shows the restored UART history; armed
+  breakpoints/watchpoints persist and re-arm; one-shot
+  run-until clears (logged).
+- **Delete/rename**: confirm dialog; children re-parent to
+  the deleted node's parent; current marker follows.
+  Deleting a machine keeps checkpoints on disk by default
+  (dialog shows count/size/location, checkbox deletes them
+  too; failure aborts the machine deletion).
+- **Monitor**: `savevm <name>` creates a tree node under the
+  current parent; `checkpoints` / `info checkpoints` lists
+  the same tree the tab shows.
+- One take/restore at a time: while pending, run/step/
+  reset/stop/switch/create/rename/delete/load/config edits/
+  guest input are refused visibly so a completion can never
+  land on the wrong machine.
+
+Verification (headless; sandbox has no display): checkpoint
+store tests (branch/reopen, duplicate/rename, delete
+re-parenting, missing file, unknown-file import, legacy
+migration + rename safety, corrupt-index rebuild, name
+grammar, usage/delete); thread tests (take → run → restore
+rewinds pc/register/memory and re-arms a breakpoint;
+corrupt/truncated/RAM-mismatched restore leaves a running
+guest untouched and resumed; save-while-running resumes);
+app tests (monitor+GUI branching agreement, validation
+refusals + RAM/hart adoption, take refusals, delete
+re-parenting through the dialog, rename/switch/delete
+disposition). `cargo test --workspace` — **621 passed, 0
+failed** (baseline 603 at `873bf23a`; +18 new).
+`cargo clippy --workspace --all-targets` — 0 errors, only
+pre-existing warnings (rv-core/rv-devices, and the GUI
+large-enum-variant), none new. `rustfmt --check` clean on
+touched files. Visual proof is Joel's on-box run.
+
 ## Risky GUI rebuild stage 4 — Debug tab + monitor line (2026-12-12)
 
 Stage 4 of Joel's staged order: the Debug pane is the

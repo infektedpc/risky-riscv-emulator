@@ -45,6 +45,7 @@ use rv_devices::gdb::{format_pte_walk, GdbServer, CSR_REGS};
 use rv_devices::{InputEvent, SystemEmulator, SystemOutcome, SystemRunOptions};
 use rv_linux_user::{RunOptions, RunOutcome, UserEmulator};
 
+use crate::checkpoints::CheckpointMode;
 use crate::debug::{
     hexdump, parse_addr, parse_len, BreakpointCfg, DebugSnapshot, DebugStop, HartDebug,
     HartSummary, MemoryWindow, SnapshotRequest, WatchpointCfg,
@@ -237,17 +238,33 @@ pub enum Command {
     /// disassembly window, memory window) between chunks.
     DebugSnapshot(SnapshotRequest),
     /// Stage 4: one Emulator Log monitor line. Answered with
-    /// `Event::MonitorOutput`. (`savevm` is routed by the
-    /// shell to `SaveSnapshot` — it needs the machine's
-    /// snapshot directory, which the thread does not know.)
+    /// `Event::MonitorOutput`. (`savevm` and `checkpoints`
+    /// are routed by the shell — they need the machine's
+    /// checkpoint index, which the thread does not know.)
     Monitor {
         hart: usize,
         text: String,
     },
-    /// Stage 4 (`savevm <name>`): write a snapshot file of
-    /// the loaded system-mode guest.
-    SaveSnapshot {
+    /// Stage 5: write a checkpoint file of the loaded
+    /// system-mode guest. A running guest is paused for the
+    /// capture and resumed afterwards (also on failure, so a
+    /// refused save never changes execution); the reply
+    /// carries the metadata the shell indexes.
+    SaveCheckpoint {
         path: String,
+    },
+    /// Stage 5: restore a checkpoint file. The candidate
+    /// emulator is built and fully validated beside the
+    /// current guest and swapped in only on success, so a
+    /// corrupt file or a disk/RAM/hart mismatch leaves the
+    /// current guest untouched (and resumed if it was
+    /// running). Success lands paused at the restored state.
+    RestoreCheckpoint {
+        path: String,
+        disk: Option<Vec<u8>>,
+        disk_path: Option<String>,
+        settings: MachineSettings,
+        mode: CheckpointMode,
     },
     /// Stage 4: listen for a GDB client on 127.0.0.1:`port`
     /// (0 = ephemeral). The guest pauses; when a client
@@ -261,6 +278,36 @@ pub enum Command {
     /// because this thread is inside the stub's serve loop
     /// then and cannot read commands.)
     DetachGdb,
+}
+
+/// Stage 5: what a checkpoint save captured, for the shell's
+/// index record.
+#[derive(Debug, Clone)]
+pub struct CheckpointSaveInfo {
+    pub path: String,
+    pub size_bytes: u64,
+    pub ram_size: u64,
+    pub harts: usize,
+    pub disk_capacity_sectors: u64,
+    pub steps_at_save: u64,
+    pub mode: CheckpointMode,
+    /// The guest was running and has been resumed.
+    pub resumed: bool,
+}
+
+/// Stage 5: what a checkpoint restore landed, for the shell.
+#[derive(Debug, Clone)]
+pub struct CheckpointRestoreInfo {
+    pub mode: EmuMode,
+    pub entry: u64,
+    pub ram_size: u64,
+    pub harts: usize,
+    pub disk_capacity_sectors: u64,
+    pub steps_at_save: u64,
+    /// Restored UART output history, so the Serial pane shows
+    /// the guest as of the checkpoint, not the abandoned
+    /// timeline.
+    pub uart_output: Vec<u8>,
 }
 
 /// Events from the emulator thread to the UI thread.
@@ -298,6 +345,23 @@ pub enum Event {
     DebugSnapshot(Box<DebugSnapshot>),
     /// Stage 4: monitor output lines for the Emulator Log.
     MonitorOutput(Vec<String>),
+    /// Stage 5: checkpoint file written; index it.
+    CheckpointSaved(Box<CheckpointSaveInfo>),
+    /// Stage 5: checkpoint save refused/failed. `resumed`
+    /// says a running guest was put back to running.
+    CheckpointSaveFailed {
+        message: String,
+        resumed: bool,
+    },
+    /// Stage 5: checkpoint restored; guest paused there.
+    CheckpointRestored(Box<CheckpointRestoreInfo>),
+    /// Stage 5: restore refused/failed before any swap; the
+    /// previous guest is untouched (`resumed` when it was
+    /// running and has been put back to running).
+    CheckpointRestoreFailed {
+        message: String,
+        resumed: bool,
+    },
     /// Stage 4: the GDB stub is listening; the shell shows
     /// the connect command.
     GdbListening {
@@ -335,6 +399,16 @@ enum LoadSpec {
         disk: Option<Vec<u8>>,
         settings: MachineSettings,
     },
+    /// Stage 5: a restored checkpoint. Kept as the load spec
+    /// so thread-level Reset restores the same checkpoint
+    /// again (the shell's Reset still boots the config fresh).
+    Checkpoint {
+        path: String,
+        disk: Option<Vec<u8>>,
+        disk_path: Option<String>,
+        settings: MachineSettings,
+        mode: CheckpointMode,
+    },
 }
 
 impl LoadSpec {
@@ -343,6 +417,10 @@ impl LoadSpec {
             LoadSpec::User { .. } => EmuMode::User,
             LoadSpec::System { .. } => EmuMode::System,
             LoadSpec::Kernel { .. } => EmuMode::Kernel,
+            LoadSpec::Checkpoint { mode, .. } => match mode {
+                CheckpointMode::Kernel => EmuMode::Kernel,
+                CheckpointMode::System | CheckpointMode::Unknown => EmuMode::System,
+            },
         }
     }
 
@@ -352,6 +430,7 @@ impl LoadSpec {
             LoadSpec::User { .. } => None,
             LoadSpec::System { settings, .. } => Some(settings),
             LoadSpec::Kernel { settings, .. } => Some(settings),
+            LoadSpec::Checkpoint { settings, .. } => Some(settings),
         }
     }
 }
@@ -646,6 +725,197 @@ impl ThreadState {
         emu
     }
 
+    /// Build and fully restore a checkpoint into a candidate
+    /// emulator, without touching the current guest. Only a
+    /// candidate that survives header, checksum, payload, disk
+    /// capacity and device-shape validation is ever swapped in
+    /// by the caller — that is what makes a refused restore
+    /// leave the running guest exactly as it was.
+    fn build_checkpoint(
+        &self,
+        path: &str,
+        disk: &Option<Vec<u8>>,
+        disk_path: &Option<String>,
+        settings: &MachineSettings,
+        mode: CheckpointMode,
+    ) -> Result<(Loaded, CheckpointRestoreInfo), String> {
+        let bytes =
+            std::fs::read(path).map_err(|e| format!("cannot read checkpoint {path}: {e}"))?;
+        let header = rv_devices::snapshot::peek_header(&bytes)
+            .map_err(|e| format!("checkpoint {path}: {e}"))?;
+        if header.ram_size != settings.ram_size {
+            return Err(format!(
+                "checkpoint RAM size is {} bytes, restore was prepared for {} bytes",
+                header.ram_size, settings.ram_size
+            ));
+        }
+        if header.harts != settings.harts {
+            return Err(format!(
+                "checkpoint has {} hart(s), restore was prepared for {}",
+                header.harts, settings.harts
+            ));
+        }
+        let mut emu = self.build_system(settings, disk);
+        if let Some(disk_path) = disk_path {
+            emu.set_disk_path(disk_path.clone());
+        }
+        let info = emu
+            .restore_snapshot_bytes(&bytes, disk_path.as_deref())
+            .map_err(|e| format!("checkpoint {path}: {e}"))?;
+        let disk_capacity_sectors = emu.cpu.bus.inner().with_devices(|d| {
+            d.virtio[0]
+                .blk
+                .as_ref()
+                .map(|b| b.capacity_sectors)
+                .unwrap_or(0)
+        });
+        let restore = CheckpointRestoreInfo {
+            mode: match mode {
+                CheckpointMode::Kernel => EmuMode::Kernel,
+                CheckpointMode::System | CheckpointMode::Unknown => EmuMode::System,
+            },
+            entry: emu.cpu.pc,
+            ram_size: info.ram_size,
+            harts: info.harts,
+            disk_capacity_sectors,
+            steps_at_save: info.steps_at_save,
+            uart_output: emu.uart_output(),
+        };
+        Ok((Loaded::System(emu), restore))
+    }
+
+    /// Stage 5 checkpoint save. The thread only ever handles
+    /// this between run chunks, so the capture is at a clean
+    /// instruction boundary; a running guest is explicitly
+    /// paused for the write and resumed after it, success or
+    /// failure. The file lands via a temp sibling + rename, so
+    /// a failed write never leaves a truncated `.snap` that
+    /// reconciliation would import as a broken checkpoint.
+    fn save_checkpoint(&mut self, path: String, tx: &Sender<Event>) {
+        let was_running = self.running;
+        self.running = false;
+        let result = (|| -> Result<CheckpointSaveInfo, String> {
+            if self.gdb_listener.is_some() {
+                return Err(
+                    "GDB stub is listening — detach it before taking a checkpoint".to_string(),
+                );
+            }
+            let Some(Loaded::System(emu)) = &mut self.loaded else {
+                return Err(match &self.loaded {
+                    Some(Loaded::User(_)) => "checkpoints need a system-mode guest".to_string(),
+                    _ => "nothing loaded — nothing to checkpoint".to_string(),
+                });
+            };
+            if std::path::Path::new(&path).exists() {
+                return Err(format!("checkpoint file {path} already exists"));
+            }
+            let bytes = emu.save_snapshot_bytes();
+            let disk_capacity_sectors = emu.cpu.bus.inner().with_devices(|d| {
+                d.virtio[0]
+                    .blk
+                    .as_ref()
+                    .map(|b| b.capacity_sectors)
+                    .unwrap_or(0)
+            });
+            let steps_at_save =
+                emu.cpu.instret + emu.extra_cpus.iter().map(|c| c.instret).sum::<u64>();
+            let mode = match self.last_load.as_ref().map(|spec| spec.mode()) {
+                Some(EmuMode::Kernel) => CheckpointMode::Kernel,
+                _ => CheckpointMode::System,
+            };
+            let tmp = format!("{path}.tmp-{}", std::process::id());
+            let write = std::fs::write(&tmp, &bytes).and_then(|()| std::fs::rename(&tmp, &path));
+            if let Err(e) = write {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("cannot write checkpoint {path}: {e}"));
+            }
+            Ok(CheckpointSaveInfo {
+                path,
+                size_bytes: bytes.len() as u64,
+                ram_size: emu.ram_size,
+                harts: emu.hart_count(),
+                disk_capacity_sectors,
+                steps_at_save,
+                mode,
+                resumed: was_running,
+            })
+        })();
+        self.running = was_running && self.loaded.is_some();
+        self.send_status(tx);
+        match result {
+            Ok(info) => {
+                let _ = tx.send(Event::CheckpointSaved(Box::new(info)));
+            }
+            Err(message) => {
+                let _ = tx.send(Event::CheckpointSaveFailed {
+                    message,
+                    resumed: self.running,
+                });
+            }
+        }
+    }
+
+    /// Stage 5 checkpoint restore. Validation happens in a
+    /// candidate emulator (see `build_checkpoint`); the swap
+    /// is the last step and cannot fail. Armed breakpoints and
+    /// watchpoints persist and re-arm on the restored guest —
+    /// their addresses are how you debug the timeline you just
+    /// rewound to — while a one-shot run-until from the old
+    /// timeline is cleared.
+    fn restore_checkpoint(
+        &mut self,
+        path: String,
+        disk: Option<Vec<u8>>,
+        disk_path: Option<String>,
+        settings: MachineSettings,
+        mode: CheckpointMode,
+        tx: &Sender<Event>,
+    ) {
+        let was_running = self.running;
+        self.running = false;
+        if self.gdb_listener.is_some() {
+            self.running = was_running && self.loaded.is_some();
+            self.send_status(tx);
+            let _ = tx.send(Event::CheckpointRestoreFailed {
+                message: "GDB stub is listening — detach it before restoring a checkpoint"
+                    .to_string(),
+                resumed: self.running,
+            });
+            return;
+        }
+        match self.build_checkpoint(&path, &disk, &disk_path, &settings, mode) {
+            Ok((loaded, info)) => {
+                self.loaded = Some(loaded);
+                self.last_load = Some(LoadSpec::Checkpoint {
+                    path,
+                    disk,
+                    disk_path,
+                    settings,
+                    mode,
+                });
+                self.running = false;
+                self.run_until = None;
+                // The shell replaces the Serial pane with the
+                // restored UART history; the drain cursor starts
+                // after it so it is not emitted twice.
+                self.out_cursor = info.uart_output.len();
+                self.err_cursor = 0;
+                self.install_watchpoints();
+                self.send_status(tx);
+                self.maybe_frame(tx, true);
+                let _ = tx.send(Event::CheckpointRestored(Box::new(info)));
+            }
+            Err(message) => {
+                self.running = was_running && self.loaded.is_some();
+                self.send_status(tx);
+                let _ = tx.send(Event::CheckpointRestoreFailed {
+                    message,
+                    resumed: self.running,
+                });
+            }
+        }
+    }
+
     fn do_load(&mut self, spec: LoadSpec, tx: &Sender<Event>) {
         let mode = spec.mode();
         let loaded = match &spec {
@@ -690,6 +960,19 @@ impl ThreadState {
                     }
                 }
             }
+            LoadSpec::Checkpoint {
+                path,
+                disk,
+                disk_path,
+                settings,
+                mode,
+            } => match self.build_checkpoint(path, disk, disk_path, settings, *mode) {
+                Ok((loaded, _info)) => Some(loaded),
+                Err(e) => {
+                    let _ = tx.send(Event::Error(e));
+                    None
+                }
+            },
         };
         if let Some(loaded) = loaded {
             let entry = loaded.entry_pc();
@@ -1044,8 +1327,8 @@ impl ThreadState {
                 "  phys <addr> <len> — physical memory hexdump (len <= 4096)".to_string(),
                 "  mem <va> <len> — virtual memory hexdump (len <= 4096)".to_string(),
                 "  watch — list armed breakpoints and watchpoints".to_string(),
-                "  savevm <name> — save a named snapshot (Snapshots stage builds the tree)"
-                    .to_string(),
+                "  savevm <name> — take a named checkpoint in the Snapshots tree".to_string(),
+                "  checkpoints — list the machine's checkpoint tree".to_string(),
             ],
             ["watch"] => {
                 let mut out = Vec::new();
@@ -1194,8 +1477,9 @@ impl ThreadState {
                     None => err("nothing loaded".to_string()),
                 }
             }
-            ["savevm", ..] => err(
-                "savevm is routed by the shell; if you see this, the name was invalid".to_string(),
+            ["savevm", ..] | ["checkpoints"] | ["info", "checkpoints"] => err(
+                "checkpoint commands are routed by the shell; if you see this, the command was invalid"
+                    .to_string(),
             ),
             _ => err(format!(
                 "unknown monitor command: {} (try: help)",
@@ -1541,22 +1825,14 @@ impl ThreadState {
                 let lines = self.monitor(hart, &text);
                 let _ = tx.send(Event::MonitorOutput(lines));
             }
-            Command::SaveSnapshot { path } => match &self.loaded {
-                Some(Loaded::System(emu)) => match emu.save_snapshot_to(&path) {
-                    Ok(()) => {
-                        let _ = tx.send(Event::Note(format!("snapshot saved: {path}")));
-                    }
-                    Err(e) => {
-                        let _ = tx.send(Event::Error(format!("snapshot save failed: {e}")));
-                    }
-                },
-                Some(Loaded::User(_)) => {
-                    let _ = tx.send(Event::Error("snapshots need a system-mode guest".into()));
-                }
-                None => {
-                    let _ = tx.send(Event::Error("nothing loaded — nothing to snapshot".into()));
-                }
-            },
+            Command::SaveCheckpoint { path } => self.save_checkpoint(path, tx),
+            Command::RestoreCheckpoint {
+                path,
+                disk,
+                disk_path,
+                settings,
+                mode,
+            } => self.restore_checkpoint(path, disk, disk_path, settings, mode, tx),
             Command::AttachGdb { port } => match &self.loaded {
                 Some(Loaded::System(_)) => {
                     if self.gdb_listener.is_some() {
@@ -2708,22 +2984,249 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_file(&path);
-        tx.send(Command::SaveSnapshot {
+        tx.send(Command::SaveCheckpoint {
             path: path.display().to_string(),
         })
         .unwrap();
         let events = collect_until(&rx, Duration::from_secs(10), |e| {
-            matches!(e, Event::Note(m) if m.contains("saved")) || matches!(e, Event::Error(_))
+            matches!(e, Event::CheckpointSaved(_))
+                || matches!(e, Event::CheckpointSaveFailed { .. })
         });
         assert!(
             events
                 .iter()
-                .any(|e| matches!(e, Event::Note(m) if m.contains("saved"))),
+                .any(|e| matches!(e, Event::CheckpointSaved(_))),
             "save must narrate ({} events)",
             events.len()
         );
         let meta = std::fs::metadata(&path).expect("snapshot file exists");
         assert!(meta.len() > 0);
         let _ = std::fs::remove_file(&path);
+    }
+    fn debug_snapshot_at(
+        tx: &Sender<Command>,
+        rx: &Receiver<Event>,
+        mem_addr: u64,
+    ) -> DebugSnapshot {
+        tx.send(Command::DebugSnapshot(SnapshotRequest {
+            hart: 0,
+            disasm_anchor: None,
+            mem_addr,
+            mem_physical: false,
+        }))
+        .unwrap();
+        let events = collect_until(rx, Duration::from_secs(5), |e| {
+            matches!(e, Event::DebugSnapshot(_))
+        });
+        events
+            .iter()
+            .find_map(|e| match e {
+                Event::DebugSnapshot(s) => Some((**s).clone()),
+                _ => None,
+            })
+            .expect("debug snapshot")
+    }
+
+    #[test]
+    fn checkpoint_round_trip_rewinds_guest_and_rearms_breakpoints() {
+        let (tx, rx) = spawn_emulator();
+        let entry = load_synthetic(&tx, &rx);
+        // Run to the addi: a1=42 stored, pc at entry+0xc.
+        tx.send(Command::DebugRunUntil(entry + 0xc)).unwrap();
+        assert_eq!(
+            wait_debug_stop(&rx),
+            DebugStop::RunUntil {
+                addr: entry + 0xc,
+                hart: 0
+            }
+        );
+        let path = std::env::temp_dir().join(format!(
+            "rv64-emu-gui-checkpoint-roundtrip-{}.snap",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        tx.send(Command::SaveCheckpoint {
+            path: path.display().to_string(),
+        })
+        .unwrap();
+        let events = collect_until(&rx, Duration::from_secs(10), |e| {
+            matches!(e, Event::CheckpointSaved(_))
+                || matches!(e, Event::CheckpointSaveFailed { .. })
+        });
+        let saved = events
+            .iter()
+            .find_map(|e| match e {
+                Event::CheckpointSaved(info) => Some((**info).clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("checkpoint must save: {events:?}"));
+        assert_eq!(saved.ram_size, 16 * 1024 * 1024);
+        assert_eq!(saved.harts, 1);
+        assert!(!saved.resumed, "paused guest stays paused");
+        // Run on: a1 becomes 43, pc spins at entry+0x10.
+        tx.send(Command::Run).unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        tx.send(Command::Pause).unwrap();
+        let snap = debug_snapshot_at(&tx, &rx, entry + 0x1000);
+        let sel = snap.selected.expect("selected hart");
+        assert_eq!(sel.pc, entry + 0x10);
+        assert_eq!(sel.regs[11], 43, "a1 ran on past the checkpoint");
+        // Arm a breakpoint on the spin loop, then restore:
+        // breakpoints persist and re-arm on the rewound guest.
+        tx.send(Command::DebugArm {
+            breakpoints: vec![BreakpointCfg {
+                id: 9,
+                addr: entry + 0x10,
+                enabled: true,
+                hits: 0,
+            }],
+            watchpoints: Vec::new(),
+        })
+        .unwrap();
+        tx.send(Command::RestoreCheckpoint {
+            path: path.display().to_string(),
+            disk: None,
+            disk_path: None,
+            settings: MachineSettings {
+                ram_size: 16 * 1024 * 1024,
+                ..Default::default()
+            },
+            mode: CheckpointMode::System,
+        })
+        .unwrap();
+        let events = collect_until(&rx, Duration::from_secs(10), |e| {
+            matches!(e, Event::CheckpointRestored(_))
+                || matches!(e, Event::CheckpointRestoreFailed { .. })
+        });
+        let restored = events
+            .iter()
+            .find_map(|e| match e {
+                Event::CheckpointRestored(info) => Some((**info).clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("checkpoint must restore: {events:?}"));
+        assert_eq!(restored.entry, entry + 0xc, "pc rewound");
+        assert_eq!(restored.steps_at_save, saved.steps_at_save);
+        let snap = debug_snapshot_at(&tx, &rx, entry + 0x1000);
+        let sel = snap.selected.expect("selected hart");
+        assert_eq!(sel.pc, entry + 0xc);
+        assert_eq!(sel.regs[11], 42, "a1 rewound");
+        assert_eq!(
+            snap.memory.expect("memory window").bytes[0],
+            Some(42),
+            "stored value rewound"
+        );
+        // The armed breakpoint fires on the restored timeline.
+        tx.send(Command::Run).unwrap();
+        assert_eq!(
+            wait_debug_stop(&rx),
+            DebugStop::Breakpoint {
+                id: 9,
+                addr: entry + 0x10,
+                hart: 0
+            }
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn corrupt_or_mismatched_restore_leaves_running_guest_untouched() {
+        let (tx, rx) = spawn_emulator();
+        let entry = load_synthetic(&tx, &rx);
+        tx.send(Command::DebugRunUntil(entry + 0xc)).unwrap();
+        let _ = wait_debug_stop(&rx);
+        let dir = std::env::temp_dir().join(format!(
+            "rv64-emu-gui-checkpoint-corrupt-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("good.snap");
+        // Save while running: pause -> save -> resume.
+        tx.send(Command::Run).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        tx.send(Command::SaveCheckpoint {
+            path: good.display().to_string(),
+        })
+        .unwrap();
+        let events = collect_until(&rx, Duration::from_secs(10), |e| {
+            matches!(e, Event::CheckpointSaved(_))
+                || matches!(e, Event::CheckpointSaveFailed { .. })
+        });
+        let saved = events
+            .iter()
+            .find_map(|e| match e {
+                Event::CheckpointSaved(info) => Some((**info).clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("running save must succeed: {events:?}"));
+        assert!(saved.resumed, "running guest resumed after save");
+        // Corrupt copy: flip a payload byte (checksum catches
+        // it) and a truncated copy.
+        let mut bytes = std::fs::read(&good).unwrap();
+        let mid = bytes.len() / 2;
+        bytes[mid] ^= 0xff;
+        let corrupt = dir.join("corrupt.snap");
+        std::fs::write(&corrupt, &bytes).unwrap();
+        let truncated = dir.join("truncated.snap");
+        std::fs::write(&truncated, &bytes[..64]).unwrap();
+        for (path, settings, needle) in [
+            (
+                corrupt.clone(),
+                MachineSettings {
+                    ram_size: 16 * 1024 * 1024,
+                    ..Default::default()
+                },
+                "checkpoint",
+            ),
+            (
+                truncated.clone(),
+                MachineSettings {
+                    ram_size: 16 * 1024 * 1024,
+                    ..Default::default()
+                },
+                "checkpoint",
+            ),
+            (
+                good.clone(),
+                MachineSettings {
+                    ram_size: 32 * 1024 * 1024,
+                    ..Default::default()
+                },
+                "RAM size",
+            ),
+        ] {
+            // Guest is running (spin loop, a1=43); a refused
+            // restore must leave it running and untouched.
+            tx.send(Command::RestoreCheckpoint {
+                path: path.display().to_string(),
+                disk: None,
+                disk_path: None,
+                settings,
+                mode: CheckpointMode::System,
+            })
+            .unwrap();
+            let events = collect_until(&rx, Duration::from_secs(10), |e| {
+                matches!(e, Event::CheckpointRestoreFailed { .. })
+                    || matches!(e, Event::CheckpointRestored(_))
+            });
+            let (message, resumed) = events
+                .iter()
+                .find_map(|e| match e {
+                    Event::CheckpointRestoreFailed { message, resumed } => {
+                        Some((message.clone(), *resumed))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("restore must refuse: {events:?}"));
+            assert!(message.contains(needle), "{message}");
+            assert!(resumed, "running guest resumed after refusal");
+        }
+        tx.send(Command::Pause).unwrap();
+        let snap = debug_snapshot_at(&tx, &rx, entry + 0x1000);
+        let sel = snap.selected.expect("selected hart");
+        assert_eq!(sel.pc, entry + 0x10, "guest never rewound");
+        assert_eq!(sel.regs[11], 43, "guest state untouched");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

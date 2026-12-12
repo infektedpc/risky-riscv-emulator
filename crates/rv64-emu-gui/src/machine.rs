@@ -16,8 +16,53 @@
 //! missing fields (defaults fill in).
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+
+static MACHINE_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// A fresh stable machine id. This is an identity for local
+/// files, not a security token: time + pid + counter + name is
+/// ample, and loading also repairs duplicates defensively.
+pub fn new_machine_id(name: &str) -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let counter = MACHINE_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let seed = now
+        ^ (u64::from(std::process::id()) << 32)
+        ^ counter.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ fnv1a64(name.as_bytes());
+    format!("m-{seed:016x}")
+}
+
+/// Deterministic id for a pre-stage-5 config with no id. It is
+/// derived from the name only until the next persist; after
+/// that the stored id is authoritative and rename-safe.
+pub fn legacy_machine_id(name: &str) -> String {
+    format!("legacy-{:016x}", fnv1a64(name.as_bytes()))
+}
+
+/// True when an id is safe to use as one path component.
+pub fn valid_machine_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 80
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+}
 
 /// Which kind of program a machine loads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -164,6 +209,14 @@ pub fn parse_mac(text: &str) -> Result<[u8; 6], String> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MachineConfig {
+    /// Stable identity for on-disk per-machine data (stage 5
+    /// checkpoints). Renaming the machine never changes this,
+    /// so its checkpoint tree cannot be orphaned by a rename.
+    /// Older config files have no id; loading derives a
+    /// deterministic legacy id from the name and the next
+    /// persist makes it permanent.
+    #[serde(default)]
+    pub id: String,
     pub name: String,
     pub kind: LoadKind,
     /// ELF program path (user mode and bare-metal kinds).
@@ -191,6 +244,7 @@ pub struct MachineConfig {
 impl Default for MachineConfig {
     fn default() -> Self {
         Self {
+            id: String::new(),
             name: String::new(),
             kind: LoadKind::Kernel,
             elf_path: String::new(),
@@ -211,6 +265,7 @@ impl Default for MachineConfig {
 impl MachineConfig {
     pub fn new(name: String, kind: LoadKind) -> Self {
         Self {
+            id: new_machine_id(&name),
             name,
             kind,
             ..Self::default()
@@ -434,11 +489,26 @@ pub fn load_machines(path: &Path) -> LoadedMachines {
     }
     let mut machines: Vec<Machine> = file.machines.into_iter().map(Machine::new).collect();
     // Defensive fix-ups for hand-edited files: nameless machines
-    // get a suggested name; out-of-range sizes clamp to what
-    // the emulator accepts (the CLI's --ram-mb range, --smp cap).
+    // get a suggested name; missing/unsafe/duplicate stable ids
+    // are repaired; out-of-range sizes clamp to what the
+    // emulator accepts (the CLI's --ram-mb range, --smp cap).
+    let mut warning = None;
     for i in 0..machines.len() {
         if machines[i].config.name.trim().is_empty() {
             machines[i].config.name = suggested_name(&machines);
+        }
+        if !valid_machine_id(&machines[i].config.id) {
+            machines[i].config.id = legacy_machine_id(&machines[i].config.name);
+        }
+        if machines[..i]
+            .iter()
+            .any(|m| m.config.id == machines[i].config.id)
+        {
+            machines[i].config.id = new_machine_id(&machines[i].config.name);
+            warning = Some(
+                "duplicate machine id in config repaired; checkpoint storage for the duplicate was given a fresh identity"
+                    .to_string(),
+            );
         }
         machines[i].config.harts = machines[i].config.harts.clamp(1, 16);
         machines[i].config.ram_mb = machines[i].config.ram_mb.clamp(16, 65536);
@@ -447,7 +517,7 @@ pub fn load_machines(path: &Path) -> LoadedMachines {
     LoadedMachines {
         machines,
         active,
-        warning: None,
+        warning,
     }
 }
 
@@ -613,6 +683,7 @@ mod tests {
         assert_eq!(cfg.engine, Engine::Interpreter);
         assert_eq!(cfg.net_mac, "52:54:00:12:34:56");
         assert_eq!(cfg.sound_backend, SoundBackendCfg::Sink);
+        assert_eq!(cfg.id, legacy_machine_id("old"));
         std::fs::remove_file(&path).unwrap();
     }
 

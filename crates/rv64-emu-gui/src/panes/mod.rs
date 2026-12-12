@@ -28,6 +28,7 @@ pub mod display;
 pub mod hardware;
 pub mod log;
 pub mod serial;
+pub mod snapshots;
 
 /// One pane of the shell. The active pane fills the main area;
 /// both tab strips select from this set.
@@ -38,6 +39,7 @@ pub enum PaneId {
     Log,
     Debug,
     Hardware,
+    Snapshots,
 }
 
 impl PaneId {
@@ -49,12 +51,13 @@ impl PaneId {
             PaneId::Log => "Emulator Log",
             PaneId::Debug => "Debug",
             PaneId::Hardware => "Hardware",
+            PaneId::Snapshots => "Snapshots",
         }
     }
 
     /// Title-bar panes detach into their own windows;
-    /// main-strip panes (Hardware, later Snapshots and
-    /// Performance) never do.
+    /// main-strip panes (Hardware and Snapshots; Performance
+    /// joins in stage 6) never do.
     pub fn detachable(self) -> bool {
         TITLE_TABS.iter().any(|tab| tab.id == self)
     }
@@ -80,11 +83,16 @@ pub const TITLE_TABS: &[TabDef] = &[
     TabDef { id: PaneId::Debug },
 ];
 
-/// Main-area strip (never detaches). Snapshots (stage 5) and
-/// Performance (stage 6) append here when they land.
-pub const MAIN_TABS: &[TabDef] = &[TabDef {
-    id: PaneId::Hardware,
-}];
+/// Main-area strip (never detaches). Performance appends
+/// here in stage 6.
+pub const MAIN_TABS: &[TabDef] = &[
+    TabDef {
+        id: PaneId::Hardware,
+    },
+    TabDef {
+        id: PaneId::Snapshots,
+    },
+];
 
 /// Which title-bar panes currently live in their own window
 /// instead of the tab bar (stage 2).
@@ -221,6 +229,7 @@ mod tests {
             PaneId::Log,
             PaneId::Debug,
             PaneId::Hardware,
+            PaneId::Snapshots,
         ] {
             assert!(seen.contains(&id), "{id:?} must have a tab");
             assert!(!id.label().is_empty());
@@ -259,8 +268,11 @@ mod tests {
     fn main_strip_panes_never_detach() {
         let mut homes = PaneHomes::new();
         assert!(!PaneId::Hardware.detachable());
+        assert!(!PaneId::Snapshots.detachable());
         assert!(!homes.detach(PaneId::Hardware));
+        assert!(!homes.detach(PaneId::Snapshots));
         assert!(!homes.is_detached(PaneId::Hardware));
+        assert!(!homes.is_detached(PaneId::Snapshots));
         assert!(homes.detached_panes().is_empty());
     }
 
@@ -296,15 +308,15 @@ mod tests {
     }
 
     #[test]
-    fn stage1_strip_membership_matches_the_plan() {
-        // Title strip: the four panes that exist today. No
-        // Console (stage 7), no Snapshots/Performance yet.
+    fn strip_membership_matches_the_plan() {
+        // Title strip: the four detachable panes. No Console
+        // (stage 7) or Performance (stage 6) yet.
         let title: Vec<PaneId> = TITLE_TABS.iter().map(|t| t.id).collect();
         assert_eq!(
             title,
             vec![PaneId::Display, PaneId::Serial, PaneId::Log, PaneId::Debug]
         );
         let main: Vec<PaneId> = MAIN_TABS.iter().map(|t| t.id).collect();
-        assert_eq!(main, vec![PaneId::Hardware]);
+        assert_eq!(main, vec![PaneId::Hardware, PaneId::Snapshots]);
     }
 }

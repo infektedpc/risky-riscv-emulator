@@ -1,4 +1,5 @@
 mod app;
+mod checkpoints;
 mod debug;
 mod disasm;
 mod emu_thread;

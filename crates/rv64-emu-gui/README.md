@@ -6,7 +6,7 @@ Part of the `risky-riscv-emulator` monorepo workspace.
 
 ## Status
 
-Stages 1–2 of the Risky GUI rebuild (spec: `risky-gui-mockup.html`
+Stages 1–5 of the Risky GUI rebuild (spec: `risky-gui-mockup.html`
 in the emulator goal folder; Joel's order 2026-12-11: "build it
 start stage one do it in order that does much less rewriting as
 possible"). The window is a machine manager:
@@ -27,8 +27,9 @@ possible"). The window is a machine manager:
   compositor owns window moves; no global pointer or window
   positions reach the app), so docking is button/double-click/
   close.
-- **Main area:** Hardware — the active machine's settings form.
-  (Snapshots and Performance tabs append in stages 5–6.)
+- **Main area:** Hardware (device tree, stage 3) and Snapshots
+  (named checkpoints in a branching tree, stage 5).
+  (Performance appends in stage 6.) Neither detaches.
 - **Toolbar:** one Run/Pause toggle whose label and color follow
   state, Step, Reset, Stop, Speed + Budget + Apply.
 - **Status bar:** state, real MIPS from instret deltas, hart /
@@ -42,8 +43,7 @@ The schema is complete now — name, load kind (user ELF / bare-metal
 ELF / Linux kernel), ELF path, kernel path, initrd path, disk path,
 bootargs, RAM MiB, hart count, engine (interpreter/JIT), net
 backend + MAC, sound backend — and **every field is honored at
-load**. Later stages (Hardware device tree, Debug tab, snapshots,
-performance, console + power states) slot in
+load**. Later stages (performance, console + power states) slot in
 without migrating the file or rewriting the panes: panes are
 self-contained modules with their own state and message types.
 
@@ -85,9 +85,32 @@ self-contained modules with their own state and message types.
   relative motion; **Keyboard → guest** arms host-key forwarding
   to virtio-input; **Send Ctrl+Alt+Del** sends that sequence.
 - **Emulator Log** records load/run/pause/fault/machine events
-  with a level filter and Clear. **Debug** shows pc, privilege,
-  cycles, instret and the register file of the current hart
-  (hart picker, disassembly, memory and breakpoints are stage 4).
+  with a level filter, Clear, and a typed monitor line (`help`,
+  `info registers`, `pte`, `phys`, `watch`, `savevm <name>`,
+  `checkpoints`). **Debug** is four synced panes (registers,
+  disassembly, memory, breakpoints/watchpoints) tracking a
+  selected hart, plus GDB stub attach (stage 4).
+- **Snapshots** is the checkpoint tree: named checkpoints with
+  timestamps, sizes and parent/branch structure; the node the
+  guest descends from is marked. **+ Take checkpoint** (or
+  monitor `savevm <name>`) branches from the current node;
+  running guests pause → save → resume, paused/finished guests
+  save in place. **Restore** validates disk identity, RAM,
+  harts and file integrity before touching the guest, lands
+  paused, and adopts the checkpoint's RAM/hart settings into
+  the machine config; diverged state asks first. Delete
+  re-parents children; rename is in place. Checkpoints are
+  whole-RAM and uncompressed (about RAM size each; sizes and
+  total are shown). Storage:
+  `$XDG_CONFIG_HOME/rv64-emu-gui/snapshots/<machine-id>/`
+  (`index.json` + one `.snap` per checkpoint), keyed by the
+  machine's stable id so renames never orphan them; stage-4
+  `savevm` directories migrate in. A hand-deleted `.snap` shows
+  as a missing node, never a crash; a hand-copied `.snap`
+  imports as a root on refresh. Deleting a machine keeps its
+  checkpoints on disk unless the dialog box says delete them
+  too. Armed breakpoints/watchpoints persist and re-arm across
+  a restore; a one-shot run-until is cleared.
 
 ## Build
 
@@ -115,8 +138,13 @@ verification.
   persistence (XDG JSON, versioned, tolerant).
 - `src/theme.rs` — the mockup palette, custom libcosmic theme,
   shell style helpers.
+- `src/checkpoints.rs` — checkpoint index/tree storage:
+  per-machine `index.json` + `.snap` files, reconciliation with
+  the directory (missing/imported/corrupt handling), stage-4
+  legacy migration.
 - `src/panes/` — self-contained panes (Display, Serial, Log,
-  Debug, Hardware) with their own state/message types; detach/
+  Debug, Hardware, Snapshots) with their own state/message
+  types; detach/
   dock moves only which window renders a pane. Tab strips and
   the `PaneHomes` detach/dock state model are data in
   `src/panes/mod.rs`.
@@ -133,5 +161,5 @@ verification.
   not need the binary present to build.
 
 GUI-only dependencies: `serde` + `serde_json` for machine config
-persistence (already in the workspace lockfile via libcosmic). The
+and checkpoint index persistence (already in the workspace lockfile via libcosmic). The
 core crates stay zero-dependency.

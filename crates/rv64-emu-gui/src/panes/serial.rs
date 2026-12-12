@@ -72,6 +72,14 @@ impl SerialPane {
         self.terminal.clear();
     }
 
+    /// Replace the terminal with a checkpoint's restored
+    /// UART history (stage 5): output from the abandoned
+    /// timeline must not linger above the rewound guest.
+    pub fn replace_output(&mut self, bytes: &[u8]) {
+        self.terminal.clear();
+        self.push_output(bytes);
+    }
+
     /// Wipe output and input (Stop, machine switch).
     pub fn clear(&mut self) {
         self.terminal.clear();

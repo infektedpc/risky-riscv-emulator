@@ -16,9 +16,10 @@
 //!   `+ New machine`. One machine instance runs at a time;
 //!   switching is refused while a guest is loaded (Stop first)
 //!   so a running guest is never silently killed.
-//! * Main area: the Hardware device tree (stage 3; Snapshots
-//!   and Performance tabs append in stages 5–6) sharing the
-//!   panel area with the title-bar panes.
+//! * Main area: the Hardware device tree (stage 3) and the
+//!   Snapshots checkpoint tree (stage 5; Performance appends
+//!   in stage 6) sharing the panel area with the title-bar
+//!   panes.
 //! * Status bar: state, real MIPS from instret deltas, hart /
 //!   mode / satp, device indicators showing real attached
 //!   state, and the note line.
@@ -55,6 +56,16 @@
 //! detached cannot corrupt the machine configs (they are
 //! saved on every mutation, homes never enter the file).
 //!
+//! Stage 5: named checkpoints in a branching tree
+//! ([`crate::checkpoints`]), keyed by each machine's stable
+//! id so renames never orphan them. Taking pauses a running
+//! guest, saves, and resumes it; restoring validates disk,
+//! RAM, harts and file integrity in a candidate emulator
+//! before any swap, lands paused, and adopts the
+//! checkpoint's RAM/hart settings into the machine config.
+//! The monitor's `savevm`/`checkpoints` and the Snapshots
+//! tab share the one index.
+//!
 //! The GUI cannot run in the sandbox (no display / Wayland
 //! compositor); verification there is build / test / clippy /
 //! fmt plus the headless tests. Joel's on-box run is the
@@ -70,6 +81,11 @@ use cosmic::iced::{event, keyboard, mouse, window, Length, Point};
 use cosmic::widget::{self, Id as WidgetId};
 use cosmic::{Application, Element};
 
+use crate::checkpoints::{
+    checkpoint_disk_usage, delete_machine_checkpoints, format_size, format_timestamp_utc,
+    legacy_dir_name, machine_checkpoint_dir, now_unix_ms, read_snapshot_header,
+    validate_checkpoint_name, CheckpointMode, CheckpointRecord, CheckpointStore, FileState,
+};
 use crate::emu_thread::{spawn_emulator_with_detach, Command, EmuMode, Event, StatusSnapshot};
 use crate::host_ram;
 use crate::machine::{
@@ -78,7 +94,7 @@ use crate::machine::{
 use crate::panes::{self, PaneHomes, PaneId};
 use crate::panes::{
     debug::DebugPane, display::DisplayPane, hardware::HardwarePane, log::LogPane,
-    serial::SerialPane,
+    serial::SerialPane, snapshots::SnapshotsPane,
 };
 use crate::theme;
 
@@ -116,12 +132,16 @@ pub enum Message {
     DialogKindSelected(LoadKind),
     DialogConfirm,
     DialogCancel,
+    /// Delete-machine dialog: also delete its checkpoints?
+    /// Default off — checkpoints are kept on disk.
+    DialogDeleteCheckpoints(bool),
     // Pane messages.
     Display(crate::panes::display::Message),
     Serial(crate::panes::serial::Message),
     Log(crate::panes::log::Message),
     Debug(crate::panes::debug::Message),
     Hardware(crate::panes::hardware::Message),
+    Snapshots(crate::panes::snapshots::Message),
     // File dialogs (Browse pickers). Picked = fill the config
     // field and load; cancelled = change nothing; failed = note.
     ElfFilePicked(Option<String>),
@@ -182,7 +202,58 @@ enum DialogState {
         name: String,
         error: Option<String>,
     },
-    DeleteConfirm,
+    /// Delete the active machine. Checkpoints are kept on
+    /// disk unless `delete_checkpoints` is checked — never
+    /// silent data loss either way; the dialog states the
+    /// count and size.
+    DeleteConfirm {
+        delete_checkpoints: bool,
+        checkpoint_count: usize,
+        checkpoint_bytes: u64,
+    },
+    /// Delete one checkpoint (children re-parent).
+    CheckpointDelete {
+        id: String,
+        name: String,
+        children: usize,
+    },
+    /// Restore over a diverged guest state.
+    CheckpointRestore {
+        id: String,
+        name: String,
+    },
+}
+
+/// A checkpoint take/restore in flight on the emulator
+/// thread. While one is pending, anything that could change
+/// the machine/guest underneath it is refused visibly, so
+/// the completion can never land on the wrong machine.
+#[derive(Debug, Clone)]
+enum PendingCheckpoint {
+    Take {
+        name: String,
+        parent: Option<String>,
+        disk_path: Option<String>,
+        via_monitor: bool,
+    },
+    Restore {
+        id: String,
+        name: String,
+        disk_path: Option<String>,
+        adopt_ram_mb: Option<u64>,
+        adopt_harts: Option<u32>,
+    },
+}
+
+impl PendingCheckpoint {
+    fn label(&self) -> String {
+        match self {
+            PendingCheckpoint::Take { name, .. } => format!("taking checkpoint '{name}'"),
+            PendingCheckpoint::Restore { name, .. } => {
+                format!("restoring checkpoint '{name}'")
+            }
+        }
+    }
 }
 
 /// Real MIPS from instret deltas between status snapshots,
@@ -354,6 +425,23 @@ pub struct App {
     log: LogPane,
     debug: DebugPane,
     hardware: HardwarePane,
+    snapshots: SnapshotsPane,
+    /// Active machine's checkpoint index + tree (stage 5).
+    checkpoint_store: CheckpointStore,
+    /// Checkpoint the loaded guest descends from, if any.
+    checkpoint_current: Option<String>,
+    /// Loaded guest state is not exactly at
+    /// `checkpoint_current` (it has run on, or never came
+    /// from a checkpoint).
+    checkpoint_dirty: bool,
+    pending_checkpoint: Option<PendingCheckpoint>,
+    /// Disk path the loaded guest actually booted with (the
+    /// config field may have been edited since); recorded
+    /// into checkpoints so restore can demand the same disk.
+    loaded_disk_path: Option<String>,
+    /// Disk path of the load command most recently sent,
+    /// applied to `loaded_disk_path` when it lands.
+    pending_loaded_disk_path: Option<String>,
     dialog: Option<DialogState>,
     /// Run was pressed while powered off / finished: start the
     /// guest as soon as its load lands.
@@ -444,6 +532,518 @@ impl App {
         self.log.error(text.clone());
         self.note = format!("Error: {text}");
     }
+
+    /// Directory holding machines.json and snapshots/.
+    fn config_dir(&self) -> PathBuf {
+        self.config_path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    /// Open the active machine's checkpoint store (machine
+    /// switch / create / delete / startup): tree follows the
+    /// selected machine, current marker is its last lineage,
+    /// no guest is loaded for it under the one-instance rule.
+    fn open_checkpoint_store(&mut self) {
+        let config_dir = self.config_dir();
+        let config = self.active_config().clone();
+        self.checkpoint_store = CheckpointStore::open(&config_dir, &config);
+        self.checkpoint_current = self.checkpoint_store.current_id().map(str::to_string);
+        self.checkpoint_dirty = false;
+        self.snapshots.set_notice(None);
+        self.snapshots
+            .set_name_draft(self.checkpoint_store.suggested_name(now_unix_ms()));
+        self.snapshots.sync_selection(&self.checkpoint_store);
+        if let Some(warning) = self.checkpoint_store.warning().map(str::to_string) {
+            self.log.warn(format!("checkpoints: {warning}"));
+        }
+    }
+
+    /// Refuse an action while a checkpoint take/restore is in
+    /// flight. Returns true when refused (note + log + pane).
+    fn refuse_if_checkpoint_pending(&mut self, action: &str) -> bool {
+        let Some(pending) = &self.pending_checkpoint else {
+            return false;
+        };
+        let msg = format!(
+            "Cannot {action} while {} — wait for it to finish.",
+            pending.label()
+        );
+        self.snapshots.set_notice(Some(msg.clone()));
+        self.note_warn(msg);
+        true
+    }
+
+    fn mark_checkpoint_dirty(&mut self) {
+        if self.loaded_mode.is_some() {
+            self.checkpoint_dirty = true;
+        }
+    }
+
+    fn snapshots_guest_state(&self) -> crate::panes::snapshots::GuestState {
+        use crate::panes::snapshots::GuestState;
+        if self.debug.gdb_state() != crate::panes::debug::GdbUiState::Off {
+            return GuestState::Gdb;
+        }
+        match self.loaded_mode {
+            None => GuestState::None,
+            Some(EmuMode::User) => GuestState::User,
+            Some(EmuMode::System) | Some(EmuMode::Kernel) => match self.active_state() {
+                MachineState::Running => GuestState::Running,
+                MachineState::Finished => GuestState::Finished,
+                MachineState::Paused | MachineState::PoweredOff => GuestState::Paused,
+            },
+        }
+    }
+
+    /// Take a checkpoint of the loaded guest under `name`
+    /// (Snapshots tab and monitor `savevm` share this path, so
+    /// both land in the same tree under the same parent).
+    /// Running guests pause → save → resume in the thread;
+    /// paused/finished guests save in place.
+    fn take_checkpoint(&mut self, name: String, via_monitor: bool) {
+        use crate::panes::snapshots::GuestState;
+        let refuse = |app: &mut App, msg: String| {
+            app.snapshots.set_notice(Some(msg.clone()));
+            if via_monitor {
+                app.log.error(format!("error: {msg}"));
+            }
+            app.note_warn(msg);
+        };
+        if self.pending_checkpoint.is_some() {
+            let label = self.pending_checkpoint.as_ref().unwrap().label();
+            refuse(self, format!("cannot take a checkpoint while {label}"));
+            return;
+        }
+        // Reconcile first: a hand-copied .snap or a savevm
+        // from another session must be seen before duplicate
+        // checks run.
+        self.checkpoint_store.refresh();
+        self.snapshots.sync_selection(&self.checkpoint_store);
+        let name = match validate_checkpoint_name(&name) {
+            Ok(name) => name,
+            Err(e) => {
+                refuse(self, format!("checkpoint name refused: {e}"));
+                return;
+            }
+        };
+        if self.checkpoint_store.name_exists(&name, None) {
+            refuse(
+                self,
+                format!(
+                    "checkpoint '{name}' already exists for {} — pick another name",
+                    self.active_config().name
+                ),
+            );
+            return;
+        }
+        match self.snapshots_guest_state() {
+            GuestState::None => {
+                refuse(
+                    self,
+                    "no guest loaded — nothing to checkpoint. Load the machine first.".to_string(),
+                );
+                return;
+            }
+            GuestState::User => {
+                refuse(
+                    self,
+                    "checkpoints need a system-mode guest; the loaded guest is user-mode."
+                        .to_string(),
+                );
+                return;
+            }
+            GuestState::Gdb => {
+                refuse(
+                    self,
+                    "GDB stub is listening — detach it before taking a checkpoint.".to_string(),
+                );
+                return;
+            }
+            GuestState::Running | GuestState::Paused | GuestState::Finished => {}
+        }
+        let created = now_unix_ms();
+        let id = self.checkpoint_store.allocate_id(&name, created);
+        let file = format!("{id}.snap");
+        let path = self.checkpoint_store.dir().join(&file);
+        if let Some(parent) = path.parent() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                refuse(
+                    self,
+                    format!(
+                        "cannot create checkpoint directory {}: {e}",
+                        parent.display()
+                    ),
+                );
+                return;
+            }
+        }
+        let parent = self.checkpoint_current.clone();
+        let parent_name = parent
+            .as_deref()
+            .and_then(|id| self.checkpoint_store.record(id))
+            .map(|r| r.name.clone());
+        let running = self.active_state() == MachineState::Running;
+        self.pending_checkpoint = Some(PendingCheckpoint::Take {
+            name: name.clone(),
+            parent,
+            disk_path: self.loaded_disk_path.clone(),
+            via_monitor,
+        });
+        let msg = if running {
+            format!(
+                "Taking checkpoint '{name}'{} — pausing the guest, saving, then resuming it…",
+                parent_name
+                    .map(|p| format!(" (branching from '{p}')"))
+                    .unwrap_or_default()
+            )
+        } else {
+            format!(
+                "Taking checkpoint '{name}'{}…",
+                parent_name
+                    .map(|p| format!(" (branching from '{p}')"))
+                    .unwrap_or_default()
+            )
+        };
+        self.snapshots.set_notice(Some(msg.clone()));
+        self.note_info(msg);
+        self.send(Command::SaveCheckpoint {
+            path: path.display().to_string(),
+        });
+    }
+
+    /// Validate a restore against the machine config and the
+    /// file on disk, before anything touches the guest.
+    /// RAM/harts are adopted from the checkpoint (the
+    /// friendlier choice; the UI and log say so); the disk
+    /// must match exactly, because disk bytes are not in the
+    /// snapshot. Imported files with unknown disk metadata
+    /// are prepared with the configured disk and validated
+    /// for real in the candidate emulator.
+    fn prepare_restore(&self, record: &CheckpointRecord) -> Result<PreparedRestore, String> {
+        if self.checkpoint_store.file_state(record) == FileState::Missing {
+            return Err(format!(
+                "checkpoint '{}' file {} is missing from {} — restore refused; \
+                 the node stays in the tree until you delete it",
+                record.name,
+                record.file,
+                self.checkpoint_store.dir().display()
+            ));
+        }
+        let path = self.checkpoint_store.path_for(record);
+        let header = read_snapshot_header(&path)
+            .map_err(|e| format!("checkpoint '{}': {e}", record.name))?;
+        if header.ram_size != record.ram_size || header.harts != record.harts {
+            return Err(format!(
+                "checkpoint '{}' index says {} bytes RAM / {} hart(s) but the file \
+                 header says {} bytes / {} — refusing to guess which is right",
+                record.name, record.ram_size, record.harts, header.ram_size, header.harts
+            ));
+        }
+        let mib = 1024 * 1024;
+        if header.ram_size % mib != 0 {
+            return Err(format!(
+                "checkpoint '{}' RAM size {} bytes is not a whole number of MiB; \
+                 the machine config cannot adopt it",
+                record.name, header.ram_size
+            ));
+        }
+        let ram_mb = header.ram_size / mib;
+        if !(16..=65536).contains(&ram_mb) {
+            return Err(format!(
+                "checkpoint '{}' RAM size {ram_mb} MiB is outside the supported \
+                 16..=65536 MiB range",
+                record.name
+            ));
+        }
+        if !(1..=16).contains(&header.harts) {
+            return Err(format!(
+                "checkpoint '{}' has {} hart(s), outside the supported 1..=16 range",
+                record.name, header.harts
+            ));
+        }
+        let cfg = self.active_config();
+        let mut settings = cfg.settings()?;
+        settings.ram_size = header.ram_size;
+        settings.harts = header.harts;
+        let cfg_disk = cfg.disk_path.trim().to_string();
+        let (disk, disk_path) = if record.mode == CheckpointMode::Unknown {
+            // Imported file: disk metadata unknown. Prepare
+            // with the configured disk (if any); the candidate
+            // restore checks the real capacity and refuses
+            // specifically, guest untouched.
+            if cfg_disk.is_empty() {
+                (None, None)
+            } else {
+                let bytes = std::fs::read(&cfg_disk)
+                    .map_err(|e| format!("cannot read disk {cfg_disk}: {e}"))?;
+                (Some(bytes), Some(cfg_disk))
+            }
+        } else if record.disk_capacity_sectors > 0 {
+            let Some(expected) = &record.disk_path else {
+                return Err(format!(
+                    "checkpoint '{}' was taken with a {}-sector disk but its path \
+                     was not recorded — restore refused",
+                    record.name, record.disk_capacity_sectors
+                ));
+            };
+            if cfg_disk != *expected {
+                return Err(format!(
+                    "checkpoint '{}' needs disk {expected}; the machine config disk \
+                     is {} — set the Hardware disk to the checkpoint's disk first",
+                    record.name,
+                    if cfg_disk.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        cfg_disk.clone()
+                    }
+                ));
+            }
+            let bytes =
+                std::fs::read(expected).map_err(|e| format!("cannot read disk {expected}: {e}"))?;
+            let capacity = (bytes.len() / 512) as u64;
+            if capacity != record.disk_capacity_sectors {
+                return Err(format!(
+                    "disk {expected} is now {capacity} sectors; checkpoint '{}' was \
+                     taken with {} sectors — restore refused",
+                    record.name, record.disk_capacity_sectors
+                ));
+            }
+            (Some(bytes), Some(expected.clone()))
+        } else {
+            if !cfg_disk.is_empty() {
+                return Err(format!(
+                    "checkpoint '{}' was taken with no disk; the machine config disk \
+                     is {cfg_disk} — clear the Hardware disk first",
+                    record.name
+                ));
+            }
+            (None, None)
+        };
+        Ok(PreparedRestore {
+            settings,
+            disk,
+            disk_path,
+            adopt_ram_mb: (cfg.ram_mb != ram_mb).then_some(ram_mb),
+            adopt_harts: (cfg.harts as usize != header.harts).then_some(header.harts as u32),
+        })
+    }
+
+    /// Restore checkpoint `id`. Validation first (an
+    /// impossible restore never asks for confirmation), then
+    /// a confirm when the loaded guest has diverged from its
+    /// parent checkpoint, then the thread builds and
+    /// validates a candidate before swapping.
+    fn restore_checkpoint(&mut self, id: String, confirmed: bool) {
+        if self.pending_checkpoint.is_some() {
+            let label = self.pending_checkpoint.as_ref().unwrap().label();
+            let msg = format!("cannot restore while {label}");
+            self.snapshots.set_notice(Some(msg.clone()));
+            self.note_warn(msg);
+            return;
+        }
+        if self.debug.gdb_state() != crate::panes::debug::GdbUiState::Off {
+            let msg =
+                "GDB stub is listening — detach it before restoring a checkpoint.".to_string();
+            self.snapshots.set_notice(Some(msg.clone()));
+            self.note_warn(msg);
+            return;
+        }
+        self.checkpoint_store.refresh();
+        self.snapshots.sync_selection(&self.checkpoint_store);
+        let Some(record) = self.checkpoint_store.record(&id).cloned() else {
+            let msg = "that checkpoint no longer exists in the index".to_string();
+            self.snapshots.set_notice(Some(msg.clone()));
+            self.note_warn(msg);
+            return;
+        };
+        let prepared = match self.prepare_restore(&record) {
+            Ok(prepared) => prepared,
+            Err(e) => {
+                self.snapshots.set_notice(Some(e.clone()));
+                self.note_error(e);
+                return;
+            }
+        };
+        if self.loaded_mode.is_some() && self.checkpoint_dirty && !confirmed {
+            self.dialog = Some(DialogState::CheckpointRestore {
+                id: record.id.clone(),
+                name: record.name.clone(),
+            });
+            return;
+        }
+        let path = self.checkpoint_store.path_for(&record);
+        let running = self.active_state() == MachineState::Running;
+        let mut msg = format!(
+            "Restoring checkpoint '{}'{} — guest lands paused at the checkpoint…",
+            record.name,
+            if running {
+                " (pausing the running guest first)"
+            } else {
+                ""
+            }
+        );
+        if prepared.adopt_ram_mb.is_some() || prepared.adopt_harts.is_some() {
+            msg.push_str(" RAM/hart settings will be adopted from the checkpoint.");
+        }
+        self.pending_checkpoint = Some(PendingCheckpoint::Restore {
+            id: record.id.clone(),
+            name: record.name.clone(),
+            disk_path: prepared.disk_path.clone(),
+            adopt_ram_mb: prepared.adopt_ram_mb,
+            adopt_harts: prepared.adopt_harts,
+        });
+        self.snapshots.set_notice(Some(msg.clone()));
+        self.note_info(msg);
+        self.send(Command::RestoreCheckpoint {
+            path: path.display().to_string(),
+            disk: prepared.disk,
+            disk_path: prepared.disk_path,
+            settings: prepared.settings,
+            mode: record.mode,
+        });
+    }
+
+    /// Snapshots pane actions.
+    fn snapshots_message(&mut self, msg: crate::panes::snapshots::Message) {
+        use crate::panes::snapshots::Action;
+        // Clone-free borrow dance: update needs the store.
+        let action = {
+            let store = &self.checkpoint_store;
+            self.snapshots.update(msg, store)
+        };
+        match action {
+            Some(Action::Take(name)) => self.take_checkpoint(name, false),
+            Some(Action::Restore(id)) => self.restore_checkpoint(id, false),
+            Some(Action::Rename { id, name }) => {
+                if self.refuse_if_checkpoint_pending("rename a checkpoint") {
+                    return;
+                }
+                match self.checkpoint_store.rename(&id, &name) {
+                    Ok(()) => {
+                        self.snapshots.sync_selection(&self.checkpoint_store);
+                        self.snapshots.select(&self.checkpoint_store, &id);
+                        let msg = format!("Checkpoint renamed to '{name}'.");
+                        self.snapshots.set_notice(Some(msg.clone()));
+                        self.note_info(msg);
+                    }
+                    Err(e) => {
+                        self.snapshots.set_notice(Some(e.clone()));
+                        self.note_warn(e);
+                    }
+                }
+            }
+            Some(Action::Delete(id)) => {
+                if self.refuse_if_checkpoint_pending("delete a checkpoint") {
+                    return;
+                }
+                if let Some(record) = self.checkpoint_store.record(&id).cloned() {
+                    let children = self
+                        .checkpoint_store
+                        .records()
+                        .iter()
+                        .filter(|r| r.parent.as_deref() == Some(id.as_str()))
+                        .count();
+                    self.dialog = Some(DialogState::CheckpointDelete {
+                        id,
+                        name: record.name,
+                        children,
+                    });
+                }
+            }
+            Some(Action::Refresh) => {
+                if self.refuse_if_checkpoint_pending("refresh checkpoints") {
+                    return;
+                }
+                self.checkpoint_store.refresh();
+                self.snapshots.sync_selection(&self.checkpoint_store);
+                let msg = match self.checkpoint_store.warning() {
+                    Some(w) => format!("Checkpoints refreshed: {w}"),
+                    None => format!(
+                        "Checkpoints refreshed: {} checkpoint(s), {} on disk.",
+                        self.checkpoint_store.records().len(),
+                        format_size(self.checkpoint_store.total_size_bytes())
+                    ),
+                };
+                self.snapshots.set_notice(Some(msg.clone()));
+                self.note_info(msg);
+            }
+            None => {}
+        }
+    }
+
+    /// Monitor `checkpoints` listing: the same tree the tab
+    /// shows, current lineage marked.
+    fn checkpoint_list_lines(&mut self) -> Vec<String> {
+        self.checkpoint_store.refresh();
+        self.snapshots.sync_selection(&self.checkpoint_store);
+        let mut lines = vec![format!(
+            "checkpoints for {} ({} total, {} on disk):",
+            self.active_config().name,
+            self.checkpoint_store.records().len(),
+            format_size(self.checkpoint_store.total_size_bytes())
+        )];
+        if let Some(warning) = self.checkpoint_store.warning() {
+            lines.push(format!("warning: {warning}"));
+        }
+        for node in self.checkpoint_store.flattened() {
+            let record = &node.record;
+            let marker = if self.checkpoint_current.as_deref() == Some(record.id.as_str()) {
+                if self.loaded_mode.is_some() {
+                    if self.checkpoint_dirty {
+                        " * current lineage (guest has run on)"
+                    } else {
+                        " * current guest state"
+                    }
+                } else {
+                    " * last lineage"
+                }
+            } else {
+                ""
+            };
+            let missing = if node.file_state == FileState::Missing {
+                " [file missing]"
+            } else {
+                ""
+            };
+            lines.push(format!(
+                "{}{}{} — {} · {}{}{}",
+                "  ".repeat(node.depth),
+                if node.depth > 0 { "↳ " } else { "" },
+                record.name,
+                format_timestamp_utc(record.created_unix_ms),
+                format_size(record.size_bytes),
+                missing,
+                marker
+            ));
+        }
+        if self.checkpoint_store.records().is_empty() {
+            lines.push("  (none — savevm <name> takes one)".to_string());
+        }
+        lines
+    }
+
+    /// Whether another machine sanitizes to the same stage-4
+    /// legacy snapshot directory as `config` — then the
+    /// legacy directory is shared and must not be deleted
+    /// with this machine.
+    fn legacy_dir_shared(&self, config: &MachineConfig) -> bool {
+        let mine = legacy_dir_name(&config.name);
+        self.machines
+            .iter()
+            .any(|m| m.config.id != config.id && legacy_dir_name(&m.config.name) == mine)
+    }
+}
+
+/// A restore that passed shell-side validation, ready for
+/// the thread's candidate build.
+struct PreparedRestore {
+    settings: crate::machine::MachineSettings,
+    disk: Option<Vec<u8>>,
+    disk_path: Option<String>,
+    adopt_ram_mb: Option<u64>,
+    adopt_harts: Option<u32>,
 }
 
 /// What a drained batch of events needs from the UI: scroll
@@ -460,6 +1060,11 @@ impl App {
         match event {
             Event::Loaded { mode, entry } => {
                 self.loaded_mode = Some(mode);
+                // A fresh boot descends from no checkpoint.
+                self.checkpoint_current = None;
+                self.checkpoint_dirty = true;
+                let _ = self.checkpoint_store.set_current(None);
+                self.loaded_disk_path = self.pending_loaded_disk_path.take();
                 self.set_active_state(MachineState::Paused);
                 self.serial.clear_output();
                 self.display.clear();
@@ -497,6 +1102,9 @@ impl App {
                     });
                 }
                 let now_running = s.running;
+                if now_running {
+                    self.checkpoint_dirty = true;
+                }
                 self.status = *s;
                 if was_running && !now_running {
                     // Just paused (toggle, budget, fault): the
@@ -530,6 +1138,7 @@ impl App {
                 self.pending_run_until = None;
                 self.pending_debug_step = None;
                 self.set_active_state(MachineState::Finished);
+                self.checkpoint_dirty = true;
                 let text = match code {
                     Some(c) => format!("Finished: {reason} (exit {c})"),
                     None => format!("Finished: {reason}"),
@@ -552,6 +1161,9 @@ impl App {
                 // touched: stop() already set the note, and the
                 // configuration persists by design.
                 self.loaded_mode = None;
+                self.loaded_disk_path = None;
+                self.checkpoint_current = self.checkpoint_store.current_id().map(str::to_string);
+                self.checkpoint_dirty = false;
                 self.status = StatusSnapshot::unloaded();
                 self.serial.clear();
                 self.display.clear();
@@ -562,6 +1174,7 @@ impl App {
                 self.request_debug_snapshot();
             }
             Event::DebugStopped(stop) => {
+                self.checkpoint_dirty = true;
                 self.set_active_state(MachineState::Paused);
                 self.debug.note_stop(&stop);
                 self.note_info(stop.describe());
@@ -594,6 +1207,7 @@ impl App {
                 effects.log_grew = true;
             }
             Event::GdbAttached { port } => {
+                self.checkpoint_dirty = true;
                 self.debug
                     .set_gdb_state(crate::panes::debug::GdbUiState::Attached(port));
                 self.note_info(format!(
@@ -602,9 +1216,189 @@ impl App {
                 effects.log_grew = true;
             }
             Event::GdbDetached { reason } => {
+                self.checkpoint_dirty = true;
                 self.debug
                     .set_gdb_state(crate::panes::debug::GdbUiState::Off);
                 self.note_info(reason);
+                effects.log_grew = true;
+                self.request_debug_snapshot();
+            }
+            Event::CheckpointSaved(info) => {
+                let Some(PendingCheckpoint::Take {
+                    name,
+                    parent,
+                    disk_path,
+                    via_monitor,
+                }) = self.pending_checkpoint.take()
+                else {
+                    self.log
+                        .warn("checkpoint saved with no pending take — refreshing the tree");
+                    self.checkpoint_store.refresh();
+                    self.snapshots.sync_selection(&self.checkpoint_store);
+                    return;
+                };
+                let file = std::path::Path::new(&info.path)
+                    .file_name()
+                    .map(|f| f.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let id = file.trim_end_matches(".snap").to_string();
+                let parent_name = parent
+                    .as_deref()
+                    .and_then(|pid| self.checkpoint_store.record(pid))
+                    .map(|r| r.name.clone());
+                let record = CheckpointRecord {
+                    id: id.clone(),
+                    name: name.clone(),
+                    parent,
+                    created_unix_ms: now_unix_ms(),
+                    file,
+                    ram_size: info.ram_size,
+                    harts: info.harts,
+                    disk_path: if info.disk_capacity_sectors > 0 {
+                        disk_path
+                    } else {
+                        None
+                    },
+                    disk_capacity_sectors: info.disk_capacity_sectors,
+                    size_bytes: info.size_bytes,
+                    steps_at_save: info.steps_at_save,
+                    mode: info.mode,
+                };
+                match self.checkpoint_store.insert(record) {
+                    Ok(()) => {
+                        let _ = self.checkpoint_store.set_current(Some(id.clone()));
+                        self.checkpoint_current = Some(id.clone());
+                        // Resumed guests run on from the
+                        // checkpoint; paused/finished guests
+                        // sit exactly on it.
+                        self.checkpoint_dirty = info.resumed;
+                        self.snapshots.select(&self.checkpoint_store, &id);
+                        self.snapshots
+                            .set_name_draft(self.checkpoint_store.suggested_name(now_unix_ms()));
+                        let msg = format!(
+                            "Checkpoint '{name}' saved{} — {} on disk ({} total){}.",
+                            parent_name
+                                .map(|p| format!(" branching from '{p}'"))
+                                .unwrap_or_default(),
+                            format_size(info.size_bytes),
+                            format_size(self.checkpoint_store.total_size_bytes()),
+                            if info.resumed {
+                                "; guest resumed"
+                            } else if self.active_state() == MachineState::Finished {
+                                "; guest stays finished"
+                            } else {
+                                "; guest stays paused"
+                            }
+                        );
+                        self.snapshots.set_notice(Some(msg.clone()));
+                        if via_monitor {
+                            self.log.info(msg.clone());
+                        }
+                        self.note_info(msg);
+                    }
+                    Err(e) => {
+                        // The .snap file exists; reconciliation
+                        // imports it as a root rather than
+                        // losing it.
+                        self.checkpoint_store.refresh();
+                        self.snapshots.sync_selection(&self.checkpoint_store);
+                        let msg = format!(
+                            "checkpoint '{name}' file saved but indexing failed: {e} \
+                             (the file was imported into the tree by refresh)"
+                        );
+                        self.snapshots.set_notice(Some(msg.clone()));
+                        self.note_error(msg);
+                    }
+                }
+                effects.log_grew = true;
+            }
+            Event::CheckpointSaveFailed { message, resumed } => {
+                self.pending_checkpoint = None;
+                let msg = format!(
+                    "checkpoint save failed: {message}{}",
+                    if resumed {
+                        " (guest resumed, untouched)"
+                    } else {
+                        ""
+                    }
+                );
+                self.snapshots.set_notice(Some(msg.clone()));
+                self.note_error(msg);
+                effects.log_grew = true;
+            }
+            Event::CheckpointRestored(info) => {
+                let Some(PendingCheckpoint::Restore {
+                    id,
+                    name,
+                    disk_path,
+                    adopt_ram_mb,
+                    adopt_harts,
+                }) = self.pending_checkpoint.take()
+                else {
+                    self.log.warn("checkpoint restored with no pending restore");
+                    return;
+                };
+                // Adopt the checkpoint's RAM/harts into the
+                // config, as the pane promised.
+                let mut adopted = Vec::new();
+                if let Some(ram_mb) = adopt_ram_mb {
+                    self.machines[self.active].config.ram_mb = ram_mb;
+                    adopted.push(format!("RAM {} MiB", ram_mb));
+                }
+                if let Some(harts) = adopt_harts {
+                    self.machines[self.active].config.harts = harts;
+                    adopted.push(format!("{harts} hart(s)"));
+                }
+                if !adopted.is_empty() {
+                    self.persist();
+                }
+                self.loaded_mode = Some(info.mode);
+                self.loaded_disk_path = disk_path;
+                self.set_active_state(MachineState::Paused);
+                let _ = self.checkpoint_store.set_current(Some(id.clone()));
+                self.checkpoint_current = Some(id.clone());
+                self.checkpoint_dirty = false;
+                self.snapshots.select(&self.checkpoint_store, &id);
+                self.serial.replace_output(&info.uart_output);
+                self.display.clear();
+                self.mips.reset();
+                let (bps, wps) = self.debug.armed_count();
+                if bps + wps > 0 {
+                    self.log.info(format!(
+                        "{bps} breakpoint(s) and {wps} watchpoint(s) persist and re-arm on the restored guest; any one-shot run-until was cleared"
+                    ));
+                }
+                let msg = format!(
+                    "Restored checkpoint '{name}' — guest paused at pc {:#x}, {} RAM, {} hart(s), {} steps at save{}{}.",
+                    info.entry,
+                    format_size(info.ram_size),
+                    info.harts,
+                    info.steps_at_save,
+                    if adopted.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; adopted {} into the machine config", adopted.join(" and "))
+                    },
+                    if info.disk_capacity_sectors > 0 {
+                        format!("; disk {} sectors", info.disk_capacity_sectors)
+                    } else {
+                        String::new()
+                    }
+                );
+                self.snapshots.set_notice(Some(msg.clone()));
+                self.note_info(msg);
+                effects.serial_grew = true;
+                effects.log_grew = true;
+                self.request_debug_snapshot();
+            }
+            Event::CheckpointRestoreFailed { message, resumed } => {
+                self.pending_checkpoint = None;
+                let msg = format!(
+                    "restore refused: {message} — current guest untouched{}",
+                    if resumed { " and resumed" } else { "" }
+                );
+                self.snapshots.set_notice(Some(msg.clone()));
+                self.note_error(msg);
                 effects.log_grew = true;
                 self.request_debug_snapshot();
             }
@@ -632,6 +1426,9 @@ impl App {
     /// Returns true when a load command was sent; file and
     /// settings errors note + log and send nothing.
     fn load_active(&mut self, kind_override: Option<LoadKind>) -> bool {
+        if self.refuse_if_checkpoint_pending("load a program") {
+            return false;
+        }
         let cfg = self.active_config().clone();
         let kind = kind_override.unwrap_or(cfg.kind);
         let read = |path: &str| -> Result<Vec<u8>, String> {
@@ -662,6 +1459,7 @@ impl App {
         match kind {
             LoadKind::User => match read(cfg.elf_path.trim()) {
                 Ok(bytes) => {
+                    self.pending_loaded_disk_path = None;
                     let name = cfg.elf_path.trim().to_string();
                     self.send(Command::LoadUser {
                         bytes,
@@ -676,6 +1474,8 @@ impl App {
             },
             LoadKind::System => match read(cfg.elf_path.trim()) {
                 Ok(bytes) => {
+                    self.pending_loaded_disk_path =
+                        disk.as_ref().map(|_| cfg.disk_path.trim().to_string());
                     self.send(Command::LoadSystem {
                         bytes,
                         disk,
@@ -707,6 +1507,8 @@ impl App {
                         }
                     }
                 };
+                self.pending_loaded_disk_path =
+                    disk.as_ref().map(|_| cfg.disk_path.trim().to_string());
                 self.send(Command::LoadKernel {
                     kernel,
                     initrd,
@@ -734,6 +1536,9 @@ impl App {
     /// loaded — or a user-mode program, which has no bus — it
     /// still just fills the field.
     fn apply_disk_path(&mut self, path: String) {
+        if self.refuse_if_checkpoint_pending("change the disk") {
+            return;
+        }
         self.machines[self.active].config.disk_path = path.clone();
         self.persist();
         match self.loaded_mode {
@@ -761,6 +1566,9 @@ impl App {
     /// field, select the kernel kind, and load exactly as if
     /// the path had been typed and Enter pressed.
     fn apply_kernel_path(&mut self, path: String) {
+        if self.refuse_if_checkpoint_pending("load a kernel") {
+            return;
+        }
         self.machines[self.active].config.kind = LoadKind::Kernel;
         self.machines[self.active].config.kernel_path = path;
         self.persist();
@@ -772,6 +1580,9 @@ impl App {
     /// whatever the config currently selects; the picker never
     /// switches modes.
     fn apply_elf_path(&mut self, path: String) {
+        if self.refuse_if_checkpoint_pending("load an ELF") {
+            return;
+        }
         self.machines[self.active].config.elf_path = path;
         self.persist();
         self.load_active(None);
@@ -780,6 +1591,9 @@ impl App {
     /// Apply an initrd path chosen in the Browse dialog: fill
     /// the field and load, like the other pickers.
     fn apply_initrd_path(&mut self, path: String) {
+        if self.refuse_if_checkpoint_pending("load an initrd") {
+            return;
+        }
         self.machines[self.active].config.initrd_path = path;
         self.persist();
         self.load_active(None);
@@ -790,6 +1604,9 @@ impl App {
     /// loaded guest, as the old Load demo hello button did; the
     /// config itself is untouched.
     fn load_demo_hello(&mut self) {
+        if self.refuse_if_checkpoint_pending("load demo hello") {
+            return;
+        }
         let settings = match self.active_config().settings() {
             Ok(s) => s,
             Err(e) => {
@@ -804,6 +1621,7 @@ impl App {
                     self.log
                         .warn(format!("demo hello replaces the loaded guest in {name}"));
                 }
+                self.pending_loaded_disk_path = None;
                 self.send(Command::LoadSystem {
                     bytes,
                     disk: None,
@@ -819,6 +1637,9 @@ impl App {
     /// guest unaware). Paused → Run (resume). Powered off or
     /// finished → load the config and run it (fresh boot).
     fn run_pause_toggle(&mut self) {
+        if self.refuse_if_checkpoint_pending("run or pause") {
+            return;
+        }
         let name = self.active_config().name.clone();
         match self.active_state() {
             MachineState::Running => {
@@ -826,6 +1647,7 @@ impl App {
                 self.note_info(format!("Paused {name}."));
             }
             MachineState::Paused => {
+                self.mark_checkpoint_dirty();
                 self.send(Command::Run);
                 self.note_info(format!("Running {name}."));
             }
@@ -839,8 +1661,12 @@ impl App {
     }
 
     fn step(&mut self) {
+        if self.refuse_if_checkpoint_pending("step") {
+            return;
+        }
         match self.active_state() {
             MachineState::Paused | MachineState::Running => {
+                self.mark_checkpoint_dirty();
                 self.send(Command::Step);
             }
             MachineState::PoweredOff => {
@@ -860,6 +1686,9 @@ impl App {
     /// machine as configured now — fresh files, current
     /// settings.)
     fn reset(&mut self) {
+        if self.refuse_if_checkpoint_pending("reset") {
+            return;
+        }
         let name = self.active_config().name.clone();
         if self.load_active(None) {
             self.note_info(format!("Reset {name} — loaded fresh, staged."));
@@ -870,9 +1699,15 @@ impl App {
     /// persists in the list and on disk; Run boots it fresh.
     /// Safe with nothing loaded and safe twice.
     fn stop(&mut self) {
+        if self.refuse_if_checkpoint_pending("stop") {
+            return;
+        }
         let name = self.active_config().name.clone();
         self.send(Command::Stop);
         self.loaded_mode = None;
+        self.loaded_disk_path = None;
+        self.checkpoint_current = self.checkpoint_store.current_id().map(str::to_string);
+        self.checkpoint_dirty = false;
         self.status = StatusSnapshot::unloaded();
         self.serial.clear();
         self.display.clear();
@@ -894,6 +1729,9 @@ impl App {
         if index == self.active || index >= self.machines.len() {
             return;
         }
+        if self.refuse_if_checkpoint_pending("switch machines") {
+            return;
+        }
         if self.active_state().is_loaded() {
             let current = self.active_config().name.clone();
             self.note_warn(format!(
@@ -908,6 +1746,8 @@ impl App {
         self.hardware.reset_transient();
         self.status = StatusSnapshot::unloaded();
         self.loaded_mode = None;
+        self.loaded_disk_path = None;
+        self.open_checkpoint_store();
         self.mips.reset();
         let (bps, wps) = self.debug.armed_count();
         if bps + wps > 0 {
@@ -927,6 +1767,9 @@ impl App {
     /// switching is allowed; while a guest is loaded it is
     /// created but not selected (same rule as the rail).
     fn create_machine(&mut self, name: String, kind: LoadKind) {
+        if self.refuse_if_checkpoint_pending("create a machine") {
+            return;
+        }
         let name = name.trim().to_string();
         self.machines
             .push(Machine::new(MachineConfig::new(name.clone(), kind)));
@@ -941,6 +1784,7 @@ impl App {
             self.active = index;
             self.persist();
             self.hardware.reset_transient();
+            self.open_checkpoint_store();
             self.view = PaneId::Hardware;
             self.note_info(format!("Created {name} — set it up in Hardware, then Run."));
         }
@@ -949,16 +1793,68 @@ impl App {
     }
 
     fn rename_active(&mut self, name: String) {
+        if self.refuse_if_checkpoint_pending("rename the machine") {
+            return;
+        }
         let name = name.trim().to_string();
         let old = self.active_config().name.clone();
         self.machines[self.active].config.name = name.clone();
         self.persist();
-        self.note_info(format!("Renamed {old} to {name}."));
+        // Checkpoints are keyed by the machine's stable id,
+        // not its name: the tree follows the rename untouched.
+        self.note_info(format!(
+            "Renamed {old} to {name}. Its {} checkpoint(s) stay with it.",
+            self.checkpoint_store.records().len()
+        ));
+    }
+
+    /// Delete the active machine, keeping its checkpoints on
+    /// disk (the dialog default; the dialog path calls the
+    /// disposition form directly).
+    #[cfg(test)]
+    fn delete_active(&mut self) {
+        self.delete_active_with_checkpoints(false);
     }
 
     /// Delete the active machine (dialog already confirmed;
     /// the refusals happen before the dialog opens).
-    fn delete_active(&mut self) {
+    /// Checkpoints are kept on disk unless the dialog's
+    /// delete-checkpoints box was checked — either way the
+    /// note states the count, size and location, so nothing
+    /// vanishes silently. If checkpoint deletion fails, the
+    /// machine deletion aborts with the error visible.
+    fn delete_active_with_checkpoints(&mut self, delete_checkpoints: bool) {
+        if self.refuse_if_checkpoint_pending("delete the machine") {
+            return;
+        }
+        let config = self.active_config().clone();
+        let include_legacy = !self.legacy_dir_shared(&config);
+        let (count, bytes) = checkpoint_disk_usage(&self.config_dir(), &config, include_legacy);
+        let checkpoint_dir = machine_checkpoint_dir(&self.config_dir(), &config);
+        let disposition = if delete_checkpoints {
+            match delete_machine_checkpoints(&self.config_dir(), &config, include_legacy) {
+                Ok((deleted, deleted_bytes)) => format!(
+                    " Its {deleted} checkpoint file(s) ({}) were deleted too.",
+                    format_size(deleted_bytes)
+                ),
+                Err(e) => {
+                    self.note_error(format!(
+                        "cannot delete checkpoints for {}: {e} — machine not deleted",
+                        config.name
+                    ));
+                    return;
+                }
+            }
+        } else if count > 0 {
+            format!(
+                " Its {count} checkpoint file(s) ({}) are kept on disk in {} \
+                 (not attached to any machine).",
+                format_size(bytes),
+                checkpoint_dir.display()
+            )
+        } else {
+            " It had no checkpoints.".to_string()
+        };
         let removed = self.machines.remove(self.active);
         if self.active >= self.machines.len() {
             self.active = self.machines.len() - 1;
@@ -969,14 +1865,25 @@ impl App {
         self.hardware.reset_transient();
         self.status = StatusSnapshot::unloaded();
         self.loaded_mode = None;
+        self.loaded_disk_path = None;
+        self.open_checkpoint_store();
         self.mips.reset();
-        self.note_info(format!("Deleted machine {}.", removed.config.name));
+        self.note_info(format!(
+            "Deleted machine {}.{}",
+            removed.config.name, disposition
+        ));
     }
 
     /// Why the active machine cannot be deleted right now, if
     /// it cannot: the last machine stays, and a loaded guest's
     /// machine stays until Stop.
     fn delete_refusal(&self) -> Option<String> {
+        if let Some(pending) = &self.pending_checkpoint {
+            return Some(format!(
+                "Cannot delete the machine while {}.",
+                pending.label()
+            ));
+        }
         if self.machines.len() == 1 {
             return Some("The last machine cannot be deleted.".to_string());
         }
@@ -1241,6 +2148,17 @@ impl Application for App {
         // window actually opens, and the title is set then
         // (see `PaneWindowOpened`).
         let (display_id, spawn_display) = window::open(Self::pane_window_settings(PaneId::Display));
+        // Stage 5: the active machine's checkpoint tree.
+        let checkpoint_store = CheckpointStore::open(
+            config_path
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new(".")),
+            &loaded.machines[loaded.active].config,
+        );
+        let checkpoint_current = checkpoint_store.current_id().map(str::to_string);
+        let mut snapshots = SnapshotsPane::new();
+        snapshots.set_name_draft(checkpoint_store.suggested_name(now_unix_ms()));
+        snapshots.sync_selection(&checkpoint_store);
         let mut app = Self {
             core,
             cmd_tx,
@@ -1268,6 +2186,13 @@ impl Application for App {
             log: LogPane::new(),
             debug: DebugPane::new(),
             hardware: HardwarePane::new(),
+            snapshots,
+            checkpoint_store,
+            checkpoint_current,
+            checkpoint_dirty: false,
+            pending_checkpoint: None,
+            loaded_disk_path: None,
+            pending_loaded_disk_path: None,
             dialog: None,
             pending_run: false,
             pending_step: false,
@@ -1285,6 +2210,9 @@ impl Application for App {
         };
         if let Some(warning) = loaded.warning {
             app.note_warn(warning);
+        }
+        if let Some(warning) = app.checkpoint_store.warning().map(str::to_string) {
+            app.log.warn(format!("checkpoints: {warning}"));
         }
         app.log.info(format!(
             "machines loaded from {} ({} machine(s), active: {})",
@@ -1511,16 +2439,88 @@ impl Application for App {
                 }
                 Some(dialog.into())
             }
-            Some(DialogState::DeleteConfirm) => Some(
-                widget::dialog()
-                    .title(format!("Delete {}?", self.active_config().name))
-                    .body(
+            Some(DialogState::DeleteConfirm {
+                delete_checkpoints,
+                checkpoint_count,
+                checkpoint_bytes,
+            }) => {
+                let body = if *checkpoint_count > 0 {
+                    format!(
                         "The machine configuration is removed from the list. \
-                         Disk images and kernel files on disk are not touched.",
+                         Disk images and kernel files on disk are not touched. \
+                         Its {checkpoint_count} checkpoint file(s) ({}) are kept \
+                         on disk in {} unless you check the box below — kept \
+                         checkpoints are not attached to any machine afterwards.",
+                        format_size(*checkpoint_bytes),
+                        self.checkpoint_store.dir().display()
                     )
+                } else {
+                    "The machine configuration is removed from the list. \
+                     Disk images and kernel files on disk are not touched. \
+                     It has no checkpoints."
+                        .to_string()
+                };
+                let mut dialog = widget::dialog()
+                    .title(format!("Delete {}?", self.active_config().name))
+                    .body(body)
                     .primary_action(
                         widget::button::text("Delete machine")
                             .class(cosmic::theme::Button::Destructive)
+                            .on_press(Message::DialogConfirm),
+                    )
+                    .secondary_action(
+                        widget::button::text("Cancel").on_press(Message::DialogCancel),
+                    );
+                if *checkpoint_count > 0 {
+                    dialog = dialog.control(
+                        widget::row(vec![
+                            widget::checkbox(*delete_checkpoints)
+                                .on_toggle(Message::DialogDeleteCheckpoints)
+                                .into(),
+                            widget::text("Also delete its checkpoints").into(),
+                        ])
+                        .spacing(8),
+                    );
+                }
+                Some(dialog.into())
+            }
+            Some(DialogState::CheckpointDelete { name, children, .. }) => Some(
+                widget::dialog()
+                    .title(format!("Delete checkpoint '{name}'?"))
+                    .body(format!(
+                        "The checkpoint node and its .snap file are removed.{} \
+                         This cannot be undone.",
+                        if *children > 0 {
+                            format!(
+                                " Its {children} child checkpoint(s) re-parent to \
+                                 this checkpoint's parent, so the tree stays valid."
+                            )
+                        } else {
+                            String::new()
+                        }
+                    ))
+                    .primary_action(
+                        widget::button::text("Delete checkpoint")
+                            .class(cosmic::theme::Button::Destructive)
+                            .on_press(Message::DialogConfirm),
+                    )
+                    .secondary_action(
+                        widget::button::text("Cancel").on_press(Message::DialogCancel),
+                    )
+                    .into(),
+            ),
+            Some(DialogState::CheckpointRestore { name, .. }) => Some(
+                widget::dialog()
+                    .title(format!("Restore checkpoint '{name}'?"))
+                    .body(
+                        "The loaded guest has run on from its parent checkpoint; \
+                         that diverged state is not saved anywhere and will be \
+                         gone. Take a checkpoint first if you want to keep it. \
+                         The guest lands paused at the checkpoint.",
+                    )
+                    .primary_action(
+                        widget::button::text("Restore checkpoint")
+                            .class(cosmic::theme::Button::Suggested)
                             .on_press(Message::DialogConfirm),
                     )
                     .secondary_action(
@@ -1583,6 +2583,24 @@ fn tab_strip(tabs: &[panes::TabDef], active: PaneId) -> Element<'_, Message> {
 
 impl App {
     fn update_inner(&mut self, message: Message) -> Task<Message> {
+        if self.pending_checkpoint.is_some()
+            && matches!(
+                message,
+                Message::RunPauseToggle
+                    | Message::Step
+                    | Message::Reset
+                    | Message::Stop
+                    | Message::SelectMachine(_)
+                    | Message::NewMachine
+                    | Message::ElfFilePicked(_)
+                    | Message::KernelFilePicked(_)
+                    | Message::InitrdFilePicked(_)
+                    | Message::DiskFilePicked(_)
+            )
+        {
+            self.refuse_if_checkpoint_pending("do that");
+            return Task::none();
+        }
         match message {
             Message::Poll => {
                 let effects = self.drain_events();
@@ -1668,6 +2686,10 @@ impl App {
                     if pane == PaneId::Debug {
                         self.request_debug_snapshot();
                     }
+                    if pane == PaneId::Snapshots && self.pending_checkpoint.is_none() {
+                        self.checkpoint_store.refresh();
+                        self.snapshots.sync_selection(&self.checkpoint_store);
+                    }
                     Task::none()
                 }
             }
@@ -1745,9 +2767,41 @@ impl App {
                             }
                         }
                     }
-                    Some(DialogState::DeleteConfirm) => {
+                    Some(DialogState::DeleteConfirm {
+                        delete_checkpoints, ..
+                    }) => {
                         self.dialog = None;
-                        self.delete_active();
+                        self.delete_active_with_checkpoints(delete_checkpoints);
+                    }
+                    Some(DialogState::CheckpointDelete { id, name, .. }) => {
+                        self.dialog = None;
+                        match self.checkpoint_store.delete(&id) {
+                            Ok(_) => {
+                                if self.checkpoint_current.as_deref() == Some(id.as_str()) {
+                                    self.checkpoint_current =
+                                        self.checkpoint_store.current_id().map(str::to_string);
+                                    // The guest no longer sits on
+                                    // a checkpoint node.
+                                    self.checkpoint_dirty = self.loaded_mode.is_some();
+                                }
+                                self.snapshots.sync_selection(&self.checkpoint_store);
+                                let msg = format!(
+                                    "Checkpoint '{name}' deleted; children re-parented. {} checkpoint(s), {} on disk.",
+                                    self.checkpoint_store.records().len(),
+                                    format_size(self.checkpoint_store.total_size_bytes())
+                                );
+                                self.snapshots.set_notice(Some(msg.clone()));
+                                self.note_info(msg);
+                            }
+                            Err(e) => {
+                                self.snapshots.set_notice(Some(e.clone()));
+                                self.note_error(e);
+                            }
+                        }
+                    }
+                    Some(DialogState::CheckpointRestore { id, .. }) => {
+                        self.dialog = None;
+                        self.restore_checkpoint(id, true);
                     }
                     None => {}
                 }
@@ -1757,8 +2811,21 @@ impl App {
                 self.dialog = None;
                 Task::none()
             }
+            Message::DialogDeleteCheckpoints(delete) => {
+                if let Some(DialogState::DeleteConfirm {
+                    delete_checkpoints, ..
+                }) = &mut self.dialog
+                {
+                    *delete_checkpoints = delete;
+                }
+                Task::none()
+            }
             Message::Display(msg) => match self.display.update(msg) {
                 Some(crate::panes::display::Action::InputEvents(events)) => {
+                    if self.refuse_if_checkpoint_pending("send guest input") {
+                        return Task::none();
+                    }
+                    self.mark_checkpoint_dirty();
                     for event in events {
                         self.send(Command::InputEvent(event));
                     }
@@ -1778,7 +2845,10 @@ impl App {
                 if let Some(crate::panes::serial::Action::SendBytes(bytes)) =
                     self.serial.update(msg)
                 {
-                    self.send(Command::InputBytes(bytes));
+                    if !self.refuse_if_checkpoint_pending("send guest input") {
+                        self.mark_checkpoint_dirty();
+                        self.send(Command::InputBytes(bytes));
+                    }
                 }
                 Task::none()
             }
@@ -1793,6 +2863,10 @@ impl App {
                 Task::none()
             }
             Message::Hardware(msg) => self.hardware_message(msg),
+            Message::Snapshots(msg) => {
+                self.snapshots_message(msg);
+                Task::none()
+            }
             Message::ElfFilePicked(picked) => {
                 if let Some(path) = picked {
                     self.apply_elf_path(path);
@@ -1858,6 +2932,10 @@ impl App {
                     _ => return Task::none(),
                 };
                 if let Some(code) = DisplayPane::key_code(&key) {
+                    if self.pending_checkpoint.is_some() {
+                        return Task::none();
+                    }
+                    self.mark_checkpoint_dirty();
                     self.send(Command::InputEvent(rv_devices::InputEvent::key(
                         code, pressed,
                     )));
@@ -1914,6 +2992,10 @@ impl App {
             }
             Some(Action::RunUntil(addr)) => match self.active_state() {
                 MachineState::Paused | MachineState::Running => {
+                    if self.refuse_if_checkpoint_pending("run until") {
+                        return;
+                    }
+                    self.mark_checkpoint_dirty();
                     self.send(Command::DebugRunUntil(addr));
                     self.note_info(format!("Running until {addr:#x}…"));
                 }
@@ -1929,6 +3011,10 @@ impl App {
             },
             Some(Action::StepHart(hart)) => match self.active_state() {
                 MachineState::Paused | MachineState::Running => {
+                    if self.refuse_if_checkpoint_pending("step a hart") {
+                        return;
+                    }
+                    self.mark_checkpoint_dirty();
                     self.send(Command::DebugStep { hart });
                     self.request_debug_snapshot();
                 }
@@ -1943,6 +3029,9 @@ impl App {
             },
             Some(Action::RequestSnapshot) => self.request_debug_snapshot(),
             Some(Action::AttachGdb(port)) => {
+                if self.refuse_if_checkpoint_pending("attach GDB") {
+                    return;
+                }
                 if self.active_state().is_loaded() {
                     self.send(Command::AttachGdb { port });
                 } else {
@@ -1961,50 +3050,34 @@ impl App {
         }
     }
 
-    /// One Emulator Log monitor line (stage 4). `savevm` is
-    /// routed here because it needs the machine's snapshot
-    /// directory; everything else goes to the thread.
+    /// One Emulator Log monitor line (stage 4). `savevm` and
+    /// `checkpoints` are routed here because they need the
+    /// machine's checkpoint index; they share the Snapshots
+    /// tab's exact take/list paths, so monitor and GUI always
+    /// agree. Everything else goes to the thread.
     fn monitor_line(&mut self, text: String) {
         self.log.info(format!("(risky) {text}"));
         let parts: Vec<&str> = text.split_whitespace().collect();
-        if parts.first() == Some(&"savevm") {
-            match parts.as_slice() {
-                ["savevm", name]
-                    if !name.is_empty()
-                        && name
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-                        && !name.contains("..") =>
-                {
-                    let machine = self.active_config().name.replace(['/', '\\'], "_");
-                    let dir = self
-                        .config_path
-                        .parent()
-                        .map(|p| p.join("snapshots").join(machine))
-                        .unwrap_or_else(|| PathBuf::from("snapshots"));
-                    match std::fs::create_dir_all(&dir) {
-                        Ok(()) => {
-                            let path = dir.join(format!("{name}.snap"));
-                            self.send(Command::SaveSnapshot {
-                                path: path.display().to_string(),
-                            });
-                        }
-                        Err(e) => self.note_error(format!(
-                            "cannot create snapshot directory {}: {e}",
-                            dir.display()
-                        )),
-                    }
-                }
-                _ => self
-                    .log
-                    .error("error: usage: savevm <name> (letters, digits, - _ .)"),
+        match parts.as_slice() {
+            ["savevm", name] => {
+                self.take_checkpoint((*name).to_string(), true);
             }
-            return;
+            ["savevm", ..] => {
+                self.log
+                    .error("error: usage: savevm <name> (letters, digits, - _ .)");
+            }
+            ["checkpoints"] | ["info", "checkpoints"] => {
+                for line in self.checkpoint_list_lines() {
+                    self.log.info(line);
+                }
+            }
+            _ => {
+                self.send(Command::Monitor {
+                    hart: self.debug.hart(),
+                    text,
+                });
+            }
         }
-        self.send(Command::Monitor {
-            hart: self.debug.hart(),
-            text,
-        });
     }
 
     /// Hardware form edits: apply to the active config and
@@ -2012,6 +3085,13 @@ impl App {
     /// pick and RAM release reload behaviors (preserved).
     fn hardware_message(&mut self, msg: crate::panes::hardware::Message) -> Task<Message> {
         use crate::panes::hardware::Message as Hw;
+        // Config edits wait for an in-flight checkpoint: the
+        // completion adopts/records against this config.
+        if !matches!(msg, Hw::NodeSelected(_))
+            && self.refuse_if_checkpoint_pending("edit the machine")
+        {
+            return Task::none();
+        }
         match msg {
             Hw::NodeSelected(node) => {
                 self.hardware.select_node(node);
@@ -2170,7 +3250,17 @@ impl App {
             Hw::DeleteMachine => {
                 match self.delete_refusal() {
                     Some(why) => self.note_warn(why),
-                    None => self.dialog = Some(DialogState::DeleteConfirm),
+                    None => {
+                        let config = self.active_config().clone();
+                        let include_legacy = !self.legacy_dir_shared(&config);
+                        let (checkpoint_count, checkpoint_bytes) =
+                            checkpoint_disk_usage(&self.config_dir(), &config, include_legacy);
+                        self.dialog = Some(DialogState::DeleteConfirm {
+                            delete_checkpoints: false,
+                            checkpoint_count,
+                            checkpoint_bytes,
+                        });
+                    }
                 }
                 Task::none()
             }
@@ -2258,6 +3348,20 @@ impl App {
                     status: &self.status,
                 })
                 .map(Message::Hardware),
+            PaneId::Snapshots => {
+                let pending = self.pending_checkpoint.as_ref().map(|p| p.label());
+                self.snapshots
+                    .view(
+                        &self.active_config().name.clone(),
+                        &self.checkpoint_store,
+                        self.snapshots_guest_state(),
+                        self.checkpoint_current.as_deref(),
+                        self.checkpoint_dirty,
+                        self.loaded_mode.is_some(),
+                        pending.as_deref(),
+                    )
+                    .map(Message::Snapshots)
+            }
         }
     }
 
@@ -2306,10 +3410,11 @@ impl App {
         // While the GDB stub owns execution the run controls
         // are disabled, not silently queued (stage 4).
         let gdb_active = self.debug.gdb_state() != crate::panes::debug::GdbUiState::Off;
+        let checkpoint_pending = self.pending_checkpoint.is_some();
         let mut items: Vec<Element<'_, Message>> = Vec::new();
         let mut run_pause = widget::button::text(run_pause_label(state))
             .class(theme::run_pause_class(state == MachineState::Running));
-        if !gdb_active {
+        if !gdb_active && !checkpoint_pending {
             run_pause = run_pause.on_press(Message::RunPauseToggle);
         }
         items.push(run_pause.into());
@@ -2319,10 +3424,18 @@ impl App {
             ("Stop", Message::Stop),
         ] {
             let mut button = widget::button::text(label);
-            if !gdb_active {
+            if !gdb_active && !checkpoint_pending {
                 button = button.on_press(message);
             }
             items.push(button.into());
+        }
+        if let Some(pending) = &self.pending_checkpoint {
+            items.push(
+                widget::text(format!("⏳ {}…", pending.label()))
+                    .size(13)
+                    .class(theme::text_color(theme::AMBER))
+                    .into(),
+            );
         }
         if gdb_active {
             items.push(
@@ -2462,16 +3575,24 @@ mod tests {
     /// config file.
     fn test_app() -> App {
         let (cmd_tx, evt_rx, gdb_detach) = spawn_emulator_with_detach();
+        // Unique config dir per test: checkpoint stores live
+        // beside machines.json and must not collide.
+        let config_dir = temp_path("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let config_path = config_dir.join("machines.json");
+        let machine_config = MachineConfig::new("machine-1".to_string(), LoadKind::Kernel);
+        let checkpoint_store = CheckpointStore::open(&config_dir, &machine_config);
+        let checkpoint_current = checkpoint_store.current_id().map(str::to_string);
+        let mut snapshots = SnapshotsPane::new();
+        snapshots.set_name_draft(checkpoint_store.suggested_name(now_unix_ms()));
+        snapshots.sync_selection(&checkpoint_store);
         App {
             core: Core::default(),
             cmd_tx,
             evt_rx,
-            machines: vec![Machine::new(MachineConfig::new(
-                "machine-1".to_string(),
-                LoadKind::Kernel,
-            ))],
+            machines: vec![Machine::new(machine_config)],
             active: 0,
-            config_path: temp_path("machines.json"),
+            config_path,
             status: StatusSnapshot::unloaded(),
             loaded_mode: None,
             note: String::new(),
@@ -2485,6 +3606,13 @@ mod tests {
             log: LogPane::new(),
             debug: DebugPane::new(),
             hardware: HardwarePane::new(),
+            snapshots,
+            checkpoint_store,
+            checkpoint_current,
+            checkpoint_dirty: false,
+            pending_checkpoint: None,
+            loaded_disk_path: None,
+            pending_loaded_disk_path: None,
             dialog: None,
             pending_run: false,
             pending_step: false,
@@ -3246,5 +4374,238 @@ mod tests {
         assert!(app.display.keyboard_armed());
         let _ = app.update(Message::DockPane(PaneId::Display));
         assert!(!app.display.keyboard_armed(), "dock disarms");
+    }
+    // ---- Stage 5 checkpoints (headless) ----
+
+    /// Load demo hello staged with 16 MiB RAM so checkpoint
+    /// files stay small.
+    fn load_demo_small(app: &mut App) {
+        app.machines[app.active].config.ram_mb = 16;
+        app.load_demo_hello();
+        wait_for(app, |a| {
+            a.active_state() == MachineState::Paused && a.loaded_mode.is_some()
+        });
+    }
+
+    fn wait_checkpoint_idle(app: &mut App) {
+        wait_for(app, |a| a.pending_checkpoint.is_none());
+    }
+
+    fn take_and_wait(app: &mut App, name: &str) {
+        let before = app.checkpoint_store.records().len();
+        app.take_checkpoint(name.to_string(), false);
+        wait_for(app, |a| {
+            a.pending_checkpoint.is_none() && a.checkpoint_store.records().len() == before + 1
+        });
+    }
+
+    fn checkpoint_id(app: &App, name: &str) -> String {
+        app.checkpoint_store
+            .records()
+            .iter()
+            .find(|r| r.name == name)
+            .unwrap_or_else(|| panic!("checkpoint {name} exists"))
+            .id
+            .clone()
+    }
+
+    fn cleanup_app(app: &App) {
+        if let Some(dir) = app.config_path.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn checkpoint_branching_monitor_and_gui_agree() {
+        let mut app = test_app();
+        load_demo_small(&mut app);
+        // Monitor savevm creates the root node.
+        app.monitor_line("savevm alpha".to_string());
+        wait_for(&mut app, |a| {
+            a.pending_checkpoint.is_none() && a.checkpoint_store.records().len() == 1
+        });
+        let alpha = checkpoint_id(&app, "alpha");
+        assert_eq!(app.checkpoint_current.as_deref(), Some(alpha.as_str()));
+        assert!(!app.checkpoint_dirty, "paused take sits on the node");
+        // GUI take branches from alpha.
+        app.snapshots.set_name_draft("beta".to_string());
+        let _ = app.update(Message::Snapshots(crate::panes::snapshots::Message::Take));
+        wait_for(&mut app, |a| {
+            a.pending_checkpoint.is_none() && a.checkpoint_store.records().len() == 2
+        });
+        let beta = checkpoint_id(&app, "beta");
+        assert_eq!(
+            app.checkpoint_store
+                .record(&beta)
+                .unwrap()
+                .parent
+                .as_deref(),
+            Some(alpha.as_str())
+        );
+        // Restore alpha, take gamma: it branches from alpha,
+        // not from beta — the mockup workflow.
+        app.restore_checkpoint(alpha.clone(), false);
+        wait_checkpoint_idle(&mut app);
+        assert_eq!(app.checkpoint_current.as_deref(), Some(alpha.as_str()));
+        assert_eq!(app.active_state(), MachineState::Paused);
+        take_and_wait(&mut app, "gamma");
+        let gamma = checkpoint_id(&app, "gamma");
+        assert_eq!(
+            app.checkpoint_store
+                .record(&gamma)
+                .unwrap()
+                .parent
+                .as_deref(),
+            Some(alpha.as_str()),
+            "gamma branches from the restored node"
+        );
+        // Monitor listing agrees with the tree.
+        let lines = app.checkpoint_list_lines().join("\n");
+        assert!(lines.contains("alpha") && lines.contains("beta"), "{lines}");
+        assert!(lines.contains("gamma"), "{lines}");
+        assert!(lines.contains("current guest state"), "{lines}");
+        // Duplicate and invalid names refused visibly, both
+        // paths.
+        app.monitor_line("savevm alpha".to_string());
+        assert!(app.note.contains("already exists"), "{}", app.note);
+        assert_eq!(app.checkpoint_store.records().len(), 3);
+        app.take_checkpoint("bad/name".to_string(), false);
+        assert!(app.note.contains("refused"), "{}", app.note);
+        assert!(app.snapshots.notice().is_some());
+        assert!(!app.snapshots.name_draft().is_empty());
+        cleanup_app(&app);
+    }
+
+    #[test]
+    fn checkpoint_restore_validation_and_adoption() {
+        let mut app = test_app();
+        load_demo_small(&mut app);
+        take_and_wait(&mut app, "alpha");
+        let alpha = checkpoint_id(&app, "alpha");
+        // Config drifted: restore adopts checkpoint RAM/harts.
+        app.machines[app.active].config.ram_mb = 32;
+        app.machines[app.active].config.harts = 2;
+        app.restore_checkpoint(alpha.clone(), false);
+        wait_checkpoint_idle(&mut app);
+        assert_eq!(app.active_config().ram_mb, 16, "RAM adopted");
+        assert_eq!(app.active_config().harts, 1, "harts adopted");
+        assert!(app.note.contains("adopted"), "{}", app.note);
+        // Disk mismatch: checkpoint has no disk, config has
+        // one — refused before touching the guest.
+        app.machines[app.active].config.disk_path = "/tmp/rootfs.img".to_string();
+        app.restore_checkpoint(alpha.clone(), false);
+        assert!(app.pending_checkpoint.is_none());
+        assert!(app.note.contains("clear the Hardware disk"), "{}", app.note);
+        assert_eq!(app.checkpoint_current.as_deref(), Some(alpha.as_str()));
+        app.machines[app.active].config.disk_path = String::new();
+        // Corrupt file: header fine, payload checksum fails in
+        // the candidate; current guest untouched.
+        take_and_wait(&mut app, "beta");
+        let beta = checkpoint_id(&app, "beta");
+        let beta_path = app
+            .checkpoint_store
+            .path_for(app.checkpoint_store.record(&beta).unwrap());
+        let mut bytes = std::fs::read(&beta_path).unwrap();
+        let mid = bytes.len() / 2;
+        bytes[mid] ^= 0xff;
+        std::fs::write(&beta_path, &bytes).unwrap();
+        app.restore_checkpoint(beta.clone(), false);
+        wait_checkpoint_idle(&mut app);
+        assert!(app.note.contains("restore refused"), "{}", app.note);
+        assert!(app.note.contains("untouched"), "{}", app.note);
+        assert_eq!(app.checkpoint_current.as_deref(), Some(beta.as_str()));
+        assert_eq!(app.active_state(), MachineState::Paused);
+        // Missing file: node stays, restore refused by name.
+        std::fs::remove_file(&beta_path).unwrap();
+        app.checkpoint_store.refresh();
+        assert!(app.checkpoint_store.record(&beta).is_some());
+        assert_eq!(app.checkpoint_store.missing_count(), 1);
+        app.restore_checkpoint(beta, false);
+        assert!(app.note.contains("missing"), "{}", app.note);
+        cleanup_app(&app);
+    }
+
+    #[test]
+    fn checkpoint_take_refusals() {
+        let mut app = test_app();
+        // No guest loaded.
+        app.take_checkpoint("alpha".to_string(), false);
+        assert!(app.note.contains("no guest loaded"), "{}", app.note);
+        assert!(app.checkpoint_store.records().is_empty());
+        // User-mode guest.
+        app.loaded_mode = Some(EmuMode::User);
+        app.set_active_state(MachineState::Paused);
+        app.take_checkpoint("alpha".to_string(), false);
+        assert!(app.note.contains("system-mode"), "{}", app.note);
+        assert!(app.checkpoint_store.records().is_empty());
+        cleanup_app(&app);
+    }
+
+    #[test]
+    fn checkpoint_delete_reparents_through_dialog() {
+        let mut app = test_app();
+        load_demo_small(&mut app);
+        take_and_wait(&mut app, "a");
+        take_and_wait(&mut app, "b");
+        take_and_wait(&mut app, "c");
+        let a = checkpoint_id(&app, "a");
+        let b = checkpoint_id(&app, "b");
+        let c = checkpoint_id(&app, "c");
+        app.snapshots.select(&app.checkpoint_store, &b);
+        let _ = app.update(Message::Snapshots(
+            crate::panes::snapshots::Message::DeleteSelected,
+        ));
+        assert!(matches!(
+            app.dialog,
+            Some(DialogState::CheckpointDelete { .. })
+        ));
+        let _ = app.update(Message::DialogConfirm);
+        assert!(app.checkpoint_store.record(&b).is_none());
+        assert_eq!(
+            app.checkpoint_store.record(&c).unwrap().parent.as_deref(),
+            Some(a.as_str()),
+            "c re-parented to a"
+        );
+        cleanup_app(&app);
+    }
+
+    #[test]
+    fn checkpoints_follow_machine_rename_switch_and_delete() {
+        let mut app = test_app();
+        load_demo_small(&mut app);
+        take_and_wait(&mut app, "alpha");
+        let dir_before = app.checkpoint_store.dir().to_path_buf();
+        // Rename: same store, same directory, tree intact.
+        app.rename_active("renamed".to_string());
+        assert_eq!(app.checkpoint_store.dir(), dir_before.as_path());
+        assert_eq!(app.checkpoint_store.records().len(), 1);
+        assert!(app.note.contains("checkpoint(s) stay"), "{}", app.note);
+        // Second machine: created but not selected while the
+        // guest is loaded; after Stop, switching shows its
+        // own (empty) tree, switching back shows alpha.
+        app.create_machine("second".to_string(), LoadKind::System);
+        assert_eq!(app.active_config().name, "renamed");
+        app.stop();
+        app.select_machine(1);
+        assert_eq!(app.active_config().name, "second");
+        assert!(app.checkpoint_store.records().is_empty());
+        app.select_machine(0);
+        assert_eq!(app.checkpoint_store.records().len(), 1);
+        // Delete machine keeping checkpoints: files stay.
+        app.delete_active_with_checkpoints(false);
+        assert_eq!(app.machines.len(), 1);
+        assert!(app.note.contains("kept on disk"), "{}", app.note);
+        assert!(dir_before.join("index.json").exists());
+        // Delete machine with checkpoints: files go.
+        load_demo_small(&mut app);
+        take_and_wait(&mut app, "beta");
+        let dir2 = app.checkpoint_store.dir().to_path_buf();
+        app.stop();
+        app.create_machine("third".to_string(), LoadKind::System);
+        app.select_machine(0);
+        app.delete_active_with_checkpoints(true);
+        assert!(app.note.contains("deleted too"), "{}", app.note);
+        assert!(!dir2.exists(), "checkpoint dir deleted");
+        cleanup_app(&app);
     }
 }
