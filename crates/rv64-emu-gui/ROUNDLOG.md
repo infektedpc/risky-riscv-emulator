@@ -17,6 +17,93 @@ push manifest; it is regenerable from
 `riscv-emulator-android/sample/hello/hello.elf`. `target/` is never
 pushed.
 
+## Risky GUI rebuild stage 6 — Performance tab + engine toggle (2026-12-12)
+
+Stage 6 of Joel's staged order: the mockup's Performance
+tab and toolbar engine toggle, with every number measured
+and the differential-test proposal handled honestly. Base:
+stage 5 pushed at `bff3e3b8` (remote re-verified before
+starting; local tree matched plus the local-only haystack
+test, untouched). GUI-crate only; no rv-core/rv-devices
+changes. One new GUI-only dependency, `libc` (already in
+the workspace lockfile via libcosmic), for
+`sysconf(_SC_CLK_TCK)`.
+
+What landed:
+
+- **Performance pane** (`src/panes/performance.rs`, main
+  strip next to Hardware and Snapshots, never detaches;
+  stateless, no controls): the mockup's four stat cards —
+  Throughput (live MIPS + effective engine), Instructions
+  retired, Differential test, Host — then "MIPS, last
+  minute" (one bar per completed second) and "Per-hart
+  utilisation" bars.
+- **Sampler** (new `src/perf.rs`, replaces the stage-1
+  status-bar `MipsTracker`): one tracker feeds the status
+  bar and Performance with the same label string, so they
+  cannot disagree. MIPS is the EMA of total all-hart
+  retired-instruction deltas over wall time (multi-hart
+  status-bar MIPS is now total machine throughput, not
+  hart 0 only; single-hart unchanged). The chart is a
+  60-bucket ring of completed one-second buckets; paused
+  seconds close as honest 0, and a stalled UI spreads the
+  measured instructions evenly over the elapsed seconds
+  instead of spiking one bucket. Instructions retired is
+  since load (base = first status after load; a checkpoint
+  restore counts from the restore), reset on load, Stop,
+  restore, machine switch, and delete — samples never
+  blend two machines. Per-hart utilisation is each hart's
+  share of instructions retired over a trailing 5-second
+  window, labeled as exactly that (not a busy fraction;
+  the core exposes no per-hart busy time). Host CPU is
+  this process from `/proc/self/stat` (utime+stime over
+  wall time, percent of one core — parallel harts can
+  exceed 100%), labeled as such, next to the machine's
+  guest RAM.
+- **Differential test**: there is no live JIT-vs-QEMU
+  lockstep harness, so the card is present but says
+  plainly "no live harness" with no sync state, and the
+  toolbar toggle ships only JIT / Interpreter (mockup
+  order) — no "JIT + diff vs QEMU" option until a harness
+  exists. Nothing is faked.
+- **Engine toggle** (toolbar segmented control after the
+  run controls, and the Hardware Harts editor, sharing one
+  `set_engine` path): persists to the machine config and
+  switches live on a loaded system guest via a new
+  `Command::SetEngine` — rv-devices `set_jit` only sets a
+  flag the next bulk `run()` consumes, so the switch lands
+  between chunks with guest state carried over, and Reset
+  keeps the engine. Nothing loaded: applies at load. User
+  mode: config only, always interprets. The UI shows the
+  effective engine, not just the config: armed
+  breakpoints/watchpoints/run-until or a GDB session force
+  exact stepping (interpreter), and Performance says so
+  ("config JIT — breakpoints armed force exact stepping").
+  The toggle is disabled while the GDB stub owns execution
+  (like the run controls) and during a checkpoint
+  take/restore. Status snapshots now carry per-hart
+  retired counters and the thread's own jit flag (the
+  shell's source of truth for the loaded guest's engine);
+  the old hart-0-only `instret` field is gone.
+
+Verification (headless; sandbox has no display): perf
+tests (MIPS only while running, all-hart summing, chart
+bucket closing incl. paused zeros and stall spreading,
+60-second cap, retired-since-load base, per-hart shares
+and window sliding, reset, `/proc/self/stat` parsing with
+a parenthesised comm, CPU-percent math, live self-read,
+count formatting); thread tests (live engine switch on a
+loaded guest survives Reset, per-hart status counters);
+app tests (effective-engine truth table, toggle persists
++ honest notes incl. armed run-until, sampler fed from
+status events and reset on switch). `cargo test
+--workspace` — **636 passed, 0 failed** (baseline 621 at
+`bff3e3b8`; +15 net). `cargo clippy --workspace
+--all-targets` — 0 errors, only pre-existing warnings
+(rv-core/rv-devices, and the GUI large-enum-variant),
+none new. `rustfmt --check` clean on touched files.
+Visual proof is Joel's on-box run.
+
 ## Risky GUI rebuild stage 5 — Snapshots tab + checkpoint tree (2026-12-12)
 
 Stage 5 of Joel's staged order: named checkpoints in a

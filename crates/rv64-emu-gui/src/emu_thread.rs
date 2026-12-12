@@ -95,13 +95,20 @@ pub struct DeviceState {
 /// `hart` is the hart the snapshot describes (hart 0 until the
 /// Debug stage adds a hart picker); `harts` is the machine's
 /// total. `satp` is that hart's satp CSR (0 in user mode).
+/// `hart_instret` carries every hart's retired count (stage 6
+/// Performance: total throughput and per-hart shares are
+/// sums/deltas of these). `jit` is the
+/// engine flag the next bulk run will use — armed debug stops
+/// and GDB sessions force exact stepping regardless, which the
+/// shell derives from its own state.
 #[derive(Debug, Clone)]
 pub struct StatusSnapshot {
     pub loaded: bool,
     pub running: bool,
     pub pc: u64,
     pub privilege: String,
-    pub instret: u64,
+    pub hart_instret: Vec<u64>,
+    pub jit: bool,
     pub hart: usize,
     pub harts: usize,
     pub satp: u64,
@@ -115,12 +122,19 @@ impl StatusSnapshot {
             running: false,
             pc: 0,
             privilege: "—".to_string(),
-            instret: 0,
+            hart_instret: Vec::new(),
+            jit: false,
             hart: 0,
             harts: 0,
             satp: 0,
             devices: DeviceState::default(),
         }
+    }
+
+    /// Retired instructions across all harts.
+    #[cfg(test)]
+    pub fn total_instret(&self) -> u64 {
+        self.hart_instret.iter().sum()
     }
 }
 
@@ -199,6 +213,20 @@ pub enum Command {
     /// button wires it yet — it exists for tests and a future toggle.
     #[allow(dead_code)]
     SetParallel(bool),
+    /// Stage 6: execution engine (toolbar toggle / Hardware
+    /// editor). Live on a loaded system-mode guest:
+    /// `set_jit` takes effect in the next chunk's `run()`,
+    /// so the switch lands between chunks with guest state
+    /// carried over. Armed debug stops keep forcing exact
+    /// stepping (blocks/JIT off) until disarmed — this only
+    /// changes what bulk runs use. The stored load spec is
+    /// updated so Reset/reload keeps the engine. User mode
+    /// has no JIT and nothing-loaded has no guest: the
+    /// machine config owns the choice and the next load
+    /// carries it. Replies with a status event.
+    SetEngine {
+        jit: bool,
+    },
     /// Auto-pause after this many retired instructions (None = no
     /// budget). Default None.
     SetBudget(Option<u64>),
@@ -456,7 +484,8 @@ impl Loaded {
                 running,
                 pc: e.cpu.pc,
                 privilege: format!("{:?}", e.cpu.privilege),
-                instret: e.cpu.instret,
+                hart_instret: vec![e.cpu.instret],
+                jit: false,
                 hart: 0,
                 harts: 1,
                 satp: 0,
@@ -467,7 +496,10 @@ impl Loaded {
                 running,
                 pc: e.cpu.pc,
                 privilege: format!("{:?}", e.cpu.privilege),
-                instret: e.cpu.instret,
+                hart_instret: std::iter::once(e.cpu.instret)
+                    .chain(e.extra_cpus.iter().map(|c| c.instret))
+                    .collect(),
+                jit: e.is_jit(),
                 hart: 0,
                 harts: e.hart_count(),
                 satp: e.gdb_satp(0),
@@ -1688,6 +1720,17 @@ impl ThreadState {
                     e.set_parallel(v);
                 }
             }
+            Command::SetEngine { jit } => {
+                if let Some(Loaded::System(e)) = &mut self.loaded {
+                    e.set_jit(jit);
+                }
+                if let Some(spec) = &mut self.last_load {
+                    if let Some(settings) = spec.settings_mut() {
+                        settings.jit = jit;
+                    }
+                }
+                self.send_status(tx);
+            }
             Command::SetBudget(v) => {
                 self.budget = v;
             }
@@ -2110,10 +2153,10 @@ mod tests {
         let events = collect_until(
             &rx,
             Duration::from_secs(5),
-            |e| matches!(e, Event::Status(s) if s.instret == 1),
+            |e| matches!(e, Event::Status(s) if s.total_instret() == 1),
         );
         let status = events.iter().find_map(|e| match e {
-            Event::Status(s) if s.instret == 1 => Some(s.clone()),
+            Event::Status(s) if s.total_instret() == 1 => Some(s.clone()),
             _ => None,
         });
         let status = status.expect("no status with instret == 1");
@@ -2195,12 +2238,12 @@ mod tests {
         let running = collect_until(
             &rx,
             Duration::from_secs(5),
-            |e| matches!(e, Event::Status(s) if s.running && s.instret > 0),
+            |e| matches!(e, Event::Status(s) if s.running && s.total_instret() > 0),
         );
         assert!(
             running
                 .iter()
-                .any(|e| matches!(e, Event::Status(s) if s.instret > 0)),
+                .any(|e| matches!(e, Event::Status(s) if s.total_instret() > 0)),
             "spin loop never advanced: {running:?}"
         );
         tx.send(Command::Pause).unwrap();
@@ -2212,7 +2255,7 @@ mod tests {
         let first = paused
             .iter()
             .find_map(|e| match e {
-                Event::Status(s) if !s.running => Some(s.instret),
+                Event::Status(s) if !s.running => Some(s.total_instret()),
                 _ => None,
             })
             .expect("no paused status");
@@ -2228,7 +2271,7 @@ mod tests {
         });
         let instret = |evs: &[Event]| {
             evs.iter().find_map(|e| match e {
-                Event::Status(s) => Some(s.instret),
+                Event::Status(s) => Some(s.total_instret()),
                 _ => None,
             })
         };
@@ -2603,6 +2646,103 @@ mod tests {
         assert!(!s.devices.blk, "no disk = blk indicator off");
         assert!(s.devices.uart && s.devices.gpu && s.devices.net);
         assert!(s.devices.kbd && s.devices.snd);
+    }
+
+    #[test]
+    fn set_engine_switches_live_and_survives_reset() {
+        // Stage 6: the toolbar engine toggle is live on a
+        // loaded system guest — set_jit lands between chunks,
+        // guest state carries over, and the stored load spec
+        // keeps the engine across Reset.
+        let (tx, rx) = mpsc::channel::<Event>();
+        let mut state = ThreadState::new(Arc::new(AtomicBool::new(false)));
+        state.do_load(system_spec(demo_hello_bytes(), None), &tx);
+        while rx.try_recv().is_ok() {}
+        let jit_of = |state: &mut ThreadState| match state.loaded.as_mut() {
+            Some(Loaded::System(emu)) => emu.is_jit(),
+            _ => panic!("expected a system-mode guest"),
+        };
+        assert!(!jit_of(&mut state), "default settings: interpreter");
+
+        // Switch to JIT live; the status reply carries it.
+        state.handle(Command::SetEngine { jit: true }, &tx);
+        assert!(jit_of(&mut state), "live switch to JIT");
+        let ev = rx.try_recv().expect("status reply");
+        let Event::Status(s) = ev else {
+            panic!("expected Status, got {ev:?}");
+        };
+        assert!(s.jit, "status reports the JIT engine flag");
+
+        // The guest still runs to completion under the JIT
+        // (interpreter fallback covers what it cannot compile).
+        let mut finished = false;
+        for _ in 0..200 {
+            if state.run_some(1_000_000, &tx) {
+                finished = true;
+                break;
+            }
+        }
+        assert!(finished, "demo hello finishes after live JIT switch");
+        while rx.try_recv().is_ok() {}
+
+        // Reset reloads from the stored spec: engine kept.
+        state.handle(Command::Reset, &tx);
+        assert!(jit_of(&mut state), "Reset keeps the switched engine");
+        while rx.try_recv().is_ok() {}
+
+        // And back to the interpreter, live again.
+        state.handle(Command::SetEngine { jit: false }, &tx);
+        assert!(!jit_of(&mut state), "live switch back to interpreter");
+        while rx.try_recv().is_ok() {}
+
+        // Nothing loaded: a safe no-op that still replies.
+        state.handle(Command::Stop, &tx);
+        while rx.try_recv().is_ok() {}
+        state.handle(Command::SetEngine { jit: true }, &tx);
+        let ev = rx.try_recv().expect("status reply with nothing loaded");
+        let Event::Status(s) = ev else {
+            panic!("expected Status, got {ev:?}");
+        };
+        assert!(!s.loaded && !s.jit);
+    }
+
+    #[test]
+    fn status_snapshot_carries_per_hart_instret() {
+        // Stage 6 Performance: total throughput and per-hart
+        // shares come from per-hart retired counters in the
+        // status event.
+        let (tx, rx) = mpsc::channel::<Event>();
+        let mut state = ThreadState::new(Arc::new(AtomicBool::new(false)));
+        let settings = MachineSettings {
+            harts: 4,
+            ..MachineSettings::default()
+        };
+        state.do_load(
+            LoadSpec::System {
+                bytes: demo_hello_bytes(),
+                disk: None,
+                settings,
+            },
+            &tx,
+        );
+        while rx.try_recv().is_ok() {}
+        state.run_some(100_000, &tx);
+        while rx.try_recv().is_ok() {}
+        state.send_status(&tx);
+        let ev = rx.try_recv().expect("status event");
+        let Event::Status(s) = ev else {
+            panic!("expected Status, got {ev:?}");
+        };
+        assert_eq!(s.harts, 4);
+        assert_eq!(s.hart_instret.len(), 4, "one counter per hart");
+        assert_eq!(
+            s.hart_instret[0],
+            s.total_instret() - s.hart_instret[1..].iter().sum::<u64>()
+        );
+        assert!(
+            s.total_instret() >= s.hart_instret[0],
+            "total is at least hart 0"
+        );
     }
 
     #[test]

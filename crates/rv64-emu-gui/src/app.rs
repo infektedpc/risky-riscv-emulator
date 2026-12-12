@@ -9,16 +9,17 @@
 //!   Log, Debug — Console joins in stage 7), and a mode pill
 //!   (privilege · paging) at the end.
 //! * Toolbar: one Run/Pause toggle whose label and color follow
-//!   the machine state, Step, Reset, Stop, speed + budget +
-//!   Apply (the fields do nothing until Apply; Speed 0 is
-//!   unpaced — unchanged semantics).
+//!   the machine state, Step, Reset, Stop, the engine toggle
+//!   (JIT / Interpreter, stage 6 — live on a loaded system
+//!   guest), speed + budget + Apply (the fields do nothing
+//!   until Apply; Speed 0 is unpaced — unchanged semantics).
 //! * Left rail: the machine list with live states and
 //!   `+ New machine`. One machine instance runs at a time;
 //!   switching is refused while a guest is loaded (Stop first)
 //!   so a running guest is never silently killed.
-//! * Main area: the Hardware device tree (stage 3) and the
-//!   Snapshots checkpoint tree (stage 5; Performance appends
-//!   in stage 6) sharing the panel area with the title-bar
+//! * Main area: the Hardware device tree (stage 3), the
+//!   Snapshots checkpoint tree (stage 5) and Performance
+//!   (stage 6) sharing the panel area with the title-bar
 //!   panes.
 //! * Status bar: state, real MIPS from instret deltas, hart /
 //!   mode / satp, device indicators showing real attached
@@ -55,6 +56,20 @@
 //! state only: it is not persisted, and quitting with panes
 //! detached cannot corrupt the machine configs (they are
 //! saved on every mutation, homes never enter the file).
+//!
+//! Stage 6: Performance tab + toolbar engine toggle. One
+//! sampler ([`crate::perf`]) feeds the status bar and the
+//! Performance cards, so their MIPS can never disagree:
+//! throughput is total (all-hart) retired deltas over wall
+//! time, the chart is completed one-second buckets, per-hart
+//! bars are shares of retired instructions, host CPU is this
+//! process from `/proc/self/stat`. The engine toggle switches
+//! live on a loaded system guest (`set_jit` lands between
+//! chunks); armed breakpoints and GDB sessions still force
+//! exact stepping, and the UI shows the effective engine
+//! honestly when it differs from the config. No differential
+//! harness exists, so there is no "JIT + diff vs QEMU" option
+//! and the diff card says so instead of inventing sync state.
 //!
 //! Stage 5: named checkpoints in a branching tree
 //! ([`crate::checkpoints`]), keyed by each machine's stable
@@ -94,8 +109,9 @@ use crate::machine::{
 use crate::panes::{self, PaneHomes, PaneId};
 use crate::panes::{
     debug::DebugPane, display::DisplayPane, hardware::HardwarePane, log::LogPane,
-    serial::SerialPane, snapshots::SnapshotsPane,
+    performance::PerformancePane, serial::SerialPane, snapshots::SnapshotsPane,
 };
+use crate::perf::PerfTracker;
 use crate::theme;
 
 /// Messages the UI handles.
@@ -120,6 +136,9 @@ pub enum Message {
     SpeedChanged(String),
     BudgetChanged(String),
     ApplySpeedBudget,
+    /// Toolbar engine toggle (stage 6): set the active
+    /// machine's engine, live when a system guest is loaded.
+    EngineSelected(Engine),
     /// Select a machine in the rail (refused while a guest is
     /// loaded — see `select_machine`).
     SelectMachine(usize),
@@ -142,6 +161,7 @@ pub enum Message {
     Debug(crate::panes::debug::Message),
     Hardware(crate::panes::hardware::Message),
     Snapshots(crate::panes::snapshots::Message),
+    Performance(crate::panes::performance::Message),
     // File dialogs (Browse pickers). Picked = fill the config
     // field and load; cancelled = change nothing; failed = note.
     ElfFilePicked(Option<String>),
@@ -256,60 +276,69 @@ impl PendingCheckpoint {
     }
 }
 
-/// Real MIPS from instret deltas between status snapshots,
-/// exponentially smoothed (status arrives ~20×/s while running
-/// and raw deltas are noisy).
-#[derive(Debug)]
-struct MipsTracker {
-    last_instret: u64,
-    last_at: Instant,
-    mips: f64,
-    primed: bool,
+/// Why the effective engine differs from the config engine
+/// (or when the config engine takes effect). The toolbar
+/// toggle shows the config; Performance shows the effective
+/// engine with this note — the toggle must never claim JIT
+/// is executing while something forces exact stepping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EngineNote {
+    /// No guest loaded: the config engine applies at load.
+    AppliesAtLoad,
+    /// User-mode guests always interpret (no JIT there).
+    UserMode,
+    /// Armed breakpoints/watchpoints/run-until force exact
+    /// stepping (blocks/JIT off) until disarmed.
+    DebugArmed,
+    /// A GDB stub session owns execution and forces exact
+    /// stepping.
+    GdbSession,
 }
 
-impl MipsTracker {
-    fn new() -> Self {
-        Self {
-            last_instret: 0,
-            last_at: Instant::now(),
-            mips: 0.0,
-            primed: false,
-        }
-    }
-
-    fn reset(&mut self) {
-        self.primed = false;
-        self.mips = 0.0;
-    }
-
-    fn on_status(&mut self, instret: u64, running: bool) {
-        let now = Instant::now();
-        if running && self.primed && instret >= self.last_instret {
-            let dt = now.duration_since(self.last_at).as_secs_f64();
-            if dt > 0.0 {
-                let instant = (instret - self.last_instret) as f64 / dt / 1.0e6;
-                self.mips = if self.mips == 0.0 {
-                    instant
-                } else {
-                    self.mips * 0.7 + instant * 0.3
-                };
+impl EngineNote {
+    /// Parenthetical for the Performance engine line, given
+    /// the config engine it may differ from.
+    fn describe(self, config: Engine) -> String {
+        match self {
+            EngineNote::AppliesAtLoad => "applies at load".to_string(),
+            EngineNote::UserMode => {
+                format!("config {} — user mode has no JIT", config.label())
             }
+            EngineNote::DebugArmed => format!(
+                "config {} — breakpoints armed force exact stepping",
+                config.label()
+            ),
+            EngineNote::GdbSession => format!(
+                "config {} — GDB session forces exact stepping",
+                config.label()
+            ),
         }
-        if !running || (self.primed && instret < self.last_instret) {
-            // Paused, or the counter went backwards (fresh
-            // load): no live rate to show.
-            self.mips = 0.0;
-        }
-        self.last_instret = instret;
-        self.last_at = now;
-        self.primed = true;
     }
+}
 
-    fn label(&self, running: bool) -> String {
-        if running && self.mips > 0.0 {
-            format!("{:.1} MIPS", self.mips)
-        } else {
-            "— MIPS".to_string()
+/// The engine actually executing, from the config engine and
+/// what is loaded. Pure, so the truth table is testable:
+/// nothing loaded → config (applies at load); user mode →
+/// interpreter; GDB session or armed debug stops → forced
+/// interpreter; otherwise the config engine, which the
+/// toggle switches live.
+fn effective_engine(
+    config: Engine,
+    loaded: Option<EmuMode>,
+    debug_armed: bool,
+    gdb_active: bool,
+) -> (Engine, Option<EngineNote>) {
+    match loaded {
+        None => (config, Some(EngineNote::AppliesAtLoad)),
+        Some(EmuMode::User) => (Engine::Interpreter, Some(EngineNote::UserMode)),
+        Some(EmuMode::System) | Some(EmuMode::Kernel) => {
+            if gdb_active {
+                (Engine::Interpreter, Some(EngineNote::GdbSession))
+            } else if debug_armed {
+                (Engine::Interpreter, Some(EngineNote::DebugArmed))
+            } else {
+                (config, None)
+            }
         }
     }
 }
@@ -426,6 +455,7 @@ pub struct App {
     debug: DebugPane,
     hardware: HardwarePane,
     snapshots: SnapshotsPane,
+    performance: PerformancePane,
     /// Active machine's checkpoint index + tree (stage 5).
     checkpoint_store: CheckpointStore,
     /// Checkpoint the loaded guest descends from, if any.
@@ -457,7 +487,15 @@ pub struct App {
     /// only channel that reaches it inside the stub's serve
     /// loop (stage 4).
     gdb_detach: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    mips: MipsTracker,
+    /// Stage 6 sampler: one tracker feeds the status bar
+    /// and the Performance tab.
+    perf: PerfTracker,
+    /// A one-shot run-until is armed in the thread (stage 4):
+    /// like breakpoints it forces exact stepping, so the
+    /// effective-engine derivation needs to know. Cleared by
+    /// the events that clear it thread-side (debug stop,
+    /// finish, stop, load, restore).
+    run_until_armed: bool,
     /// Which title-bar panes are out in their own windows
     /// (stage 2 state model; see `panes::PaneHomes`).
     homes: PaneHomes,
@@ -1060,6 +1098,7 @@ impl App {
         match event {
             Event::Loaded { mode, entry } => {
                 self.loaded_mode = Some(mode);
+                self.run_until_armed = false;
                 // A fresh boot descends from no checkpoint.
                 self.checkpoint_current = None;
                 self.checkpoint_dirty = true;
@@ -1068,7 +1107,7 @@ impl App {
                 self.set_active_state(MachineState::Paused);
                 self.serial.clear_output();
                 self.display.clear();
-                self.mips.reset();
+                self.perf.reset(Instant::now());
                 let name = self.active_config().name.clone();
                 self.note_info(format!(
                     "Loaded {name} ({} program), entry {entry:#x}.",
@@ -1079,6 +1118,7 @@ impl App {
                     self.pending_run = false;
                     self.send(Command::Run);
                 } else if let Some(addr) = self.pending_run_until.take() {
+                    self.run_until_armed = true;
                     self.send(Command::DebugRunUntil(addr));
                 } else if let Some(hart) = self.pending_debug_step.take() {
                     self.send(Command::DebugStep { hart });
@@ -1093,7 +1133,10 @@ impl App {
             }
             Event::Status(s) => {
                 let was_running = self.status.running;
-                self.mips.on_status(s.instret, s.running);
+                if s.loaded {
+                    self.perf
+                        .on_status(Instant::now(), &s.hart_instret, s.running);
+                }
                 if s.loaded && self.active_state() != MachineState::Finished {
                     self.set_active_state(if s.running {
                         MachineState::Running
@@ -1133,6 +1176,7 @@ impl App {
                 effects.log_grew = true;
             }
             Event::Finished { code, reason } => {
+                self.run_until_armed = false;
                 self.pending_run = false;
                 self.pending_step = false;
                 self.pending_run_until = None;
@@ -1162,18 +1206,20 @@ impl App {
                 // configuration persists by design.
                 self.loaded_mode = None;
                 self.loaded_disk_path = None;
+                self.run_until_armed = false;
                 self.checkpoint_current = self.checkpoint_store.current_id().map(str::to_string);
                 self.checkpoint_dirty = false;
                 self.status = StatusSnapshot::unloaded();
                 self.serial.clear();
                 self.display.clear();
-                self.mips.reset();
+                self.perf.reset(Instant::now());
                 if self.active_state().is_loaded() {
                     self.set_active_state(MachineState::PoweredOff);
                 }
                 self.request_debug_snapshot();
             }
             Event::DebugStopped(stop) => {
+                self.run_until_armed = false;
                 self.checkpoint_dirty = true;
                 self.set_active_state(MachineState::Paused);
                 self.debug.note_stop(&stop);
@@ -1361,7 +1407,8 @@ impl App {
                 self.snapshots.select(&self.checkpoint_store, &id);
                 self.serial.replace_output(&info.uart_output);
                 self.display.clear();
-                self.mips.reset();
+                self.run_until_armed = false;
+                self.perf.reset(Instant::now());
                 let (bps, wps) = self.debug.armed_count();
                 if bps + wps > 0 {
                     self.log.info(format!(
@@ -1697,6 +1744,91 @@ impl App {
 
     /// Stop: halt and unload the guest. The configuration
     /// persists in the list and on disk; Run boots it fresh.
+    /// Any debug stop armed (breakpoints, watchpoints, or a
+    /// one-shot run-until)? While armed, system-mode runs
+    /// step exactly with blocks/JIT off (stage 4).
+    fn debug_armed(&self) -> bool {
+        let (bps, wps) = self.debug.armed_count();
+        bps + wps > 0 || self.run_until_armed
+    }
+
+    /// Config engine, effective engine, and why they differ
+    /// — the one derivation the toolbar and Performance
+    /// both read.
+    fn engine_state(&self) -> (Engine, Engine, Option<EngineNote>) {
+        let config = self.active_config().engine;
+        let gdb_active = self.debug.gdb_state() != crate::panes::debug::GdbUiState::Off;
+        // For a loaded system guest the thread's own flag is
+        // the truth for what bulk runs use (it can lag the
+        // config by one status round-trip after a toggle);
+        // otherwise the config is the base.
+        let base = match self.loaded_mode {
+            Some(EmuMode::System) | Some(EmuMode::Kernel) if self.status.loaded => {
+                if self.status.jit {
+                    Engine::Jit
+                } else {
+                    Engine::Interpreter
+                }
+            }
+            _ => config,
+        };
+        let (effective, note) =
+            effective_engine(base, self.loaded_mode, self.debug_armed(), gdb_active);
+        (config, effective, note)
+    }
+
+    /// Set the active machine's engine (toolbar toggle and
+    /// Hardware editor share this). Persists to the config
+    /// and switches live on a loaded system guest — the
+    /// thread applies `set_jit` between chunks, guest state
+    /// carried over. The note states exactly what the
+    /// switch does in the current state; it never claims
+    /// JIT is executing while breakpoints, a GDB session,
+    /// or user mode force the interpreter.
+    fn set_engine(&mut self, engine: Engine) {
+        if self.refuse_if_checkpoint_pending("change the engine") {
+            return;
+        }
+        if self.active_config().engine == engine {
+            return;
+        }
+        self.machines[self.active].config.engine = engine;
+        self.persist();
+        self.send(Command::SetEngine {
+            jit: engine.is_jit(),
+        });
+        let gdb_active = self.debug.gdb_state() != crate::panes::debug::GdbUiState::Off;
+        let note = match self.loaded_mode {
+            None => format!(
+                "Engine set to {} — applies when the machine loads.",
+                engine.label()
+            ),
+            Some(EmuMode::User) => format!(
+                "Engine set to {} — user mode always interprets; this applies to system-mode loads.",
+                engine.label()
+            ),
+            Some(EmuMode::System) | Some(EmuMode::Kernel) => {
+                if gdb_active {
+                    format!(
+                        "Engine set to {} — takes effect when the GDB session ends (exact stepping until then).",
+                        engine.label()
+                    )
+                } else if self.debug_armed() {
+                    format!(
+                        "Engine set to {} — breakpoints armed keep exact stepping (interpreter) until disarmed.",
+                        engine.label()
+                    )
+                } else {
+                    format!(
+                        "Engine switched to {} live — guest state carried over.",
+                        engine.label()
+                    )
+                }
+            }
+        };
+        self.note_info(note);
+    }
+
     /// Safe with nothing loaded and safe twice.
     fn stop(&mut self) {
         if self.refuse_if_checkpoint_pending("stop") {
@@ -1714,7 +1846,7 @@ impl App {
         self.display.disarm_keyboard();
         self.pending_run = false;
         self.pending_step = false;
-        self.mips.reset();
+        self.perf.reset(Instant::now());
         self.set_active_state(MachineState::PoweredOff);
         self.note_info(format!(
             "Stopped {name}. Configuration kept — Run boots it fresh."
@@ -1748,7 +1880,7 @@ impl App {
         self.loaded_mode = None;
         self.loaded_disk_path = None;
         self.open_checkpoint_store();
-        self.mips.reset();
+        self.perf.reset(Instant::now());
         let (bps, wps) = self.debug.armed_count();
         if bps + wps > 0 {
             self.log.warn(format!(
@@ -1867,7 +1999,7 @@ impl App {
         self.loaded_mode = None;
         self.loaded_disk_path = None;
         self.open_checkpoint_store();
-        self.mips.reset();
+        self.perf.reset(Instant::now());
         self.note_info(format!(
             "Deleted machine {}.{}",
             removed.config.name, disposition
@@ -2187,6 +2319,7 @@ impl Application for App {
             debug: DebugPane::new(),
             hardware: HardwarePane::new(),
             snapshots,
+            performance: PerformancePane::new(),
             checkpoint_store,
             checkpoint_current,
             checkpoint_dirty: false,
@@ -2199,7 +2332,8 @@ impl Application for App {
             pending_run_until: None,
             pending_debug_step: None,
             gdb_detach,
-            mips: MipsTracker::new(),
+            perf: PerfTracker::new(Instant::now()),
+            run_until_armed: false,
             homes: PaneHomes::startup(),
             pane_windows: vec![(PaneId::Display, display_id)],
             hovered_tab: None,
@@ -2336,7 +2470,7 @@ impl Application for App {
                         .height(Length::Fixed(8.0))
                         .into(),
                     widget::text(state.label()).size(13).into(),
-                    widget::text(self.mips.label(state == MachineState::Running))
+                    widget::text(self.perf.mips_label(state == MachineState::Running))
                         .size(13)
                         .font(cosmic::iced::Font::MONOSPACE)
                         .into(),
@@ -2596,6 +2730,7 @@ impl App {
                     | Message::KernelFilePicked(_)
                     | Message::InitrdFilePicked(_)
                     | Message::DiskFilePicked(_)
+                    | Message::EngineSelected(_)
             )
         {
             self.refuse_if_checkpoint_pending("do that");
@@ -2603,6 +2738,7 @@ impl App {
         }
         match message {
             Message::Poll => {
+                self.perf.tick(Instant::now());
                 let effects = self.drain_events();
                 let mut tasks = Vec::new();
                 if effects.serial_grew {
@@ -2658,6 +2794,10 @@ impl App {
                         Err(_) => self.note_error("budget must be a number (empty = none)"),
                     }
                 }
+                Task::none()
+            }
+            Message::EngineSelected(engine) => {
+                self.set_engine(engine);
                 Task::none()
             }
             Message::SelectMachine(index) => {
@@ -2863,6 +3003,7 @@ impl App {
                 Task::none()
             }
             Message::Hardware(msg) => self.hardware_message(msg),
+            Message::Performance(msg) => match msg {},
             Message::Snapshots(msg) => {
                 self.snapshots_message(msg);
                 Task::none()
@@ -2996,6 +3137,7 @@ impl App {
                         return;
                     }
                     self.mark_checkpoint_dirty();
+                    self.run_until_armed = true;
                     self.send(Command::DebugRunUntil(addr));
                     self.note_info(format!("Running until {addr:#x}…"));
                 }
@@ -3200,11 +3342,11 @@ impl App {
                 Task::none()
             }
             Hw::EngineSelected(index) => {
-                self.machines[self.active].config.engine = match index {
+                // Same live switch as the toolbar toggle.
+                self.set_engine(match index {
                     1 => Engine::Jit,
                     _ => Engine::Interpreter,
-                };
-                self.persist();
+                });
                 Task::none()
             }
             Hw::NetBackendSelected(index) => {
@@ -3362,6 +3504,31 @@ impl App {
                     )
                     .map(Message::Snapshots)
             }
+            PaneId::Performance => {
+                let (config_engine, effective_engine, note) = self.engine_state();
+                let (hart_shares, share_window_secs) = self.perf.hart_shares(Instant::now());
+                self.performance
+                    .view(crate::panes::performance::Ctx {
+                        machine_name: self.active_config().name.clone(),
+                        state: self.active_state(),
+                        loaded: self.loaded_mode.is_some(),
+                        // The exact string the status bar shows:
+                        // one tracker, one value.
+                        mips_label: self
+                            .perf
+                            .mips_label(self.active_state() == MachineState::Running),
+                        chart: self.perf.chart(),
+                        chart_peak: self.perf.chart_peak(),
+                        retired_since_load: self.perf.retired_since_load(),
+                        effective_engine,
+                        engine_note: note.map(|n| n.describe(config_engine)),
+                        host_cpu_percent: self.perf.host_cpu_percent(),
+                        guest_ram_mb: self.active_config().ram_mb,
+                        hart_shares,
+                        share_window_secs,
+                    })
+                    .map(Message::Performance)
+            }
         }
     }
 
@@ -3444,6 +3611,20 @@ impl App {
                     .class(theme::text_color(theme::AMBER))
                     .into(),
             );
+        }
+        // Engine toggle (stage 6): config engine, switched
+        // live on a loaded system guest. Disabled while the
+        // GDB stub owns execution, like the run controls;
+        // armed breakpoints keep exact stepping regardless
+        // and Performance states the effective engine.
+        items.push(widget::text("Engine:").size(13).into());
+        for engine in [Engine::Jit, Engine::Interpreter] {
+            let mut button = widget::button::text(engine.label())
+                .class(theme::tab_class(self.active_config().engine == engine));
+            if !gdb_active && !checkpoint_pending {
+                button = button.on_press(Message::EngineSelected(engine));
+            }
+            items.push(button.into());
         }
         items.extend([
             widget::text("Speed (instr/s):").size(13).into(),
@@ -3607,6 +3788,7 @@ mod tests {
             debug: DebugPane::new(),
             hardware: HardwarePane::new(),
             snapshots,
+            performance: PerformancePane::new(),
             checkpoint_store,
             checkpoint_current,
             checkpoint_dirty: false,
@@ -3619,7 +3801,8 @@ mod tests {
             pending_run_until: None,
             pending_debug_step: None,
             gdb_detach,
-            mips: MipsTracker::new(),
+            perf: PerfTracker::new(Instant::now()),
+            run_until_armed: false,
             // Tests start all-docked; the startup Display
             // detach is exercised explicitly where it matters.
             homes: PaneHomes::new(),
@@ -3660,23 +3843,130 @@ mod tests {
     }
 
     #[test]
-    fn mips_tracker_reports_rate_only_while_running() {
-        let mut mips = MipsTracker::new();
-        assert_eq!(mips.label(false), "— MIPS");
-        mips.on_status(1_000_000, true);
-        assert_eq!(mips.label(true), "— MIPS"); // one sample: no rate yet
-        std::thread::sleep(Duration::from_millis(20));
-        mips.on_status(2_000_000, true);
-        let label = mips.label(true);
-        assert!(
-            label.ends_with("MIPS") && !label.starts_with('—'),
-            "{label}"
+    fn effective_engine_truth_table() {
+        use Engine::{Interpreter, Jit};
+        // Nothing loaded: config, applies at load.
+        assert_eq!(
+            effective_engine(Jit, None, false, false),
+            (Jit, Some(EngineNote::AppliesAtLoad))
         );
-        // Paused: the rate is not shown as if it were live.
-        assert_eq!(mips.label(false), "— MIPS");
-        // A counter going backwards (reload) resets the tracker.
-        mips.on_status(5, true);
-        assert_eq!(mips.label(true), "— MIPS");
+        assert_eq!(
+            effective_engine(Interpreter, None, true, true),
+            (Interpreter, Some(EngineNote::AppliesAtLoad))
+        );
+        // User mode always interprets.
+        assert_eq!(
+            effective_engine(Jit, Some(EmuMode::User), false, false),
+            (Interpreter, Some(EngineNote::UserMode))
+        );
+        // System guest, nothing forcing: config executes.
+        assert_eq!(
+            effective_engine(Jit, Some(EmuMode::Kernel), false, false),
+            (Jit, None)
+        );
+        assert_eq!(
+            effective_engine(Interpreter, Some(EmuMode::System), false, false),
+            (Interpreter, None)
+        );
+        // Armed debug stops force the interpreter.
+        assert_eq!(
+            effective_engine(Jit, Some(EmuMode::Kernel), true, false),
+            (Interpreter, Some(EngineNote::DebugArmed))
+        );
+        // GDB session forces it too, and wins the note.
+        assert_eq!(
+            effective_engine(Jit, Some(EmuMode::Kernel), true, true),
+            (Interpreter, Some(EngineNote::GdbSession))
+        );
+        // Notes name the config they differ from.
+        assert!(EngineNote::DebugArmed.describe(Jit).contains("JIT"));
+        assert_eq!(EngineNote::AppliesAtLoad.describe(Jit), "applies at load");
+    }
+
+    #[test]
+    fn engine_toggle_live_on_loaded_guest_and_honest_notes() {
+        let mut app = test_app();
+        // Powered off: config changes, applies at load.
+        let _ = app.update(Message::EngineSelected(Engine::Jit));
+        assert_eq!(app.active_config().engine, Engine::Jit);
+        assert!(
+            app.note.contains("applies when the machine loads"),
+            "{}",
+            app.note
+        );
+        // Persisted.
+        let loaded = machine::load_machines(&app.config_path);
+        assert_eq!(loaded.machines[0].config.engine, Engine::Jit);
+        // Same engine again: no-op, note untouched.
+        let note = app.note.clone();
+        let _ = app.update(Message::EngineSelected(Engine::Jit));
+        assert_eq!(app.note, note);
+
+        // Load demo hello (system mode, JIT from config).
+        app.load_demo_hello();
+        wait_for(&mut app, |a| a.loaded_mode == Some(EmuMode::System));
+        wait_for(&mut app, |a| a.status.loaded && a.status.jit);
+        let (config, effective, note) = app.engine_state();
+        assert_eq!((config, effective, note), (Engine::Jit, Engine::Jit, None));
+
+        // Toggle to Interpreter live: note says live, thread
+        // flag follows.
+        let _ = app.update(Message::EngineSelected(Engine::Interpreter));
+        assert!(
+            app.note.contains("switched to Interpreter live"),
+            "{}",
+            app.note
+        );
+        wait_for(&mut app, |a| a.status.loaded && !a.status.jit);
+
+        // Armed run-until forces exact stepping: toggling to
+        // JIT must not claim JIT is executing.
+        app.run_until_armed = true;
+        let _ = app.update(Message::EngineSelected(Engine::Jit));
+        assert!(
+            app.note.contains("breakpoints armed keep exact stepping"),
+            "{}",
+            app.note
+        );
+        let (_, effective, note) = app.engine_state();
+        assert_eq!(effective, Engine::Interpreter);
+        assert_eq!(note, Some(EngineNote::DebugArmed));
+        app.run_until_armed = false;
+        app.stop();
+    }
+
+    #[test]
+    fn perf_fed_from_status_and_reset_on_switch() {
+        let mut app = test_app();
+        app.machines.push(Machine::new(MachineConfig::new(
+            "second".to_string(),
+            LoadKind::System,
+        )));
+        let mut effects = DrainEffects::default();
+        app.apply_event(
+            Event::Loaded {
+                mode: EmuMode::Kernel,
+                entry: 0x8020_0000,
+            },
+            &mut effects,
+        );
+        let mut st = status(true, true);
+        st.hart_instret = vec![1_000_000, 3_000_000];
+        st.harts = 2;
+        app.apply_event(Event::Status(Box::new(st.clone())), &mut effects);
+        // Base is the first status total: retired since load 0.
+        assert_eq!(app.perf.retired_since_load(), Some(0));
+        st.hart_instret = vec![2_000_000, 6_000_000];
+        app.apply_event(Event::Status(Box::new(st)), &mut effects);
+        assert_eq!(app.perf.retired_since_load(), Some(4_000_000));
+
+        // Stop + switch: samples never blend two machines.
+        app.stop();
+        assert_eq!(app.perf.retired_since_load(), None);
+        app.select_machine(1);
+        assert_eq!(app.active, 1);
+        assert_eq!(app.perf.retired_since_load(), None);
+        assert!(app.perf.chart().is_empty());
     }
 
     #[test]
@@ -3809,7 +4099,8 @@ mod tests {
             running,
             pc: 0x8000_0000,
             privilege: "Supervisor".to_string(),
-            instret: 0,
+            hart_instret: if loaded { vec![0] } else { Vec::new() },
+            jit: false,
             hart: 0,
             harts: 1,
             satp: 0,

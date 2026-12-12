@@ -14,7 +14,7 @@
 //! stage 2) and [`MAIN_TABS`] (never detach). Later stages add
 //! entries, not surgery — Console prepends to the title strip
 //! in stage 7 when virtio-console exists; Snapshots and
-//! Performance append to the main strip in stages 5 and 6.
+//! Performance appended to the main strip in stages 5 and 6.
 //!
 //! Stage 2 adds [`PaneHomes`], the pure detach/dock state
 //! model: every title-bar pane has exactly one home at a time
@@ -27,6 +27,7 @@ pub mod debug;
 pub mod display;
 pub mod hardware;
 pub mod log;
+pub mod performance;
 pub mod serial;
 pub mod snapshots;
 
@@ -40,6 +41,7 @@ pub enum PaneId {
     Debug,
     Hardware,
     Snapshots,
+    Performance,
 }
 
 impl PaneId {
@@ -52,12 +54,13 @@ impl PaneId {
             PaneId::Debug => "Debug",
             PaneId::Hardware => "Hardware",
             PaneId::Snapshots => "Snapshots",
+            PaneId::Performance => "Performance",
         }
     }
 
     /// Title-bar panes detach into their own windows;
-    /// main-strip panes (Hardware and Snapshots; Performance
-    /// joins in stage 6) never do.
+    /// main-strip panes (Hardware, Snapshots, Performance)
+    /// never do.
     pub fn detachable(self) -> bool {
         TITLE_TABS.iter().any(|tab| tab.id == self)
     }
@@ -83,14 +86,16 @@ pub const TITLE_TABS: &[TabDef] = &[
     TabDef { id: PaneId::Debug },
 ];
 
-/// Main-area strip (never detaches). Performance appends
-/// here in stage 6.
+/// Main-area strip (never detaches).
 pub const MAIN_TABS: &[TabDef] = &[
     TabDef {
         id: PaneId::Hardware,
     },
     TabDef {
         id: PaneId::Snapshots,
+    },
+    TabDef {
+        id: PaneId::Performance,
     },
 ];
 
@@ -230,6 +235,7 @@ mod tests {
             PaneId::Debug,
             PaneId::Hardware,
             PaneId::Snapshots,
+            PaneId::Performance,
         ] {
             assert!(seen.contains(&id), "{id:?} must have a tab");
             assert!(!id.label().is_empty());
@@ -269,10 +275,13 @@ mod tests {
         let mut homes = PaneHomes::new();
         assert!(!PaneId::Hardware.detachable());
         assert!(!PaneId::Snapshots.detachable());
+        assert!(!PaneId::Performance.detachable());
         assert!(!homes.detach(PaneId::Hardware));
         assert!(!homes.detach(PaneId::Snapshots));
+        assert!(!homes.detach(PaneId::Performance));
         assert!(!homes.is_detached(PaneId::Hardware));
         assert!(!homes.is_detached(PaneId::Snapshots));
+        assert!(!homes.is_detached(PaneId::Performance));
         assert!(homes.detached_panes().is_empty());
     }
 
@@ -310,13 +319,16 @@ mod tests {
     #[test]
     fn strip_membership_matches_the_plan() {
         // Title strip: the four detachable panes. No Console
-        // (stage 7) or Performance (stage 6) yet.
+        // yet (stage 7).
         let title: Vec<PaneId> = TITLE_TABS.iter().map(|t| t.id).collect();
         assert_eq!(
             title,
             vec![PaneId::Display, PaneId::Serial, PaneId::Log, PaneId::Debug]
         );
         let main: Vec<PaneId> = MAIN_TABS.iter().map(|t| t.id).collect();
-        assert_eq!(main, vec![PaneId::Hardware, PaneId::Snapshots]);
+        assert_eq!(
+            main,
+            vec![PaneId::Hardware, PaneId::Snapshots, PaneId::Performance]
+        );
     }
 }

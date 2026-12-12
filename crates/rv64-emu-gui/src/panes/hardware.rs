@@ -646,7 +646,7 @@ impl HardwarePane {
                 .align_y(cosmic::iced::Alignment::Center)
                 .into(),
             ),
-            Self::hint("Hart count and engine apply when the machine loads."),
+            Self::hint("Hart count applies when the machine loads. Engine switches live (toolbar toggle too); armed breakpoints keep exact stepping."),
         ];
         if ctx.status.loaded {
             let s = ctx.status;

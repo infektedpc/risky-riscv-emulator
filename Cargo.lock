@@ -4433,6 +4433,7 @@ dependencies = [
 name = "rv64-emu-gui"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "libcosmic",
  "rv-core",
  "rv-devices",

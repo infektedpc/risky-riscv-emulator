@@ -6,6 +6,7 @@ mod emu_thread;
 mod host_ram;
 mod machine;
 mod panes;
+mod perf;
 mod theme;
 
 fn main() -> cosmic::iced::Result {

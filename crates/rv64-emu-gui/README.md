@@ -6,7 +6,7 @@ Part of the `risky-riscv-emulator` monorepo workspace.
 
 ## Status
 
-Stages 1–5 of the Risky GUI rebuild (spec: `risky-gui-mockup.html`
+Stages 1–6 of the Risky GUI rebuild (spec: `risky-gui-mockup.html`
 in the emulator goal folder; Joel's order 2026-12-11: "build it
 start stage one do it in order that does much less rewriting as
 possible"). The window is a machine manager:
@@ -27,14 +27,18 @@ possible"). The window is a machine manager:
   compositor owns window moves; no global pointer or window
   positions reach the app), so docking is button/double-click/
   close.
-- **Main area:** Hardware (device tree, stage 3) and Snapshots
-  (named checkpoints in a branching tree, stage 5).
-  (Performance appends in stage 6.) Neither detaches.
+- **Main area:** Hardware (device tree, stage 3), Snapshots
+  (named checkpoints in a branching tree, stage 5), and
+  Performance (measured throughput chart, per-hart shares,
+  host CPU, stage 6). None of them detach.
 - **Toolbar:** one Run/Pause toggle whose label and color follow
-  state, Step, Reset, Stop, Speed + Budget + Apply.
-- **Status bar:** state, real MIPS from instret deltas, hart /
-  privilege / paging / satp, device indicators (UART GPU NET BLK
-  KBD SND) showing real attached state, and the note line.
+  state, Step, Reset, Stop, the Engine toggle (JIT /
+  Interpreter), Speed + Budget + Apply.
+- **Status bar:** state, real MIPS from instret deltas (total
+  across harts; the same tracker feeds Performance, so the
+  two always agree), hart / privilege / paging / satp, device
+  indicators (UART GPU NET BLK KBD SND) showing real attached
+  state, and the note line.
 
 Machine configs persist as JSON under the XDG config dir
 (`$XDG_CONFIG_HOME/rv64-emu-gui/machines.json`, fallback
@@ -43,8 +47,8 @@ The schema is complete now — name, load kind (user ELF / bare-metal
 ELF / Linux kernel), ELF path, kernel path, initrd path, disk path,
 bootargs, RAM MiB, hart count, engine (interpreter/JIT), net
 backend + MAC, sound backend — and **every field is honored at
-load**. Later stages (performance, console + power states) slot in
-without migrating the file or rewriting the panes: panes are
+load**. Stage 7 (console + power states) slots in without
+migrating the file or rewriting the panes: panes are
 self-contained modules with their own state and message types.
 
 ## Use
@@ -58,7 +62,8 @@ self-contained modules with their own state and message types.
   slider (steps capped by host RAM with a reserve), hart count,
   engine, net backend + MAC, sound backend. Settings apply at next
   load — except picking a disk or releasing the RAM slider reloads
-  a loaded system-mode guest immediately, as before the rebuild.
+  a loaded system-mode guest immediately, as before the rebuild,
+  and the engine switches live (below).
   Picking a file fills the field and loads staged halted; **Run**
   starts it. **Load demo hello** (Hardware, Machine section) loads
   the embedded bare-metal hello into the active machine's slot.
@@ -72,6 +77,28 @@ self-contained modules with their own state and message types.
 - **Speed** is the approximate instructions-per-second target
   (0 = unpaced); **Budget** auto-pauses after that many retired
   instructions. Both fields do nothing until **Apply**.
+- **Engine** (JIT / Interpreter, toolbar toggle or Hardware →
+  Harts) persists to the machine config and switches live on a
+  loaded system-mode guest, guest state carried over; with
+  nothing loaded it applies at load, and user mode always
+  interprets. Armed breakpoints/watchpoints/run-until or a GDB
+  session force exact stepping (interpreter) regardless — the
+  Performance tab shows the effective engine and why it differs
+  from the config. There is no "JIT + diff vs QEMU" option: no
+  live differential-test harness exists yet, and the
+  Performance differential card says so instead of inventing a
+  sync state.
+- **Performance** shows measured numbers only: throughput MIPS
+  (total all-hart retired deltas over wall time, the same value
+  as the status bar), a last-minute chart of one bar per
+  completed second (paused seconds read 0), instructions
+  retired since load (a checkpoint restore counts from the
+  restore), host CPU as this process's percent of one core
+  from `/proc/self/stat` (parallel harts can exceed 100%) next
+  to guest RAM, and per-hart bars labeled as each hart's share
+  of instructions retired over the trailing 5 seconds.
+  Samples reset on load, Stop, restore, and machine switch —
+  two machines' throughput never blends into one chart.
 - **Serial / UART** is the guest UART terminal; input goes to the
   guest in system mode. In user mode guest stdin is not wired (the
   syscall bridge reads host stdin directly) — input is dropped
@@ -142,9 +169,13 @@ verification.
   per-machine `index.json` + `.snap` files, reconciliation with
   the directory (missing/imported/corrupt handling), stage-4
   legacy migration.
+- `src/perf.rs` — the performance sampler (MIPS EMA, last-minute
+  chart ring, retired-since-load, per-hart shares, host CPU
+  from `/proc/self/stat`) feeding both the status bar and the
+  Performance pane.
 - `src/panes/` — self-contained panes (Display, Serial, Log,
-  Debug, Hardware, Snapshots) with their own state/message
-  types; detach/
+  Debug, Hardware, Snapshots, Performance) with their own
+  state/message types; detach/
   dock moves only which window renders a pane. Tab strips and
   the `PaneHomes` detach/dock state model are data in
   `src/panes/mod.rs`.
@@ -161,5 +192,7 @@ verification.
   not need the binary present to build.
 
 GUI-only dependencies: `serde` + `serde_json` for machine config
-and checkpoint index persistence (already in the workspace lockfile via libcosmic). The
-core crates stay zero-dependency.
+and checkpoint index persistence, and `libc` for
+`sysconf(_SC_CLK_TCK)` host-CPU accounting (all already in the
+workspace lockfile via libcosmic). The core crates stay
+zero-dependency.
