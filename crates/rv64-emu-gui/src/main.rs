@@ -8,6 +8,7 @@ mod machine;
 mod panes;
 mod perf;
 mod theme;
+mod wizard;
 
 fn main() -> cosmic::iced::Result {
     cosmic::app::run::<app::App>(

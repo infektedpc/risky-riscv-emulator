@@ -17,6 +17,77 @@ push manifest; it is regenerable from
 `riscv-emulator-android/sample/hello/hello.elf`. `target/` is never
 pushed.
 
+## New Machine wizard — stepped create flow (2026-12-12)
+
+Joel's spec, verbatim: "in the create machine dialogs after
+name machine should then ask and use a file picker for the
+kernel then next the storage and a file picker or to create
+a disk image then next there should be options to select
+harts and ram then save". Queued after stage 6, before
+stage 7. Base: stage 6 pushed at `eb52da78` (remote
+re-verified before starting; local tree matched plus the
+local-only haystack test, untouched). GUI-crate only; no
+config schema change.
+
+`+ New machine` is now a four-step wizard in exactly that
+order — Name, Kernel, Storage, Harts and RAM — with a step
+indicator, Back (preserves everything entered), Continue,
+Cancel, and Save on the last step. Steps 2–4 are skippable:
+Continue with nothing picked creates the machine bare, and
+everything remains editable in Hardware. The wizard is
+kernel-centric as specified: the new machine defaults to
+the Linux kernel kind, and no kind selector was added to
+the flow — user/bare-metal kinds stay reachable in
+Hardware → Boot after creation, as before. Duplicate and
+empty names are refused on step 1 (and re-checked at Save)
+with the wizard staying open.
+
+- Kernel step: path field + the existing xdg-portal Browse
+  picker, with file facts (size, or amber not-found). A
+  wizard pick fills the draft only — separate messages from
+  the Hardware pickers, so it never loads into the active
+  machine, and a pick arriving after the wizard closed is
+  ignored.
+- Storage step: No disk / Existing image (field + Browse,
+  disk facts) / Create new image. Create takes a file name
+  (defaulted from the machine name, sanitized) and a size
+  (64 MiB – 8 GiB, default 512 MiB) and makes a real raw
+  image in `<config dir>/disks/`: parent created,
+  `create_new` so an existing file is refused and never
+  overwritten, `set_len` sizing (sparse where the
+  filesystem supports it, reads as zeros), final size
+  verified, partial file removed on failure. The created
+  image is tracked: cancel deletes it, choosing different
+  storage deletes it at Save, creating again replaces it —
+  it survives only as the saved machine's disk, and the
+  step says so in the UI. Never silently orphaned.
+- Harts + RAM step: hart spin button (1–16) and the RAM
+  slider with the host-RAM reserve rule and
+  preserved-for-host readout (same `host_ram` logic as
+  Hardware → Memory; the draft follows the thumb directly
+  since no guest sits behind the wizard), plus a summary
+  line of all choices so Save is informed.
+- Save creates the machine with exactly the chosen
+  settings, persists it, and selects it — unless a guest
+  is loaded, in which case it is created but not switched
+  to (stage-1 rule, note says so). A checkpoint in flight
+  keeps the wizard open with the refusal visible.
+
+State machine + disk creation live in the new
+`src/wizard.rs`, headless-tested; rendering/routing in
+`app.rs` reusing the Browse task, `host_ram`, and the
+Hardware disk-facts helper. One test replaced:
+`new_machine_dialog_validates_name` tested the old
+one-screen dialog and became the wizard flow tests;
+`create_machine` now takes a complete `MachineConfig`
+(test call sites updated mechanically).
+
+**Verification:** `cargo test --workspace` — see the gate
+counts in the round report (baseline 636 at `eb52da78`).
+Clippy 0 errors, pre-existing warnings only; rustfmt clean
+on touched files. No visual proof claimed — sandbox has no
+display; Joel's on-box run is the verdict.
+
 ## Risky GUI rebuild stage 6 — Performance tab + engine toggle (2026-12-12)
 
 Stage 6 of Joel's staged order: the mockup's Performance

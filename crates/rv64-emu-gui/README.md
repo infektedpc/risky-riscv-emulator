@@ -53,10 +53,15 @@ self-contained modules with their own state and message types.
 
 ## Use
 
-- **+ New machine** creates a machine (name + load kind); set it up
-  in **Hardware**, then **Run**. Rename/Delete live in the Hardware
-  Machine section. The last machine cannot be deleted, and a loaded
-  machine must be Stopped before delete or switch.
+- **+ New machine** opens a stepped wizard (name → kernel file
+  picker → storage: existing image or create a new one → harts +
+  RAM → Save). Steps after the name skip cleanly; everything stays
+  editable in **Hardware**, then **Run**. A disk image created in
+  the wizard lands in `<config dir>/disks/` and is deleted again
+  if you cancel or choose different storage. Rename/Delete live in
+  the Hardware Machine section. The last machine cannot be
+  deleted, and a loaded machine must be Stopped before delete or
+  switch.
 - **Hardware** edits the active machine: paths with **Browse...**
   pickers (native KDE dialog on Plasma/Wayland), bootargs, RAM
   slider (steps capped by host RAM with a reserve), hart count,

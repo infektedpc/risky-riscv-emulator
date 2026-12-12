@@ -85,6 +85,13 @@
 //! compositor); verification there is build / test / clippy /
 //! fmt plus the headless tests. Joel's on-box run is the
 //! verdict on everything visual.
+//!
+//! New Machine wizard (Joel's spec, 2026-12-12): `+ New
+//! machine` is a stepped flow — name, kernel file picker,
+//! storage (existing image or create a new one), harts + RAM,
+//! then Save ([`crate::wizard`]). Steps 2–4 skip cleanly; a
+//! disk image created in the storage step is deleted again
+//! on cancel or if different storage wins, never orphaned.
 
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
@@ -113,6 +120,7 @@ use crate::panes::{
 };
 use crate::perf::PerfTracker;
 use crate::theme;
+use crate::wizard::{StorageMode, Wizard, WizardStep};
 
 /// Messages the UI handles.
 #[derive(Debug, Clone)]
@@ -142,18 +150,39 @@ pub enum Message {
     /// Select a machine in the rail (refused while a guest is
     /// loaded — see `select_machine`).
     SelectMachine(usize),
-    /// Open the new-machine dialog.
+    /// Open the new-machine wizard (name → kernel → storage
+    /// → harts + RAM → Save; see `crate::wizard`).
     NewMachine,
     /// Switch the visible pane (either tab strip).
     SelectView(PaneId),
-    // Dialogs (new machine / rename / delete confirm).
+    // Dialogs (rename / delete confirm; the wizard has its
+    // own messages below).
     DialogNameChanged(String),
-    DialogKindSelected(LoadKind),
     DialogConfirm,
     DialogCancel,
     /// Delete-machine dialog: also delete its checkpoints?
     /// Default off — checkpoints are kept on disk.
     DialogDeleteCheckpoints(bool),
+    // New Machine wizard. Picked messages are separate from
+    // the Hardware Browse ones: a wizard pick fills the
+    // draft only and never loads into the active machine.
+    WizardBack,
+    WizardNext,
+    WizardSave,
+    WizardKernelPathChanged(String),
+    WizardBrowseKernel,
+    WizardKernelPicked(Option<String>),
+    WizardKernelDialogFailed(String),
+    WizardStorageMode(StorageMode),
+    WizardDiskPathChanged(String),
+    WizardBrowseDisk,
+    WizardDiskPicked(Option<String>),
+    WizardDiskDialogFailed(String),
+    WizardDiskNameChanged(String),
+    WizardDiskSizeSelected(usize),
+    WizardCreateDisk,
+    WizardHartsChanged(u32),
+    WizardRamSliderChanged(u32),
     // Pane messages.
     Display(crate::panes::display::Message),
     Serial(crate::panes::serial::Message),
@@ -213,11 +242,9 @@ struct TabDrag {
 /// Which dialog is open, if any.
 #[derive(Debug, Clone)]
 enum DialogState {
-    NewMachine {
-        name: String,
-        kind: LoadKind,
-        error: Option<String>,
-    },
+    /// The stepped New Machine wizard (name → kernel →
+    /// storage → harts + RAM → Save).
+    NewMachine(Wizard),
     Rename {
         name: String,
         error: Option<String>,
@@ -1895,16 +1922,19 @@ impl App {
         ));
     }
 
-    /// Create a machine from the dialog. It becomes active when
-    /// switching is allowed; while a guest is loaded it is
-    /// created but not selected (same rule as the rail).
-    fn create_machine(&mut self, name: String, kind: LoadKind) {
+    /// Create a machine from a complete config (the wizard's
+    /// Save). It becomes active when switching is allowed;
+    /// while a guest is loaded it is created but not selected
+    /// (same rule as the rail).
+    fn create_machine(&mut self, config: MachineConfig) {
         if self.refuse_if_checkpoint_pending("create a machine") {
             return;
         }
-        let name = name.trim().to_string();
-        self.machines
-            .push(Machine::new(MachineConfig::new(name.clone(), kind)));
+        let name = config.name.clone();
+        let kind = config.kind;
+        let has_program =
+            !config.kernel_path.trim().is_empty() || !config.elf_path.trim().is_empty();
+        self.machines.push(Machine::new(config));
         let index = self.machines.len() - 1;
         if self.active_state().is_loaded() {
             self.persist();
@@ -1918,10 +1948,79 @@ impl App {
             self.hardware.reset_transient();
             self.open_checkpoint_store();
             self.view = PaneId::Hardware;
-            self.note_info(format!("Created {name} — set it up in Hardware, then Run."));
+            self.note_info(if has_program {
+                format!("Created {name} — Run boots it fresh.")
+            } else {
+                format!("Created {name} — set it up in Hardware, then Run.")
+            });
         }
         self.log
             .info(format!("machine created: {name} ({})", kind.label()));
+    }
+
+    /// Save the wizard: validate the name once more (it was
+    /// checked leaving step 1, but the list could only have
+    /// changed via this dialog), delete a wizard-created disk
+    /// image that different storage superseded, then create
+    /// the machine with exactly the chosen settings. A
+    /// checkpoint in flight keeps the wizard open with the
+    /// refusal visible instead of losing the draft.
+    fn wizard_save(&mut self) {
+        let Some(DialogState::NewMachine(wizard)) = self.dialog.clone() else {
+            return;
+        };
+        if let Some(pending) = &self.pending_checkpoint {
+            if let Some(DialogState::NewMachine(w)) = &mut self.dialog {
+                w.error = Some(format!(
+                    "Cannot create a machine while {}.",
+                    pending.label()
+                ));
+            }
+            return;
+        }
+        if let Err(e) = machine::validate_name(&self.machines, &wizard.name, None) {
+            if let Some(DialogState::NewMachine(w)) = &mut self.dialog {
+                w.step = WizardStep::Name;
+                w.error = Some(e);
+            }
+            return;
+        }
+        if let Some(path) = wizard.disk_to_delete(true) {
+            match std::fs::remove_file(&path) {
+                Ok(()) => self.log.info(format!(
+                    "deleted wizard-created disk image {} — different storage was chosen",
+                    path.display()
+                )),
+                Err(e) => self.log.warn(format!(
+                    "cannot delete wizard-created disk image {}: {e}",
+                    path.display()
+                )),
+            }
+        }
+        self.dialog = None;
+        self.create_machine(wizard.config());
+    }
+
+    /// Cancel the wizard: creates nothing, and a disk image
+    /// created in the storage step is deleted again (the
+    /// storage step states this) so cancel leaves no files
+    /// behind.
+    fn wizard_cancel(&mut self) {
+        if let Some(DialogState::NewMachine(wizard)) = self.dialog.take() {
+            if let Some(path) = wizard.disk_to_delete(false) {
+                match std::fs::remove_file(&path) {
+                    Ok(()) => self.note_info(format!(
+                        "New machine cancelled; created disk image {} deleted.",
+                        path.display()
+                    )),
+                    Err(e) => self.note_warn(format!(
+                        "New machine cancelled, but the created disk image {} \
+                         could not be deleted: {e}",
+                        path.display()
+                    )),
+                }
+            }
+        }
     }
 
     fn rename_active(&mut self, name: String) {
@@ -2504,49 +2603,7 @@ impl Application for App {
     fn dialog(&self) -> Option<Element<'_, Self::Message>> {
         match &self.dialog {
             None => None,
-            Some(DialogState::NewMachine { name, kind, error }) => {
-                let mut controls: Vec<Element<'_, Message>> = vec![
-                    widget::text_input("machine name", name.as_str())
-                        .on_input(Message::DialogNameChanged)
-                        .on_submit(|_| Message::DialogConfirm)
-                        .into(),
-                    widget::row(
-                        [LoadKind::User, LoadKind::System, LoadKind::Kernel]
-                            .iter()
-                            .map(|&k| {
-                                widget::button::text(k.short_label())
-                                    .class(theme::tab_class(*kind == k))
-                                    .on_press(Message::DialogKindSelected(k))
-                                    .into()
-                            })
-                            .collect::<Vec<Element<'_, Message>>>(),
-                    )
-                    .spacing(6)
-                    .into(),
-                ];
-                if let Some(error) = error {
-                    controls.push(
-                        widget::text(error.clone())
-                            .class(theme::text_color(theme::RED))
-                            .into(),
-                    );
-                }
-                let mut dialog = widget::dialog()
-                    .title("New machine")
-                    .body("Name your machine and pick what it loads. Settings live in Hardware.")
-                    .primary_action(
-                        widget::button::text("Create machine")
-                            .class(cosmic::theme::Button::Suggested)
-                            .on_press(Message::DialogConfirm),
-                    )
-                    .secondary_action(
-                        widget::button::text("Cancel").on_press(Message::DialogCancel),
-                    );
-                for control in controls {
-                    dialog = dialog.control(control);
-                }
-                Some(dialog.into())
-            }
+            Some(DialogState::NewMachine(wizard)) => Some(self.wizard_dialog(wizard)),
             Some(DialogState::Rename { name, error }) => {
                 let mut dialog = widget::dialog()
                     .title("Rename machine")
@@ -2716,6 +2773,294 @@ fn tab_strip(tabs: &[panes::TabDef], active: PaneId) -> Element<'_, Message> {
 }
 
 impl App {
+    /// The New Machine wizard dialog: Joel's stepped flow —
+    /// name, kernel picker, storage (existing or create),
+    /// harts + RAM, Save. Step indicator and Back ride in
+    /// the controls; Continue/Save and Cancel are the dialog
+    /// actions. Steps 2–4 skip cleanly (Continue with
+    /// nothing picked); everything stays editable later in
+    /// Hardware.
+    fn wizard_dialog<'a>(&'a self, wizard: &'a Wizard) -> Element<'a, Message> {
+        use crate::panes::hardware::{disk_facts, DiskFacts};
+
+        fn hint<'a>(text: &str) -> Element<'a, Message> {
+            widget::text(text.to_string())
+                .size(12)
+                .class(theme::text_color(theme::APP_MUTED))
+                .into()
+        }
+        fn labeled<'a>(label: &'static str, field: Element<'a, Message>) -> Element<'a, Message> {
+            widget::row(vec![
+                widget::text(label)
+                    .size(13)
+                    .class(theme::text_color(theme::APP_MUTED))
+                    .width(Length::Fixed(110.0))
+                    .into(),
+                field,
+            ])
+            .spacing(8)
+            .align_y(cosmic::iced::Alignment::Center)
+            .into()
+        }
+        fn file_facts_line<'a>(path: &str, what: &str) -> Option<Element<'a, Message>> {
+            match disk_facts(path) {
+                DiskFacts::None => None,
+                DiskFacts::Missing => Some(
+                    widget::text(format!(
+                        "File not found — the load will fail until the {what} path is fixed."
+                    ))
+                    .size(12)
+                    .class(theme::text_color(theme::AMBER_TEXT))
+                    .into(),
+                ),
+                DiskFacts::Present { bytes, sectors } => {
+                    Some(hint(&format!("{bytes} bytes · {sectors} sectors (512 B)")))
+                }
+            }
+        }
+
+        let step = wizard.step;
+        let mut header: Vec<Element<'_, Message>> = vec![widget::text(format!(
+            "Step {} of {} — {}",
+            step.number(),
+            WizardStep::ALL.len(),
+            step.title()
+        ))
+        .size(13)
+        .class(theme::text_color(theme::MINT))
+        .into()];
+        if step.back().is_some() {
+            header.push(
+                widget::button::text("← Back")
+                    .on_press(Message::WizardBack)
+                    .into(),
+            );
+        }
+        let mut controls: Vec<Element<'_, Message>> = vec![widget::row(header)
+            .spacing(12)
+            .align_y(cosmic::iced::Alignment::Center)
+            .into()];
+
+        let body = match step {
+            WizardStep::Name => {
+                controls.push(
+                    widget::text_input("machine name", wizard.name.as_str())
+                        .on_input(Message::DialogNameChanged)
+                        .on_submit(|_| Message::WizardNext)
+                        .into(),
+                );
+                controls.push(hint(
+                    "The name appears in the machine list, window title, Hardware and logs.",
+                ));
+                "Name your machine."
+            }
+            WizardStep::Kernel => {
+                controls.push(labeled(
+                    "Kernel:",
+                    widget::row(vec![
+                        widget::text_input(
+                            "optional /path/to/vmlinux or Image",
+                            wizard.kernel_path.as_str(),
+                        )
+                        .on_input(Message::WizardKernelPathChanged)
+                        .width(Length::Fill)
+                        .into(),
+                        widget::button::text("Browse...")
+                            .on_press(Message::WizardBrowseKernel)
+                            .into(),
+                    ])
+                    .spacing(8)
+                    .into(),
+                ));
+                if let Some(line) = file_facts_line(&wizard.kernel_path, "kernel") {
+                    controls.push(line);
+                }
+                controls.push(hint(
+                    "Linux kernel (vmlinux or flat Image) — RustOS and RustV load this way \
+                     too. Skip to set it later in Hardware → Boot, where the load kind \
+                     (user / bare-metal ELF) can also change.",
+                ));
+                "Pick the kernel this machine boots."
+            }
+            WizardStep::Storage => {
+                controls.push(
+                    widget::row(
+                        StorageMode::ALL
+                            .iter()
+                            .map(|&mode| {
+                                widget::button::text(mode.label())
+                                    .class(theme::tab_class(wizard.storage_mode == mode))
+                                    .on_press(Message::WizardStorageMode(mode))
+                                    .into()
+                            })
+                            .collect::<Vec<Element<'_, Message>>>(),
+                    )
+                    .spacing(6)
+                    .into(),
+                );
+                match wizard.storage_mode {
+                    StorageMode::None => {
+                        controls.push(hint(
+                            "No disk — the virtio-blk slot stays empty and guest reads \
+                             fail. You can add one later in Hardware → Storage.",
+                        ));
+                    }
+                    StorageMode::Existing => {
+                        controls.push(labeled(
+                            "Disk image:",
+                            widget::row(vec![
+                                widget::text_input("/path/to/disk.img", wizard.disk_path.as_str())
+                                    .on_input(Message::WizardDiskPathChanged)
+                                    .width(Length::Fill)
+                                    .into(),
+                                widget::button::text("Browse...")
+                                    .on_press(Message::WizardBrowseDisk)
+                                    .into(),
+                            ])
+                            .spacing(8)
+                            .into(),
+                        ));
+                        if let Some(line) = file_facts_line(&wizard.disk_path, "disk") {
+                            controls.push(line);
+                        }
+                    }
+                    StorageMode::Create => {
+                        let size_index = crate::wizard::DISK_SIZE_STEPS_MB
+                            .iter()
+                            .position(|&mb| mb == wizard.disk_size_mb)
+                            .unwrap_or(3);
+                        controls.push(labeled(
+                            "New image:",
+                            widget::row(vec![
+                                widget::text_input("disk.img", wizard.disk_name.as_str())
+                                    .on_input(Message::WizardDiskNameChanged)
+                                    .width(Length::Fill)
+                                    .into(),
+                                widget::dropdown(
+                                    crate::wizard::DISK_SIZE_LABELS,
+                                    Some(size_index),
+                                    Message::WizardDiskSizeSelected,
+                                )
+                                .width(Length::Fixed(110.0))
+                                .into(),
+                                widget::button::text("Create")
+                                    .on_press(Message::WizardCreateDisk)
+                                    .into(),
+                            ])
+                            .spacing(8)
+                            .align_y(cosmic::iced::Alignment::Center)
+                            .into(),
+                        ));
+                        controls.push(hint(&format!(
+                            "Created in {} as a fresh raw image (all zeros). An existing \
+                             file is never overwritten.",
+                            self.config_dir().join("disks").display()
+                        )));
+                        match &wizard.created_disk {
+                            Some(created) => controls.push(
+                                widget::text(format!(
+                                    "Created {} ({}). It is deleted again if you cancel \
+                                     or choose different storage.",
+                                    created.path.display(),
+                                    crate::wizard::size_label(created.size_mb)
+                                ))
+                                .size(12)
+                                .class(theme::text_color(theme::MINT))
+                                .into(),
+                            ),
+                            None => controls.push(hint(
+                                "Nothing is created until you press Create; Continue \
+                                 without creating saves the machine with no disk.",
+                            )),
+                        }
+                    }
+                }
+                "Give the machine a disk, or skip."
+            }
+            WizardStep::HartsRam => {
+                controls.push(labeled(
+                    "Hart count:",
+                    widget::row(vec![
+                        widget::spin_button(
+                            wizard.harts.to_string(),
+                            wizard.harts,
+                            1,
+                            1,
+                            16,
+                            Message::WizardHartsChanged,
+                        )
+                        .into(),
+                        widget::text("1–16; secondary harts start via SBI HSM")
+                            .size(12)
+                            .class(theme::text_color(theme::APP_MUTED))
+                            .into(),
+                    ])
+                    .spacing(8)
+                    .align_y(cosmic::iced::Alignment::Center)
+                    .into(),
+                ));
+                let max_idx = self.ram_steps.len().saturating_sub(1) as u32;
+                let index =
+                    HardwarePane::ram_index_for(&self.ram_steps, wizard.ram_mb).min(max_idx);
+                controls.push(labeled(
+                    "Guest RAM:",
+                    widget::row(vec![
+                        widget::slider(0..=max_idx, index, Message::WizardRamSliderChanged)
+                            .step(1u32)
+                            .width(Length::Fixed(220.0))
+                            .into(),
+                        widget::text(host_ram::ram_label(wizard.ram_mb)).into(),
+                    ])
+                    .spacing(8)
+                    .align_y(cosmic::iced::Alignment::Center)
+                    .into(),
+                ));
+                match self.host_ram_mb {
+                    Some(total) => {
+                        let preserved = host_ram::preserved_for_host_mb(total, wizard.ram_mb);
+                        controls.push(hint(&format!(
+                            "Host total {} · preserved {} for the host (keeps at least \
+                             {} — max(2 GiB, 25%)) · max guest {}",
+                            host_ram::ram_label(total),
+                            host_ram::ram_label(preserved),
+                            host_ram::ram_label(host_ram::reserve_mb(total)),
+                            host_ram::ram_label(host_ram::max_guest_mb(total))
+                        )));
+                    }
+                    None => controls.push(hint("Host total unknown — slider capped at 4 GiB.")),
+                }
+                controls.push(hint(&wizard.summary()));
+                "How big is the machine? Save creates it with exactly these settings."
+            }
+        };
+
+        if let Some(error) = &wizard.error {
+            controls.push(
+                widget::text(error.clone())
+                    .class(theme::text_color(theme::RED))
+                    .into(),
+            );
+        }
+        let primary = if step.is_last() {
+            widget::button::text("Save")
+                .class(cosmic::theme::Button::Suggested)
+                .on_press(Message::WizardSave)
+        } else {
+            widget::button::text("Continue")
+                .class(cosmic::theme::Button::Suggested)
+                .on_press(Message::WizardNext)
+        };
+        let mut dialog = widget::dialog()
+            .title("New machine")
+            .body(body)
+            .primary_action(primary)
+            .secondary_action(widget::button::text("Cancel").on_press(Message::DialogCancel));
+        for control in controls {
+            dialog = dialog.control(control);
+        }
+        dialog.into()
+    }
+
     fn update_inner(&mut self, message: Message) -> Task<Message> {
         if self.pending_checkpoint.is_some()
             && matches!(
@@ -2805,11 +3150,7 @@ impl App {
                 Task::none()
             }
             Message::NewMachine => {
-                self.dialog = Some(DialogState::NewMachine {
-                    name: machine::suggested_name(&self.machines),
-                    kind: LoadKind::Kernel,
-                    error: None,
-                });
+                self.dialog = Some(DialogState::NewMachine(Wizard::new(&self.machines)));
                 Task::none()
             }
             Message::SelectView(pane) => {
@@ -2862,8 +3203,11 @@ impl App {
             Message::PaneWindowClosed(id) => self.pane_window_closed(id),
             Message::DialogNameChanged(name) => {
                 match &mut self.dialog {
-                    Some(DialogState::NewMachine { name: n, error, .. })
-                    | Some(DialogState::Rename { name: n, error }) => {
+                    Some(DialogState::NewMachine(wizard)) => {
+                        wizard.name = name;
+                        wizard.error = None;
+                    }
+                    Some(DialogState::Rename { name: n, error }) => {
                         *n = name;
                         *error = None;
                     }
@@ -2871,29 +3215,139 @@ impl App {
                 }
                 Task::none()
             }
-            Message::DialogKindSelected(kind) => {
-                if let Some(DialogState::NewMachine { kind: k, .. }) = &mut self.dialog {
-                    *k = kind;
+            Message::WizardBack => {
+                if let Some(DialogState::NewMachine(wizard)) = &mut self.dialog {
+                    wizard.back();
+                }
+                Task::none()
+            }
+            Message::WizardNext => {
+                if let Some(DialogState::NewMachine(wizard)) = &mut self.dialog {
+                    let _ = wizard.advance(&self.machines);
+                }
+                Task::none()
+            }
+            Message::WizardSave => {
+                self.wizard_save();
+                Task::none()
+            }
+            Message::WizardKernelPathChanged(v) => {
+                if let Some(DialogState::NewMachine(wizard)) = &mut self.dialog {
+                    wizard.kernel_path = v;
+                }
+                Task::none()
+            }
+            Message::WizardBrowseKernel => browse_task(
+                "Choose a Linux kernel",
+                "Kernel files",
+                &["*vmlinux*", "*.elf", "*.bin", "Image*"],
+                Message::WizardKernelPicked,
+                Message::WizardKernelDialogFailed,
+            ),
+            Message::WizardKernelPicked(picked) => {
+                // Draft only — never loads into the active
+                // machine; ignored if the wizard closed while
+                // the picker was open.
+                if let (Some(path), Some(DialogState::NewMachine(wizard))) =
+                    (picked, &mut self.dialog)
+                {
+                    wizard.kernel_path = path;
+                }
+                Task::none()
+            }
+            Message::WizardKernelDialogFailed(why) => {
+                if let Some(DialogState::NewMachine(wizard)) = &mut self.dialog {
+                    wizard.error = Some(format!("file dialog failed: {why}"));
+                }
+                Task::none()
+            }
+            Message::WizardStorageMode(mode) => {
+                if let Some(DialogState::NewMachine(wizard)) = &mut self.dialog {
+                    wizard.storage_mode = mode;
+                    wizard.error = None;
+                }
+                Task::none()
+            }
+            Message::WizardDiskPathChanged(v) => {
+                if let Some(DialogState::NewMachine(wizard)) = &mut self.dialog {
+                    wizard.disk_path = v;
+                }
+                Task::none()
+            }
+            Message::WizardBrowseDisk => browse_task(
+                "Choose a disk image",
+                "Disk images",
+                &["*.img", "*.raw", "*.bin"],
+                Message::WizardDiskPicked,
+                Message::WizardDiskDialogFailed,
+            ),
+            Message::WizardDiskPicked(picked) => {
+                if let (Some(path), Some(DialogState::NewMachine(wizard))) =
+                    (picked, &mut self.dialog)
+                {
+                    wizard.disk_path = path;
+                }
+                Task::none()
+            }
+            Message::WizardDiskDialogFailed(why) => {
+                if let Some(DialogState::NewMachine(wizard)) = &mut self.dialog {
+                    wizard.error = Some(format!("file dialog failed: {why}"));
+                }
+                Task::none()
+            }
+            Message::WizardDiskNameChanged(v) => {
+                if let Some(DialogState::NewMachine(wizard)) = &mut self.dialog {
+                    wizard.disk_name = v;
+                    wizard.disk_name_edited = true;
+                    wizard.error = None;
+                }
+                Task::none()
+            }
+            Message::WizardDiskSizeSelected(index) => {
+                if let Some(DialogState::NewMachine(wizard)) = &mut self.dialog {
+                    if let Some(&mb) = crate::wizard::DISK_SIZE_STEPS_MB.get(index) {
+                        wizard.disk_size_mb = mb;
+                    }
+                }
+                Task::none()
+            }
+            Message::WizardCreateDisk => {
+                let disks_dir = self.config_dir().join("disks");
+                if let Some(DialogState::NewMachine(wizard)) = &mut self.dialog {
+                    match wizard.create_disk(&disks_dir) {
+                        Ok(created) => self.log.info(format!(
+                            "created disk image {} ({}) for the new machine",
+                            created.path.display(),
+                            crate::wizard::size_label(created.size_mb)
+                        )),
+                        Err(e) => self.log.warn(format!("disk image not created: {e}")),
+                    }
+                }
+                Task::none()
+            }
+            Message::WizardHartsChanged(harts) => {
+                if let Some(DialogState::NewMachine(wizard)) = &mut self.dialog {
+                    wizard.harts = harts.clamp(1, 16);
+                }
+                Task::none()
+            }
+            Message::WizardRamSliderChanged(idx) => {
+                // No guest behind the wizard: the draft size
+                // follows the thumb directly (Hardware writes
+                // on release only because release reloads).
+                let max = self.ram_steps.len().saturating_sub(1) as u32;
+                if let Some(DialogState::NewMachine(wizard)) = &mut self.dialog {
+                    if let Some(&mb) = self.ram_steps.get(idx.min(max) as usize) {
+                        wizard.ram_mb = mb;
+                    }
                 }
                 Task::none()
             }
             Message::DialogConfirm => {
                 match self.dialog.clone() {
-                    Some(DialogState::NewMachine { name, kind, .. }) => {
-                        match machine::validate_name(&self.machines, &name, None) {
-                            Ok(()) => {
-                                self.dialog = None;
-                                self.create_machine(name, kind);
-                            }
-                            Err(e) => {
-                                if let Some(DialogState::NewMachine { error, .. }) =
-                                    &mut self.dialog
-                                {
-                                    *error = Some(e);
-                                }
-                            }
-                        }
-                    }
+                    // The wizard has its own Next/Save messages;
+                    // DialogConfirm never creates a machine.
+                    Some(DialogState::NewMachine(_)) => {}
                     Some(DialogState::Rename { name, .. }) => {
                         match machine::validate_name(&self.machines, &name, Some(self.active)) {
                             Ok(()) => {
@@ -2948,7 +3402,11 @@ impl App {
                 Task::none()
             }
             Message::DialogCancel => {
-                self.dialog = None;
+                if matches!(self.dialog, Some(DialogState::NewMachine(_))) {
+                    self.wizard_cancel();
+                } else {
+                    self.dialog = None;
+                }
                 Task::none()
             }
             Message::DialogDeleteCheckpoints(delete) => {
@@ -4015,12 +4473,12 @@ mod tests {
     fn create_machine_selection_follows_switch_rule() {
         let mut app = test_app();
         // Powered off: the new machine becomes active.
-        app.create_machine("alpha".to_string(), LoadKind::System);
+        app.create_machine(MachineConfig::new("alpha".to_string(), LoadKind::System));
         assert_eq!(app.machines.len(), 2);
         assert_eq!(app.active_config().name, "alpha");
         // Guest loaded: created, but not selected.
         app.set_active_state(MachineState::Running);
-        app.create_machine("beta".to_string(), LoadKind::Kernel);
+        app.create_machine(MachineConfig::new("beta".to_string(), LoadKind::Kernel));
         assert_eq!(app.machines.len(), 3);
         assert_eq!(app.active_config().name, "alpha");
         assert!(app.note.contains("Stop alpha"), "{}", app.note);
@@ -4031,7 +4489,7 @@ mod tests {
         let mut app = test_app();
         // The last machine cannot be deleted.
         assert!(app.delete_refusal().is_some());
-        app.create_machine("alpha".to_string(), LoadKind::System);
+        app.create_machine(MachineConfig::new("alpha".to_string(), LoadKind::System));
         // Loaded guest: refused until Stop.
         app.set_active_state(MachineState::Paused);
         assert!(app.delete_refusal().is_some());
@@ -4043,28 +4501,233 @@ mod tests {
         assert!(app.note.contains("Deleted machine alpha"), "{}", app.note);
     }
 
+    /// The wizard as Joel specified it: name → kernel picker
+    /// → storage picker → harts + RAM → Save, landing a
+    /// machine with exactly the chosen settings, persisted
+    /// and selected. (Replaces the old one-screen dialog
+    /// test; the dialog it tested no longer exists.)
     #[test]
-    fn new_machine_dialog_validates_name() {
+    fn wizard_full_flow_saves_exact_settings() {
         let mut app = test_app();
         let _ = app.update(Message::NewMachine);
-        assert!(app.dialog.is_some());
-        // Duplicate name: dialog stays open with an error.
-        let _ = app.update(Message::DialogNameChanged("machine-1".to_string()));
-        let _ = app.update(Message::DialogConfirm);
-        assert_eq!(app.machines.len(), 1);
         match &app.dialog {
-            Some(DialogState::NewMachine { error, .. }) => {
-                assert!(error.is_some(), "duplicate name must error");
+            Some(DialogState::NewMachine(w)) => {
+                assert_eq!(w.step, WizardStep::Name);
+                assert_eq!(w.name, "machine-2", "suggested name");
             }
-            _ => panic!("dialog should stay open"),
+            _ => panic!("wizard should be open"),
         }
-        // Valid name + kind: created and selected.
         let _ = app.update(Message::DialogNameChanged("linux-virt".to_string()));
-        let _ = app.update(Message::DialogKindSelected(LoadKind::Kernel));
-        let _ = app.update(Message::DialogConfirm);
+        let _ = app.update(Message::WizardNext);
+        // Kernel step: a pick fills the draft only — the
+        // active machine is untouched and nothing loads.
+        let _ = app.update(Message::WizardKernelPicked(Some("/path/Image".to_string())));
+        assert_eq!(app.active_config().kernel_path, "");
+        assert!(app.loaded_mode.is_none());
+        let _ = app.update(Message::WizardNext);
+        // Storage step: existing image via the picker.
+        let _ = app.update(Message::WizardStorageMode(StorageMode::Existing));
+        let _ = app.update(Message::WizardDiskPicked(Some(
+            "/path/rootfs.img".to_string(),
+        )));
+        let _ = app.update(Message::WizardNext);
+        // Harts + RAM step.
+        let _ = app.update(Message::WizardHartsChanged(4));
+        let _ = app.update(Message::WizardRamSliderChanged(2)); // 512 MiB step
+        match &app.dialog {
+            Some(DialogState::NewMachine(w)) => {
+                assert_eq!(w.step, WizardStep::HartsRam);
+                assert!(w.summary().contains("linux-virt"), "{}", w.summary());
+            }
+            _ => panic!("wizard should be on the last step"),
+        }
+        let _ = app.update(Message::WizardSave);
         assert!(app.dialog.is_none());
         assert_eq!(app.machines.len(), 2);
-        assert_eq!(app.active_config().name, "linux-virt");
+        let cfg = app.active_config().clone();
+        assert_eq!(cfg.name, "linux-virt", "created and selected");
+        assert_eq!(cfg.kind, LoadKind::Kernel);
+        assert_eq!(cfg.kernel_path, "/path/Image");
+        assert_eq!(cfg.disk_path, "/path/rootfs.img");
+        assert_eq!(cfg.harts, 4);
+        assert_eq!(cfg.ram_mb, 512);
+        // Persisted exactly.
+        let loaded = machine::load_machines(&app.config_path);
+        assert_eq!(loaded.machines.len(), 2);
+        assert_eq!(loaded.machines[1].config, cfg);
+        assert!(app.note.contains("Run boots it fresh"), "{}", app.note);
+    }
+
+    #[test]
+    fn wizard_name_validation_and_skip_flow() {
+        let mut app = test_app();
+        let _ = app.update(Message::NewMachine);
+        // Duplicate name: Continue refuses, wizard stays on
+        // step 1 with a visible error, nothing created.
+        let _ = app.update(Message::DialogNameChanged("machine-1".to_string()));
+        let _ = app.update(Message::WizardNext);
+        assert_eq!(app.machines.len(), 1);
+        match &app.dialog {
+            Some(DialogState::NewMachine(w)) => {
+                assert_eq!(w.step, WizardStep::Name);
+                assert!(w.error.is_some(), "duplicate name must error");
+            }
+            _ => panic!("wizard should stay open"),
+        }
+        // Empty name: refused too.
+        let _ = app.update(Message::DialogNameChanged("   ".to_string()));
+        let _ = app.update(Message::WizardNext);
+        match &app.dialog {
+            Some(DialogState::NewMachine(w)) => {
+                assert_eq!(w.step, WizardStep::Name);
+                assert!(w.error.is_some(), "empty name must error");
+            }
+            _ => panic!("wizard should stay open"),
+        }
+        // Valid name, then skip kernel/storage/harts+RAM:
+        // a bare kernel machine with defaults.
+        let _ = app.update(Message::DialogNameChanged("bare".to_string()));
+        for _ in 0..3 {
+            let _ = app.update(Message::WizardNext);
+        }
+        let _ = app.update(Message::WizardSave);
+        assert!(app.dialog.is_none());
+        let cfg = app.active_config();
+        assert_eq!(cfg.name, "bare");
+        assert_eq!(cfg.kind, LoadKind::Kernel);
+        assert_eq!(cfg.kernel_path, "");
+        assert_eq!(cfg.disk_path, "");
+        assert_eq!(cfg.harts, 1);
+        assert_eq!(cfg.ram_mb, 128);
+        assert!(app.note.contains("set it up in Hardware"), "{}", app.note);
+    }
+
+    #[test]
+    fn wizard_back_preserves_entries() {
+        let mut app = test_app();
+        let _ = app.update(Message::NewMachine);
+        let _ = app.update(Message::DialogNameChanged("linux-virt".to_string()));
+        let _ = app.update(Message::WizardNext);
+        let _ = app.update(Message::WizardKernelPicked(Some("/path/Image".to_string())));
+        let _ = app.update(Message::WizardNext);
+        let _ = app.update(Message::WizardBack);
+        let _ = app.update(Message::WizardBack);
+        match &app.dialog {
+            Some(DialogState::NewMachine(w)) => {
+                assert_eq!(w.step, WizardStep::Name);
+                assert_eq!(w.name, "linux-virt");
+                assert_eq!(w.kernel_path, "/path/Image");
+            }
+            _ => panic!("wizard should be open"),
+        }
+        // Cancel from step 1 creates nothing.
+        let _ = app.update(Message::DialogCancel);
+        assert!(app.dialog.is_none());
+        assert_eq!(app.machines.len(), 1);
+    }
+
+    #[test]
+    fn wizard_created_disk_survives_save_and_dies_on_cancel() {
+        let mut app = test_app();
+        let disks_dir = app.config_dir().join("disks");
+        // Create an image, then cancel: file deleted, no
+        // machine, note says so.
+        let _ = app.update(Message::NewMachine);
+        let _ = app.update(Message::DialogNameChanged("linux-virt".to_string()));
+        let _ = app.update(Message::WizardNext);
+        let _ = app.update(Message::WizardNext);
+        let _ = app.update(Message::WizardStorageMode(StorageMode::Create));
+        let _ = app.update(Message::WizardDiskSizeSelected(0)); // 64 MiB
+        let _ = app.update(Message::WizardCreateDisk);
+        let created = disks_dir.join("linux-virt.img");
+        assert!(created.exists(), "image created in the disks dir");
+        assert_eq!(std::fs::metadata(&created).unwrap().len(), 64 * 1024 * 1024);
+        let _ = app.update(Message::DialogCancel);
+        assert!(app.dialog.is_none());
+        assert_eq!(app.machines.len(), 1, "cancel creates nothing");
+        assert!(!created.exists(), "cancel deletes the created image");
+        assert!(app.note.contains("deleted"), "{}", app.note);
+
+        // Create again and Save: the image is the machine's
+        // disk and stays.
+        let _ = app.update(Message::NewMachine);
+        let _ = app.update(Message::DialogNameChanged("linux-virt".to_string()));
+        let _ = app.update(Message::WizardNext);
+        let _ = app.update(Message::WizardNext);
+        let _ = app.update(Message::WizardStorageMode(StorageMode::Create));
+        let _ = app.update(Message::WizardDiskSizeSelected(0));
+        let _ = app.update(Message::WizardCreateDisk);
+        assert!(created.exists());
+        let _ = app.update(Message::WizardNext);
+        let _ = app.update(Message::WizardSave);
+        assert_eq!(app.machines.len(), 2);
+        assert_eq!(
+            app.active_config().disk_path,
+            created.to_string_lossy(),
+            "saved machine carries the created image"
+        );
+        assert!(created.exists(), "chosen image survives Save");
+        std::fs::remove_file(&created).unwrap();
+    }
+
+    #[test]
+    fn wizard_create_disk_refuses_existing_name() {
+        let mut app = test_app();
+        let disks_dir = app.config_dir().join("disks");
+        std::fs::create_dir_all(&disks_dir).unwrap();
+        let existing = disks_dir.join("linux-virt.img");
+        std::fs::write(&existing, b"precious").unwrap();
+        let _ = app.update(Message::NewMachine);
+        let _ = app.update(Message::DialogNameChanged("linux-virt".to_string()));
+        let _ = app.update(Message::WizardNext);
+        let _ = app.update(Message::WizardNext);
+        let _ = app.update(Message::WizardStorageMode(StorageMode::Create));
+        let _ = app.update(Message::WizardCreateDisk);
+        match &app.dialog {
+            Some(DialogState::NewMachine(w)) => {
+                let error = w.error.clone().expect("refusal must be visible");
+                assert!(error.contains("already exists"), "{error}");
+                assert!(w.created_disk.is_none());
+            }
+            _ => panic!("wizard should stay open"),
+        }
+        assert_eq!(
+            std::fs::read(&existing).unwrap(),
+            b"precious",
+            "existing image untouched"
+        );
+        std::fs::remove_file(&existing).unwrap();
+    }
+
+    #[test]
+    fn wizard_create_while_loaded_does_not_switch() {
+        let mut app = test_app();
+        app.set_active_state(MachineState::Running);
+        let _ = app.update(Message::NewMachine);
+        let _ = app.update(Message::DialogNameChanged("beta".to_string()));
+        for _ in 0..3 {
+            let _ = app.update(Message::WizardNext);
+        }
+        let _ = app.update(Message::WizardSave);
+        assert_eq!(app.machines.len(), 2, "created while loaded");
+        assert_eq!(app.active_config().name, "machine-1", "but not switched to");
+        assert!(app.note.contains("Stop machine-1"), "{}", app.note);
+    }
+
+    #[test]
+    fn wizard_pick_after_close_is_ignored() {
+        let mut app = test_app();
+        let _ = app.update(Message::NewMachine);
+        let _ = app.update(Message::DialogCancel);
+        // The portal picker was still open at cancel; its
+        // answer must not load into the active machine.
+        let _ = app.update(Message::WizardKernelPicked(Some("/path/Image".to_string())));
+        let _ = app.update(Message::WizardDiskPicked(Some(
+            "/path/disk.img".to_string(),
+        )));
+        assert_eq!(app.active_config().kernel_path, "");
+        assert_eq!(app.active_config().disk_path, "");
+        assert!(app.loaded_mode.is_none());
     }
 
     #[test]
@@ -4085,7 +4748,7 @@ mod tests {
     #[test]
     fn mutations_persist_to_config_file() {
         let mut app = test_app();
-        app.create_machine("alpha".to_string(), LoadKind::System);
+        app.create_machine(MachineConfig::new("alpha".to_string(), LoadKind::System));
         let loaded = machine::load_machines(&app.config_path);
         assert_eq!(loaded.machines.len(), 2);
         assert_eq!(loaded.active, 1);
@@ -4330,7 +4993,7 @@ mod tests {
         // A bad draft does not leak across a machine switch.
         let _ = app.update(Message::Hardware(Hw::NetMacChanged("nope".to_string())));
         assert!(app.hardware.mac_error().is_some());
-        app.create_machine("alpha".to_string(), LoadKind::System);
+        app.create_machine(MachineConfig::new("alpha".to_string(), LoadKind::System));
         assert_eq!(app.active_config().name, "alpha");
         assert!(app.hardware.mac_error().is_none());
     }
@@ -4614,7 +5277,7 @@ mod tests {
     #[test]
     fn detached_panes_follow_machine_switch_and_titles() {
         let mut app = test_app();
-        app.create_machine("second".to_string(), LoadKind::System);
+        app.create_machine(MachineConfig::new("second".to_string(), LoadKind::System));
         app.select_machine(0);
         let _ = app.update(Message::DetachPane(PaneId::Serial));
         assert_eq!(
@@ -4874,7 +5537,7 @@ mod tests {
         // Second machine: created but not selected while the
         // guest is loaded; after Stop, switching shows its
         // own (empty) tree, switching back shows alpha.
-        app.create_machine("second".to_string(), LoadKind::System);
+        app.create_machine(MachineConfig::new("second".to_string(), LoadKind::System));
         assert_eq!(app.active_config().name, "renamed");
         app.stop();
         app.select_machine(1);
@@ -4892,7 +5555,7 @@ mod tests {
         take_and_wait(&mut app, "beta");
         let dir2 = app.checkpoint_store.dir().to_path_buf();
         app.stop();
-        app.create_machine("third".to_string(), LoadKind::System);
+        app.create_machine(MachineConfig::new("third".to_string(), LoadKind::System));
         app.select_machine(0);
         app.delete_active_with_checkpoints(true);
         assert!(app.note.contains("deleted too"), "{}", app.note);
