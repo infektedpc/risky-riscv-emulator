@@ -97,7 +97,7 @@
 #define PLIC_STHRESH_ADDRESS 0x0c201000
 #define PLIC_SCLAIM_ADDRESS  0x0c201004
 #define NS16550_BASE_ADDRESS 0x10000000
-#define UART_INT_SRC         1
+#define UART_INT_SRC         10 /* risky wires UART0 to PLIC source 10 (QEMU virt numbering), not Spike's 1 */
 
 #define RVMODEL_SET_MEXT_INT(_R1, _R2)          \
   li _R1, 7;                                     \

@@ -1,19 +1,30 @@
-# DRAFT — NOT VALIDATED. Adapted from spike-rv64-max.yaml
-# (riscv-arch-test, ACT4) by tests/act4 UDB adaptation, Stage 2.
-# It has NOT been checked against the UDB schema: that needs
-# Ruby/mise and the `act` CLI, which are not installed in this
-# sandbox. Do not run ACT4 against this file until it validates.
+# DRAFT — NOT VALIDATED against the UDB schema or Sail.
+# Adapted from spike-rv64-max.yaml (riscv-arch-test ACT4,
+# clone 0d4a90a, 2026-12-10). Schema validation needs
+# Ruby/Bundler (UDB gem) and expected signatures need
+# sail_riscv_sim 0.17.1; neither is in this sandbox, and
+# obtaining them means external downloads (see README).
+# Factual corrections applied 2026-12-12 (ACT4 stage):
+# PMP is 16 entries NA4/NAPOT/TOR (was drafted as 0 before
+# PMP landed), Smepmp added, trigger CSRs marked absent
+# (Sdtrig unimplemented; tselect/tdata* trap illegal).
 #
 # What was verified against risky's code (crates/rv-core, rv-devices):
 #   - implemented_extensions: only what risky implements per
 #     crates/rv-core/src/versions.rs (Tier 1 + Stage 6 + Stage 2);
 #     S/Sm version 1.12.0 (risky is a 1.12 core with selected 1.13
-#     features). NOT claimed: V, H, Sdtrig, PMP, full Zfh, Zbc,
-#     Zbkb, Zbkx, Zknh, Sstvala (tval audit still owed).
+#     features). NOT claimed here: V and H (implemented in
+#     risky, but their UDB params were dropped from this
+#     draft and not yet re-audited — omitting them means
+#     ACT4 simply does not generate V/H tests), Sdtrig,
+#     full Zfh, Zbc, Zbkb, Zbkx, Zknh, Sstvala (tval audit
+#     still owed).
 #   - misa is read-only (MUTABLE_MISA_* false); marchid/mimpid 0;
 #     misaligned AMOs trap (MISALIGNED_AMO false); misaligned
 #     loads/stores are handled byte-wise (granule 1, sequential_bytes);
-#     no PMP (0 entries); HPM counters are non-counting storage
+#     PMP 16 entries, NA4/NAPOT/TOR, granularity G=0
+#     (UDB PMP_GRANULARITY encodes G+2 = 2), Smepmp
+#     mseccfg MML/MMWP/RLB; HPM counters are non-counting storage
 #     (HPM_COUNTER_EN all false, no events); ASID ignored (0);
 #     medeleg/mideleg freely writable (all delegatable).
 #   - CACHE_BLOCK_SIZE 64, PHYS_ADDR_WIDTH 56, MXLEN 64, MTVEC
@@ -31,8 +42,7 @@ $schema: config_schema.json#
 kind: architecture configuration
 type: fully configured
 name: risky-rv64-m
-description: "risky: RV64IMAFDC + B/Zacas/Zabha and the Sstc/Sv48/RVA22 set, M+S+U, no V, no H, no PMP\
-  \ yet, no Sdtrig. DRAFT \u2014 see the header comment for what is verified and what still needs audit."
+description: "risky: RV64IMAFDC + B/Zacas/Zabha and the Sstc/Sv48/RVA22 set, M+S+U, PMP+Smepmp, V/H implemented but not yet in this config, no Sdtrig. DRAFT \u2014 see the header comment."
 implemented_extensions:
 - name: A
   version: = 2.1.0
@@ -53,6 +63,8 @@ implemented_extensions:
 - name: Sm
   version: = 1.12.0
 - name: Smcntrpmf
+  version: = 1.0.0
+- name: Smepmp
   version: = 1.0.0
 - name: Ssccptr
   version: = 1.0.0
@@ -393,12 +405,12 @@ params:
   MTVEC_BASE_ALIGNMENT_DIRECT: 4
   MTVEC_BASE_ALIGNMENT_VECTORED: 4
   MTVEC_ILLEGAL_WRITE_BEHAVIOR: custom
-  NUM_PMP_ENTRIES: 0
-  PMP_GRANULARITY: 0
-  NUM_USABLE_PMP_ENTRIES: 0
-  PMP_NA4_SUPPORTED: false
-  PMP_NAPOT_SUPPORTED: false
-  PMP_TOR_SUPPORTED: false
+  NUM_PMP_ENTRIES: 16
+  PMP_GRANULARITY: 2
+  NUM_USABLE_PMP_ENTRIES: 16
+  PMP_NA4_SUPPORTED: true
+  PMP_NAPOT_SUPPORTED: true
+  PMP_TOR_SUPPORTED: true
   HPM_COUNTER_EN:
   - false
   - false
@@ -569,6 +581,6 @@ params:
   SSEED_READ_ONLY_ZERO: false
   USEED_READ_ONLY_ZERO: false
   TCONTROL_IMPLEMENTED: false
-  TDATA2_IMPLEMENTED: true
-  TDATA3_IMPLEMENTED: true
+  TDATA2_IMPLEMENTED: false
+  TDATA3_IMPLEMENTED: false
   SCONTEXT_IMPLEMENTED: true

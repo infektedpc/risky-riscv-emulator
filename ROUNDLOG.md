@@ -4630,3 +4630,45 @@ on-box proof owed (real guest in JIT / JIT + diff after
 pull, checked count growing through B-heavy code).
 Nothing pushed, nothing committed by the worker; left
 ready to push.
+
+## ACT4 stage — survey, config corrections, DUT-side proof (2026-12-12)
+
+Stage 3 of Erin's chosen order (PMP/Smepmp, JIT B-ops, ACT4).
+Erin approved processing the riscv-arch-test clone
+(`0d4a90a`, 2026-12-10). End-to-end ACT4 did **not** run:
+the sandbox has uv and the xPack GCC toolchain but no
+`sail_riscv_sim` (compatible version 0.17.1; computes the
+expected signatures, so no self-checking ELF can be built
+without it), no Ruby/Bundler for the UDB gem, no mise, and
+the framework Python packages are not installed. Each is a
+hard dependency and obtaining them means external downloads,
+which this stage did not do. `tests/act4/README.md` records
+the exact install/run commands for Joel's box.
+
+What landed offline instead:
+
+- Config factual corrections in
+  `tests/act4/risky-rv64-m/risky-rv64-m.yaml`: PMP 16 entries
+  NA4/NAPOT/TOR, granularity 2 (G+2, G=0) — the draft
+  predated PMP and said 0; Smepmp added (50 extensions);
+  trigger CSRs marked absent (Sdtrig unimplemented,
+  `tselect`/`tdata*` trap illegal). YAML parses; UDB schema
+  validation still owed. V/H are implemented in risky but
+  deliberately not yet in the config (params dropped from
+  the draft, not re-audited), so ACT4 would not generate
+  V/H tests from it yet.
+- `rvmodel_macros.h`: UART interrupt source 1 -> 10. Risky
+  wires UART0 to PLIC source 10 (QEMU-virt numbering); the
+  Spike-derived macro said 1, which would have broken every
+  external-interrupt test.
+- DUT-side proof: an ACT4-style self-checking ELF built with
+  the config's macros + linker script runs through
+  `run-risky.sh`, prints the RVCP-SUMMARY line on the UART,
+  and exits 0 (tohost pass) / 1 (deliberate fail). Macros,
+  linker, wrapper, and `--system --tohost` agree. Not an
+  ACT4 run: no framework test, no Sail signature.
+
+No emulator code changed; baselines untouched (rv-core
+294/0, rv-devices 177/2 known false positives, gui 170/0,
+riscv-tests 210/27/0 from stage 2). NOT VALIDATED markers
+remain, correctly, until a suite actually runs with Sail.
