@@ -4411,3 +4411,65 @@ card behaviour, and using diff mode in the Linux
 poisoned-pointer investigation to rule JIT integer ops
 in or out (fallback/shared bugs remain possible).
 Nothing pushed, nothing committed.
+
+## riscv-tests drifts diagnosed: MPRV fetch privilege (2026-12-12)
+
+Erin picked the three riscv-tests drifts recorded at the JIT
+stage (208 passed / 28 failed / 1 error vs Stage 2's
+210/27/0). Diagnosis: only two were drifts, with one root
+cause; the third never moved.
+
+- `rv64ssvnapot-p-napot` (test 1) and `rv64si-p-dirty`
+  (step budget exhausted) — regression in
+  `Cpu::sync_vm_state` (`crates/rv-core/src/cpu.rs`): it
+  pushed the MPRV *effective data* privilege as the bus's
+  fetch privilege. With MPRV=1/MPP=S, M-mode instruction
+  fetch was translated through satp as S-mode, so code that
+  is not identity-mapped faulted on every fetch and the
+  guest crawled through its trap handler (dirty burned the
+  whole step budget; napot failed its first check). Spec:
+  MPRV affects loads/stores only, never fetch. Fix: push
+  the current privilege for fetch; the MPRV data privilege
+  is still pushed separately via `set_data_privilege`.
+  Introduced after Stage 2, in the stages that rewrote
+  `sync_vm_state` (H/PMP era); the snapshot history does
+  not isolate the exact stage. Regression test
+  `mprv_fetch_stays_bare_while_data_translates` covers the
+  napot shape (MPRV load through Sv39, bare fetch after)
+  and the dirty shape (store through a D=0 leaf faults
+  cause 15); it fails before (instruction page fault at
+  the code page) and passes after. Bare-metal repro
+  programs built with clang reproduced both failures
+  before the fix (step-budget crawl) and pass after.
+- `rv64mi-p-breakpoint` (test 2) — not a drift: identical
+  expected failure to Stage 2. Sdtrig is not implemented
+  or advertised; the JIT-stage note "Sdtrig now passes"
+  was a miscount (breakpoint *is* the Sdtrig test; the
+  arithmetic 210/27/0 -> 208/28/1 is exactly napot
+  pass->fail plus dirty pass->error). One honesty fix
+  landed anyway: the trigger CSRs (tselect/tdata1/tdata2/
+  tdata3/tinfo/tcontrol, 0x7A0-0x7A5) used to fall through
+  to plain CSR storage, so a write read back verbatim and
+  probing software believed a trigger existed that could
+  never fire. They now trap illegal, like other
+  non-existent CSRs; regression test
+  `sdtrig_csrs_do_not_exist`. Implementing Sdtrig remains
+  deferred, as recorded at Stage 2.
+
+Verification (sandbox): `cargo test -p rv-core --lib`
+283 passed / 0 failed (was 281/0; +2 regression tests,
+both verified failing without the fixes);
+`cargo test -p rv-devices --lib` 177 passed / 2 failed
+(same known hello.elf false positives);
+`cargo test -p rv64-emu-gui` 170 passed / 0 failed;
+`cargo fmt --check -p rv-core` clean; clippy on rv-core
+shows only the pre-existing mmu doc-list warning. The
+full riscv-tests suite was NOT re-run here: the built
+suite and toolchain live under `~/workspace/scratch`,
+which was out of bounds for this task, so the expected
+return to 210 passed / 27 failed / 0 errors is inferred
+from the repro programs and unit tests, not observed.
+Re-running `tests/differential/run-riscv-tests.sh` to
+confirm the counts is still owed. No ISA/DTB/versions
+changes (Sdtrig remains unadvertised). Nothing pushed,
+nothing committed.

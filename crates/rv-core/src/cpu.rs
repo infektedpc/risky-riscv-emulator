@@ -1015,8 +1015,16 @@ impl<B: MemoryBus> Cpu<B> {
         } else {
             (mstatus & MSTATUS_SUM != 0, mstatus & MSTATUS_MXR != 0)
         };
+        // The privilege pushed here is the *current* privilege:
+        // it governs instruction fetch, which MPRV never
+        // affects. The MPRV effective privilege for loads/stores
+        // is pushed separately below. (Passing `data_privilege`
+        // here translated M-mode fetches as MPP through satp
+        // whenever MPRV was set, faulting every fetch of
+        // unmapped code — riscv-tests napot/dirty crawled
+        // through their trap handlers to the step budget.)
         self.bus
-            .set_vm_state(self.csrs.raw(CSR_SATP), self.data_privilege(), sum, mxr);
+            .set_vm_state(self.csrs.raw(CSR_SATP), self.privilege as u64, sum, mxr);
         self.bus.set_data_privilege(self.data_privilege());
         self.bus.set_hypervisor_state(
             self.csrs.raw(CSR_HGATP),
@@ -3668,6 +3676,18 @@ impl<B: MemoryBus> Cpu<B> {
         // entries 8-15 live in pmpcfg2 — so any access to one,
         // read or write, is an illegal instruction.
         if (0x3a1..=0x3af).contains(&csr) && csr & 1 == 1 {
+            return Err(Trap::new(TrapKind::IllegalInstruction, raw as u64));
+        }
+        // Sdtrig is not implemented (and not advertised in the
+        // DTB/misa/versions), so the trigger CSRs
+        // (tselect/tdata1/tdata2/tdata3/tinfo/tcontrol,
+        // 0x7A0-0x7A5) do not exist: any access is an illegal
+        // instruction. They used to fall through to the plain
+        // storage CSR file, so a write read back verbatim and
+        // software probing `tdata1` believed a trigger existed
+        // that could never fire (riscv-tests
+        // rv64mi-p-breakpoint test 2).
+        if (0x7a0..=0x7a5).contains(&csr) {
             return Err(Trap::new(TrapKind::IllegalInstruction, raw as u64));
         }
         // A CSR may only be accessed from its minimum privilege level or
@@ -9404,6 +9424,97 @@ mod tests {
         cpu.csrs
             .raw_write(CSR_MSTATUS, MSTATUS_MPRV | (1 << MSTATUS_MPP_SHIFT));
         assert_eq!(cpu.data_privilege(), 1);
+    }
+
+    #[test]
+    fn mprv_fetch_stays_bare_while_data_translates() {
+        // Regression (riscv-tests napot test 1, si dirty step
+        // budget): `sync_vm_state` pushed the MPRV effective
+        // privilege as the bus's fetch privilege, so with
+        // MPRV=1/MPP=S every M-mode instruction fetch was
+        // translated through satp as S-mode. Code that is not
+        // identity-mapped faulted on every fetch and the guest
+        // crawled through its trap handler. Fetch must stay
+        // bare in M-mode; only loads/stores use MPP.
+        let build = |code: &[u32], leaf_flags: u64| {
+            let mut phys = FlatMemory::new(0, 0x10000);
+            let mut bytes = Vec::new();
+            for w in code {
+                bytes.extend_from_slice(&w.to_le_bytes());
+            }
+            assert!(phys.write_bytes(0x1000, &bytes));
+            let w = |m: &mut FlatMemory, addr: u64, v: u64| {
+                m.write_u64(addr, v).unwrap();
+            };
+            // VA 0x4000_0000 -> PA 0x2000; the code page at PA
+            // 0x1000 is deliberately NOT mapped in satp.
+            w(&mut phys, 0x3008, (6u64 << 10) | 1); // root[1] -> L1b
+            w(&mut phys, 0x6000, (7u64 << 10) | 1); // L1b[0] -> L0b
+            w(&mut phys, 0x7000, (2u64 << 10) | leaf_flags); // L0b[0] -> PA 0x2000
+            w(&mut phys, 0x2000, 0x1234_5678_9abc_def0);
+            let mut cpu = Cpu::new(Sv39Memory::new(phys));
+            cpu.pc = 0x1000;
+            cpu.csrs.raw_write(CSR_SATP, (8u64 << 60) | 3);
+            cpu.csrs.raw_write(CSR_MTVEC, 0x8000);
+            cpu.csrs.apply_firmware_pmp();
+            cpu.csrs
+                .raw_write(CSR_MSTATUS, MSTATUS_MPRV | (1 << MSTATUS_MPP_SHIFT));
+            cpu
+        };
+        // Load through the S-mode translation, then keep
+        // fetching bare M-mode code afterwards.
+        let mut cpu = build(
+            &[
+                enc_u(0x40000, 10, 0x37), // lui x10, 0x40000
+                enc_i(0, 10, 3, 1, 0x03), // ld x1, 0(x10)
+                enc_i(1, 1, 0, 2, 0x13),  // addi x2, x1, 1
+            ],
+            0xc7, // V|R|W|A|D
+        );
+        assert_eq!(cpu.run(3), RunOutcome::Completed);
+        assert_eq!(cpu.reg(1), 0x1234_5678_9abc_def0);
+        assert_eq!(cpu.reg(2), 0x1234_5678_9abc_def1);
+        // Svade: a store through a D=0 leaf faults (the
+        // rv64si-p-dirty shape), taken to M with mtval = VA.
+        let mut cpu = build(
+            &[
+                enc_u(0x40000, 10, 0x37), // lui x10, 0x40000
+                enc_s(0, 1, 10, 3),       // sd x1, 0(x10)
+            ],
+            0x47, // V|R|W|A, D clear
+        );
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(
+            cpu.step(),
+            StepOutcome::Trapped(Trap::new(TrapKind::StorePageFault, 0x4000_0000))
+        );
+        assert_eq!(cpu.csrs.raw(CSR_MCAUSE), 15);
+        assert_eq!(cpu.csrs.raw(CSR_MTVAL), 0x4000_0000);
+    }
+
+    #[test]
+    fn sdtrig_csrs_do_not_exist() {
+        // Sdtrig is not implemented or advertised, so the
+        // trigger CSRs trap as illegal instead of behaving as
+        // plain storage that reads back whatever was written
+        // (riscv-tests rv64mi-p-breakpoint test 2 is the
+        // expected failure until Sdtrig is implemented).
+        for csr in 0x7a0..=0x7a5u16 {
+            let raw = enc_i(csr as i32, 0, 2, 1, 0x73); // csrr x1, csr
+            let mut cpu = cpu_with(&[raw]);
+            assert_eq!(
+                cpu.step(),
+                StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, raw as u64)),
+                "csr {csr:#x} read"
+            );
+            let raw = enc_i(csr as i32, 1, 1, 0, 0x73); // csrw csr, x1
+            let mut cpu = cpu_with(&[raw]);
+            assert_eq!(
+                cpu.step(),
+                StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, raw as u64)),
+                "csr {csr:#x} write"
+            );
+        }
     }
 
     #[test]

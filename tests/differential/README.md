@@ -16,7 +16,13 @@ reports PASS/FAIL/ERROR/SKIP per test and a summary line.
     ./tests/differential/run-riscv-tests.sh 'rv64*-p-*' ~/workspace/scratch/riscv-tests/isa
 
 Latest result (Stage 2, 2026-12-10; re-verified unchanged in
-Stage 3): **210 passed, 27 failed, 0 errors, 0 skipped, 237 run.** The 27 failures are all expected:
+Stage 3): **210 passed, 27 failed, 0 errors, 0 skipped, 237 run.**
+The JIT stage later observed 208/28/1: `rv64ssvnapot-p-napot`
+and `rv64si-p-dirty` had regressed on an MPRV fetch-privilege
+bug (fixed 2026-12-12, see ROUNDLOG "riscv-tests drifts
+diagnosed"); `rv64mi-p-breakpoint` was unchanged. A suite
+re-run confirming the return to 210/27/0 is still owed.
+The 27 failures are all expected:
 26 unimplemented extensions (Zbc clmul/clmulh/clmulr, Zbkb
 brev8/pack/packh/packw, Zbkx xperm4/xperm8, Zknh sha256/512
 sig/sum, full Zfh fadd/fclass/fcmp/fcvt/fcvt_w/fdiv/fmadd/fmin/
