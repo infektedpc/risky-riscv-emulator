@@ -81,6 +81,11 @@ pub enum StepOutcome {
     /// The CPU is asleep in WFI: no enabled pending interrupt has
     /// arrived, so no instruction executed or retired.
     Waiting,
+    /// JIT + diff found its first disagreement. The divergent
+    /// instruction was not committed, the CPU is halted at its
+    /// pc, and the structured report is in
+    /// [`Cpu::jit_diff_divergence`].
+    JitDiffDiverged,
     /// The CPU is halted; `step()` is a no-op.
     Halted,
 }
@@ -100,6 +105,9 @@ pub enum RunOutcome {
     Interrupted(u64),
     /// Stopped because the CPU fell asleep in WFI.
     Waiting,
+    /// Stopped on the first JIT + diff disagreement; see
+    /// [`Cpu::jit_diff_divergence`].
+    JitDiffDiverged,
     /// The CPU halted.
     Halted,
 }
@@ -175,6 +183,28 @@ pub struct Cpu<B: MemoryBus> {
     /// is always the fallback, and single-stepping / tracing
     /// never use the JIT (blocks are off there anyway).
     pub jit_enabled: bool,
+    /// JIT + diff lockstep checking: when true *and*
+    /// `jit_enabled` *and* `block_enabled`, every native
+    /// instruction is budgeted singly and shadow-executed
+    /// through the interpreter from the same pre-state;
+    /// exit pc and all GPRs must agree. Fallback blocks run
+    /// the identical interpreter path and are not checked.
+    /// Default false; plain JIT/interpreter execution does
+    /// not pay for the harness when this is off.
+    pub jit_diff_enabled: bool,
+    /// Native instructions checked by JIT + diff since the
+    /// last load/reset/restore, including a divergent one.
+    pub jit_diff_checked: u64,
+    /// First JIT + diff disagreement, if any. Kept after the
+    /// guest stops so frontends can show the last report
+    /// until the next load/reset/restore clears it.
+    pub jit_diff_divergence: Option<crate::jit::JitDiffDivergence>,
+    /// Test-only fault injection: XOR this mask into the
+    /// named GPR of the native result before comparison, so
+    /// tests can prove the harness catches a corrupted JIT
+    /// result. Never present in non-test builds.
+    #[cfg(test)]
+    pub jit_diff_fault: Option<(usize, u64)>,
     /// Compiled-block cache for the JIT (Stage 9). Empty and
     /// unused unless `jit_enabled`.
     pub jit_cache: crate::jit::JitCache,
@@ -236,9 +266,36 @@ impl<B: MemoryBus> Cpu<B> {
             decode_calls: 0,
             block_enabled: false,
             jit_enabled: false,
+            jit_diff_enabled: false,
+            jit_diff_checked: 0,
+            jit_diff_divergence: None,
+            #[cfg(test)]
+            jit_diff_fault: None,
             jit_cache: crate::jit::JitCache::new(),
             retired_this_step: 0,
         }
+    }
+
+    /// Clear JIT + diff session state for a fresh load,
+    /// reset, or snapshot restore. The enabled flag is not
+    /// touched: engine selection belongs to the frontend /
+    /// system runner and is re-derived before bulk runs.
+    pub fn reset_jit_diff_state(&mut self) {
+        self.jit_diff_checked = 0;
+        self.jit_diff_divergence = None;
+        #[cfg(test)]
+        {
+            self.jit_diff_fault = None;
+        }
+    }
+
+    /// Clear only a stored JIT + diff report, keeping the
+    /// checked count. Used when a hart is freshly started
+    /// mid-load (HSM / non-retentive resume): the count is
+    /// since-load evidence, but a previous incarnation's
+    /// divergence must not be reported as this one's.
+    pub fn clear_jit_diff_divergence(&mut self) {
+        self.jit_diff_divergence = None;
     }
 
     /// Read an integer register (x0 reads 0).
@@ -570,16 +627,124 @@ impl<B: MemoryBus> Cpu<B> {
             // the interpreter loop, so `--stats` stays
             // comparable between the two engines.
             if self.jit_enabled {
+                let diff = self.jit_diff_enabled;
+                let pre_regs = self.regs;
+                let decoded0 = buf[0];
                 let mut state = crate::jit::JitState::new(self.regs, cur_pc);
                 // The JIT call may retire at most the rest
                 // of this step's CHAIN_MAX budget (see
                 // jit.rs: the native code exits on budget).
-                let budget = CHAIN_MAX - retired;
+                // JIT + diff budgets exactly one instruction:
+                // native code checks the budget at every
+                // instruction label, so the checked unit is
+                // one instruction and a divergence is
+                // attributed to that instruction, not merely
+                // to its block.
+                let budget = if diff { 1 } else { CHAIN_MAX - retired };
                 if let Some(exit) = self
                     .jit_cache
                     .run_block(&mut state, &buf, &info, cur_pc, budget)
                 {
                     if exit.retired > 0 {
+                        if diff {
+                            if !decoded0.cached {
+                                self.decode_calls += 1;
+                            }
+                            state.regs[0] = 0;
+                            #[cfg(test)]
+                            if let Some((reg, mask)) = self.jit_diff_fault {
+                                if reg < 32 {
+                                    state.regs[reg] ^= mask;
+                                }
+                            }
+                            let checked_before = self.jit_diff_checked;
+                            self.jit_diff_checked = self.jit_diff_checked.wrapping_add(1);
+                            let instret_before = self.instret;
+                            // Shadow-execute the same decoded
+                            // instruction through the
+                            // interpreter from the identical
+                            // pre-state. Lowered RV64IM
+                            // ALU/control ops have no memory,
+                            // CSR, FP, or vector effects, so
+                            // pc + GPRs are the complete
+                            // observable result to compare.
+                            self.regs = pre_regs;
+                            self.regs[0] = 0;
+                            self.pc = cur_pc;
+                            let (interpreter_pc, interpreter_outcome) = match self.execute(
+                                decoded0.instr,
+                                cur_pc,
+                                decoded0.raw,
+                                decoded0.len,
+                            ) {
+                                Ok(ExecResult::Next(next_pc)) => (next_pc, "next".to_string()),
+                                Ok(ExecResult::Ecall(kind)) => (cur_pc, format!("ecall {kind:?}")),
+                                Ok(ExecResult::Ebreak) => (cur_pc, "ebreak".to_string()),
+                                Err(trap) => (
+                                    cur_pc,
+                                    format!("trap {:?} tval {:#x}", trap.kind, trap.tval),
+                                ),
+                            };
+                            let mut interpreter_regs = self.regs;
+                            interpreter_regs[0] = 0;
+                            let registers: Vec<crate::jit::JitDiffRegister> = (0..32)
+                                .filter(|&index| state.regs[index] != interpreter_regs[index])
+                                .map(|index| crate::jit::JitDiffRegister {
+                                    index,
+                                    jit: state.regs[index],
+                                    interpreter: interpreter_regs[index],
+                                })
+                                .collect();
+                            if exit.retired != 1
+                                || exit.pc != interpreter_pc
+                                || interpreter_outcome != "next"
+                                || !registers.is_empty()
+                            {
+                                // Stop cleanly on the first
+                                // disagreement, with the
+                                // divergent instruction not
+                                // committed.
+                                self.regs = pre_regs;
+                                self.regs[0] = 0;
+                                self.pc = cur_pc;
+                                self.halted = true;
+                                self.jit_diff_divergence = Some(crate::jit::JitDiffDivergence {
+                                    hart: self.hart_id,
+                                    pc: cur_pc,
+                                    raw: decoded0.raw,
+                                    len: decoded0.len,
+                                    instruction: decoded0.instr,
+                                    jit_pc: exit.pc,
+                                    interpreter_pc,
+                                    jit_retired: exit.retired,
+                                    interpreter_outcome,
+                                    registers,
+                                    checked_before,
+                                    instret_before,
+                                });
+                                if attempted > 0 {
+                                    self.cycles = self.cycles.wrapping_add(1);
+                                }
+                                self.retired_this_step = retired + 1;
+                                return StepOutcome::JitDiffDiverged;
+                            }
+                            // Agreement: commit the identical
+                            // architectural result (the
+                            // interpreter shadow state).
+                            self.regs = interpreter_regs;
+                            self.pc = interpreter_pc;
+                            self.instret = self.instret.wrapping_add(1);
+                            if attempted > 0 {
+                                self.cycles = self.cycles.wrapping_add(1);
+                            }
+                            attempted += 1;
+                            retired += 1;
+                            cur_pc = interpreter_pc;
+                            if retired >= CHAIN_MAX {
+                                break;
+                            }
+                            continue;
+                        }
                         for decoded in buf.iter().take(info.len) {
                             if !decoded.cached {
                                 self.decode_calls += 1;
@@ -773,6 +938,7 @@ impl<B: MemoryBus> Cpu<B> {
                 StepOutcome::Ebreak => return RunOutcome::Ebreak,
                 StepOutcome::Interrupt(cause) => return RunOutcome::Interrupted(cause),
                 StepOutcome::Waiting => return RunOutcome::Waiting,
+                StepOutcome::JitDiffDiverged => return RunOutcome::JitDiffDiverged,
                 StepOutcome::Halted => return RunOutcome::Halted,
             }
         }
@@ -11909,6 +12075,159 @@ mod tests {
         assert_eq!(regs_j[11], 42);
         assert_eq!(regs_j[12], 43);
         assert_eq!(regs_j[13], 85);
+    }
+
+    #[test]
+    fn jit_diff_agreement_checks_every_native_instruction() {
+        // 100 iterations of addi/add/mul/bne, all JIT-lowerable:
+        // diff mode must agree on every native instruction and
+        // report a non-trivial checked count. On a host with
+        // no native backend the same program still runs (the
+        // interpreter executes everything) with checked == 0.
+        let code = [
+            enc_i(100, 0, 0, 2, 0x13),     // addi x2, x0, 100
+            0x0010_8093,                   // loop: addi x1, x1, 1
+            enc_r(0x00, 1, 3, 0, 3, 0x33), // add x3, x3, x1
+            enc_r(0x01, 1, 3, 0, 4, 0x33), // mul x4, x3, x1
+            enc_b(-12, 2, 1, 1),           // bne x1, x2, loop
+            enc_i(7, 3, 0, 5, 0x13),       // addi x5, x3, 7
+            0x0000_006f,                   // jal x0, 0 (stop here)
+        ];
+        let mut cpu = cpu_with(&code);
+        cpu.block_enabled = true;
+        cpu.jit_enabled = true;
+        cpu.jit_diff_enabled = true;
+        let end_pc = 0x1000 + (code.len() - 1) as u64 * 4;
+        let mut steps = 0;
+        while cpu.pc != end_pc {
+            assert_eq!(cpu.step(), StepOutcome::Ran);
+            steps += 1;
+            assert!(steps < 100, "diff run did not terminate");
+        }
+        assert!(cpu.jit_diff_divergence.is_none());
+        assert_eq!(cpu.reg(1), 100);
+        assert_eq!(cpu.reg(3), 5050);
+        assert_eq!(cpu.reg(5), 5057);
+        if crate::jit::jit_backend_available() {
+            assert_eq!(cpu.jit_diff_checked, cpu.instret);
+            assert!(
+                cpu.jit_diff_checked > 300,
+                "checked={}",
+                cpu.jit_diff_checked
+            );
+        } else {
+            assert_eq!(cpu.jit_diff_checked, 0);
+        }
+    }
+
+    #[test]
+    fn jit_diff_fallback_block_is_not_checked() {
+        // Coverage honesty: the lui/sd/ld/jal block contains
+        // memory ops, so it falls back whole-block to the
+        // interpreter and none of its instructions are
+        // differentially checked. Only the pure-integer
+        // blocks before and after it count.
+        let code = [
+            enc_i(42, 0, 0, 10, 0x13),  // addi x10, x0, 42
+            enc_j(8, 0),                // jal x0, +8
+            enc_i(999, 0, 0, 13, 0x13), // unreachable filler
+            enc_u(2, 11, 0x37),         // lui x11, 2 (0x2000)
+            0x00a5_b023,                // sd x10, 0(x11)
+            0x0005_b583,                // ld x11, 0(x11)
+            enc_j(8, 0),                // jal x0, +8
+            enc_i(999, 0, 0, 13, 0x13), // unreachable filler
+            enc_i(1, 11, 0, 12, 0x13),  // addi x12, x11, 1
+            enc_j(8, 0),                // jal x0, +8
+            enc_i(999, 0, 0, 13, 0x13), // unreachable filler
+            0x0010_0073,                // ebreak (stop here)
+        ];
+        let mut cpu = cpu_with(&code);
+        cpu.block_enabled = true;
+        cpu.jit_enabled = true;
+        cpu.jit_diff_enabled = true;
+        let mut steps = 0;
+        loop {
+            match cpu.step() {
+                StepOutcome::Ran => {}
+                StepOutcome::Ebreak => break,
+                other => panic!("unexpected step outcome {other:?}"),
+            }
+            steps += 1;
+            assert!(steps < 20, "diff fallback run did not terminate");
+        }
+        assert!(cpu.jit_diff_divergence.is_none());
+        assert_eq!(cpu.reg(11), 42);
+        assert_eq!(cpu.reg(12), 43);
+        assert_eq!(cpu.instret, 9);
+        if crate::jit::jit_backend_available() {
+            // addi + jal before, addi + jal after; the 4
+            // fallback instructions and the ebreak are
+            // unchecked.
+            assert_eq!(cpu.jit_diff_checked, 4);
+            assert!(cpu.jit_diff_checked < cpu.instret);
+        } else {
+            assert_eq!(cpu.jit_diff_checked, 0);
+        }
+    }
+
+    #[test]
+    fn jit_diff_fault_injection_stops_and_reports() {
+        // Corrupt the native result for x5 (7 -> 6) through
+        // the test-only hook: the harness must stop on that
+        // exact instruction, not commit it, and report the
+        // differing register with both values.
+        let code = [
+            enc_i(7, 0, 0, 5, 0x13), // addi x5, x0, 7
+            enc_i(1, 5, 0, 6, 0x13), // addi x6, x5, 1
+            0x0000_006f,             // jal x0, 0
+        ];
+        let mut cpu = cpu_with(&code);
+        cpu.block_enabled = true;
+        cpu.jit_enabled = true;
+        cpu.jit_diff_enabled = true;
+        cpu.jit_diff_fault = Some((5, 1));
+        if !crate::jit::jit_backend_available() {
+            // No native code runs, so there is nothing for
+            // the hook to corrupt and nothing checked.
+            assert_eq!(cpu.step(), StepOutcome::Ran);
+            assert_eq!(cpu.jit_diff_checked, 0);
+            assert!(cpu.jit_diff_divergence.is_none());
+            return;
+        }
+        assert_eq!(cpu.step(), StepOutcome::JitDiffDiverged);
+        assert!(cpu.halted, "guest stops cleanly on divergence");
+        assert_eq!(cpu.pc, 0x1000, "divergent instruction not committed");
+        assert_eq!(cpu.reg(5), 0, "pre-instruction state restored");
+        assert_eq!(cpu.instret, 0);
+        assert_eq!(cpu.retired_this_step, 1);
+        assert_eq!(cpu.jit_diff_checked, 1);
+        let report = cpu
+            .jit_diff_divergence
+            .clone()
+            .expect("divergence report stored");
+        assert_eq!(report.hart, 0);
+        assert_eq!(report.pc, 0x1000);
+        assert_eq!(report.raw, code[0]);
+        assert_eq!(report.len, 4);
+        assert_eq!(report.jit_pc, 0x1004);
+        assert_eq!(report.interpreter_pc, 0x1004);
+        assert_eq!(report.jit_retired, 1);
+        assert_eq!(report.checked_before, 0);
+        assert_eq!(report.instret_before, 0);
+        assert_eq!(
+            report.registers,
+            vec![crate::jit::JitDiffRegister {
+                index: 5,
+                jit: 6,
+                interpreter: 7,
+            }]
+        );
+        let text = report.to_string();
+        assert!(text.contains("engine=JIT + diff"), "{text}");
+        assert!(text.contains("x5 (t0) JIT=0x0000000000000006"), "{text}");
+        assert!(text.contains("interpreter=0x0000000000000007"), "{text}");
+        // Halted: further steps do not resume past the bug.
+        assert_eq!(cpu.step(), StepOutcome::Halted);
     }
 
     #[test]

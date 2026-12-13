@@ -87,6 +87,18 @@ options:
                          backend; off by default, interpreter stays
                          the fallback for everything else). Linux
                          x86-64 only; silently a no-op elsewhere.
+  --jit-diff           system mode: JIT + diff — run the JIT with
+                         per-instruction lockstep checking against
+                         the interpreter (exit pc + all GPRs).
+                         Only JIT-lowered RV64IM ALU/control
+                         instructions are checked; fallback blocks
+                         run the identical interpreter path and
+                         are unchecked. Runs at interpreter speed
+                         or slower. First divergence stops the
+                         guest, prints a report, and exits 70.
+                         Linux x86-64 only (refused elsewhere);
+                         cannot be used with --trace or
+                         --gdb-port. Implies --jit.
   --parallel           system mode: run one OS thread per hart
                          instead of stepping round-robin on one
                          thread. Single-threaded stays the default
@@ -191,6 +203,7 @@ struct Args {
     ram_mb_explicit: bool,
     parallel: bool,
     jit: bool,
+    jit_diff: bool,
     initrd: Option<String>,
     disk: Option<String>,
     net_mac: Option<[u8; 6]>,
@@ -241,6 +254,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         ram_mb_explicit: false,
         parallel: false,
         jit: false,
+        jit_diff: false,
         initrd: None,
         disk: None,
         net_mac: None,
@@ -274,6 +288,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                 "--kernel" => args.kernel = true,
                 "--parallel" => args.parallel = true,
                 "--jit" => args.jit = true,
+                "--jit-diff" => args.jit_diff = true,
                 "--smp" => {
                     i += 1;
                     let n = argv.get(i).ok_or("--smp needs a hart count")?;
@@ -460,6 +475,27 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     }
     if args.jit && !args.system && !args.kernel && args.snapshot_load.is_none() {
         return Err("--jit needs --system or --kernel".to_string());
+    }
+    if args.jit_diff && !args.system && !args.kernel && args.snapshot_load.is_none() {
+        return Err("--jit-diff needs --system or --kernel".to_string());
+    }
+    if args.jit_diff && args.trace {
+        return Err(
+            "--jit-diff cannot be used with --trace (tracing forces exact interpreter stepping)"
+                .to_string(),
+        );
+    }
+    if args.jit_diff && args.gdb_port.is_some() {
+        return Err(
+            "--jit-diff cannot be used with --gdb-port (the stub forces exact stepping)"
+                .to_string(),
+        );
+    }
+    if args.jit_diff && !rv_core::jit_backend_available() {
+        return Err(
+            "--jit-diff needs the Linux x86-64 JIT backend, which is unavailable on this host"
+                .to_string(),
+        );
     }
     if args.gdb_port.is_some() && !args.system && !args.kernel && args.snapshot_load.is_none() {
         return Err("--gdb-port needs --system or --kernel".to_string());
@@ -705,7 +741,7 @@ fn finish_system_run(
     if args.stats {
         let s = emu.perf_stats();
         eprintln!(
-            "rv64-emu: stats instret={} decode_calls={} translate_calls={} translate_walks={} jit_compiled={} jit_hits={} jit_blocks_run={} jit_instrs_run={} jit_fallbacks={} (translate/instr {:.2}, decode/instr {:.2}, walk/instr {:.2})",
+            "rv64-emu: stats instret={} decode_calls={} translate_calls={} translate_walks={} jit_compiled={} jit_hits={} jit_blocks_run={} jit_instrs_run={} jit_fallbacks={} jit_diff_checked={} (translate/instr {:.2}, decode/instr {:.2}, walk/instr {:.2})",
             s.instret,
             s.decode_calls,
             s.translate_calls,
@@ -715,6 +751,7 @@ fn finish_system_run(
             s.jit_blocks_run,
             s.jit_instrs_run,
             s.jit_fallbacks,
+            s.jit_diff_checked,
             s.translate_calls as f64 / s.instret.max(1) as f64,
             s.decode_calls as f64 / s.instret.max(1) as f64,
             s.translate_walks as f64 / s.instret.max(1) as f64,
@@ -833,6 +870,20 @@ fn finish_system_run(
                 dump(emu);
             }
             ExitCode::from(1)
+        }
+        SystemOutcome::JitDiffDiverged(report) => {
+            eprintln!("rv64-emu: {report}");
+            eprintln!(
+                "rv64-emu: guest stopped at the divergent instruction (not committed) after {} steps; checked {} native instructions",
+                result.steps,
+                emu.perf_stats().jit_diff_checked
+            );
+            if args.dump_regs {
+                dump(emu);
+            }
+            // 70 (EX_SOFTWARE): an emulator bug, distinct
+            // from a guest failure (1) or usage error (2).
+            ExitCode::from(70)
         }
     };
     // --sig-dump: the RISCOF/ACT signature region, written after
@@ -1012,7 +1063,9 @@ fn run_system_restore(args: &Args, path: &str) -> ExitCode {
     if args.parallel {
         emu.set_parallel(true);
     }
-    if args.jit {
+    if args.jit_diff {
+        emu.set_engine(rv_devices::ExecutionEngine::JitDiff);
+    } else if args.jit {
         emu.set_jit(true);
     }
     let opts = SystemRunOptions {
@@ -1129,7 +1182,9 @@ fn run_system(args: &Args, bytes: &[u8]) -> ExitCode {
     if args.parallel {
         emu.set_parallel(true);
     }
-    if args.jit {
+    if args.jit_diff {
+        emu.set_engine(rv_devices::ExecutionEngine::JitDiff);
+    } else if args.jit {
         emu.set_jit(true);
     }
     if let (Some(at), Some(save)) = (args.snapshot_at, &args.snapshot_save) {
@@ -1391,6 +1446,42 @@ mod tests {
             parse(&["--jit", "prog"]),
             Err(ref e) if e.contains("--jit needs --system or --kernel")
         ));
+    }
+
+    #[test]
+    fn jit_diff_option_parses_and_validates() {
+        let args = parse(&["--system", "prog"]).unwrap();
+        assert!(!args.jit_diff);
+        // Needs system/kernel/snapshot-restore.
+        assert!(matches!(
+            parse(&["--jit-diff", "prog"]),
+            Err(ref e) if e.contains("--jit-diff needs --system or --kernel")
+        ));
+        // Exact-stepping modes are refused, never silently
+        // unchecked.
+        assert!(matches!(
+            parse(&["--system", "--jit-diff", "--trace", "prog"]),
+            Err(ref e) if e.contains("cannot be used with --trace")
+        ));
+        assert!(matches!(
+            parse(&["--system", "--jit-diff", "--gdb-port", "1234", "prog"]),
+            Err(ref e) if e.contains("cannot be used with --gdb-port")
+        ));
+        if rv_core::jit_backend_available() {
+            let args = parse(&["--kernel", "--jit-diff", "kernel"]).unwrap();
+            assert!(args.jit_diff);
+            // Snapshot restore is a system run too.
+            let args = parse(&["--snapshot-load", "s", "--jit-diff"]).unwrap();
+            assert!(args.jit_diff);
+            // --jit + --jit-diff: diff wins at engine setup.
+            let args = parse(&["--system", "--jit", "--jit-diff", "prog"]).unwrap();
+            assert!(args.jit && args.jit_diff);
+        } else {
+            assert!(matches!(
+                parse(&["--system", "--jit-diff", "prog"]),
+                Err(ref e) if e.contains("unavailable on this host")
+            ));
+        }
     }
 
     #[test]

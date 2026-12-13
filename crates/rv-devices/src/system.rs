@@ -67,9 +67,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rv_core::{
-    pmp_entries_from_csrs, Cpu, CsrFile, MemoryBus, PrivilegeMode, PteWalk, StepOutcome,
-    Sv39Memory, TrapKind, CSR_FCSR, CSR_MIE, CSR_MIP, CSR_MISA, CSR_MSTATUS, CSR_MTVEC, CSR_SATP,
-    MIP_MEIP, MIP_MSIP, MIP_MTIP, MIP_SEIP, MIP_SSIP, MIP_STIP, MSTATUS_MXR, MSTATUS_SUM,
+    pmp_entries_from_csrs, Cpu, CsrFile, JitDiffDivergence, MemoryBus, PrivilegeMode, PteWalk,
+    StepOutcome, Sv39Memory, TrapKind, CSR_FCSR, CSR_MIE, CSR_MIP, CSR_MISA, CSR_MSTATUS,
+    CSR_MTVEC, CSR_SATP, MIP_MEIP, MIP_MSIP, MIP_MTIP, MIP_SEIP, MIP_SSIP, MIP_STIP, MSTATUS_MXR,
+    MSTATUS_SUM,
 };
 
 use crate::bus::{HartState, PowerRequest, SharedBus, WakeSource};
@@ -251,6 +252,44 @@ fn is_flat_image(data: &[u8]) -> bool {
     data.len() > 0x3c && &data[0x38..0x3c] == b"RSC\x05"
 }
 
+/// Execution engine for system-mode bulk runs.
+///
+/// `JitDiff` runs the JIT with per-instruction lockstep
+/// checking against the interpreter (see `rv_core::jit`):
+/// only JIT-lowered RV64IM ALU/control instructions are
+/// checked, fallback blocks run the identical interpreter
+/// path unchecked, and speed is interpreter speed or
+/// slower. On a host without the native backend both JIT
+/// variants execute on the interpreter; frontends must say
+/// so rather than claim native execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExecutionEngine {
+    #[default]
+    Interpreter,
+    Jit,
+    JitDiff,
+}
+
+impl ExecutionEngine {
+    pub const fn label(self) -> &'static str {
+        match self {
+            ExecutionEngine::Interpreter => "Interpreter",
+            ExecutionEngine::Jit => "JIT",
+            ExecutionEngine::JitDiff => "JIT + diff",
+        }
+    }
+
+    /// True when native JIT execution is requested (plain
+    /// JIT or JIT + diff).
+    pub const fn uses_jit(self) -> bool {
+        matches!(self, ExecutionEngine::Jit | ExecutionEngine::JitDiff)
+    }
+
+    pub const fn is_diff(self) -> bool {
+        matches!(self, ExecutionEngine::JitDiff)
+    }
+}
+
 /// Outcome of a system run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SystemOutcome {
@@ -288,6 +327,12 @@ pub enum SystemOutcome {
     /// frontend polls [`SystemEmulator::poll_wake`] (advancing
     /// time meanwhile) and resumes the run on wake.
     Suspended,
+    /// JIT + diff found its first disagreement and stopped
+    /// the guest cleanly at the divergent instruction (not
+    /// committed). The report names the hart, instruction,
+    /// and differing registers with JIT vs interpreter
+    /// values.
+    JitDiffDiverged(Box<JitDiffDivergence>),
 }
 
 /// Result of [`SystemEmulator::run`].
@@ -308,7 +353,7 @@ pub struct SnapshotInfo {
 
 /// Aggregate profiling counters across all harts (see
 /// [`SystemEmulator::perf_stats`]).
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone)]
 pub struct PerfStats {
     /// Instructions retired (sum of `instret` over harts).
     pub instret: u64,
@@ -330,6 +375,12 @@ pub struct PerfStats {
     /// Blocks the JIT declined (not IR-lowerable, or no
     /// native backend) — run by the interpreter.
     pub jit_fallbacks: u64,
+    /// Native instructions checked by JIT + diff since load
+    /// (all harts), including a divergent one. Fallback
+    /// instructions are not counted: they are unchecked.
+    pub jit_diff_checked: u64,
+    /// First JIT + diff divergence since load, if any.
+    pub jit_diff_divergence: Option<JitDiffDivergence>,
 }
 
 /// Options for [`SystemEmulator::run`].
@@ -442,6 +493,7 @@ fn apply_start(
     cpu.instret = 0;
     cpu.halted = false;
     cpu.wfi = false;
+    cpu.clear_jit_diff_divergence();
     cpu.set_reg(10, hart as u64); // a0 = hartid
     cpu.set_reg(11, opaque); // a1 = opaque (DTB address)
     cpu.set_reg(2, RAM_BASE + ram_size - 16);
@@ -590,6 +642,12 @@ fn handle_step_outcome(
                 None
             }
         }
+        StepOutcome::JitDiffDiverged => Some(match cpu.jit_diff_divergence.clone() {
+            Some(report) => SystemOutcome::JitDiffDiverged(Box::new(report)),
+            None => {
+                SystemOutcome::Failed("JIT + diff diverged but no report was stored".to_string())
+            }
+        }),
         StepOutcome::Halted => Some(SystemOutcome::Halted(0)),
     }
 }
@@ -948,8 +1006,10 @@ pub struct SystemEmulator {
     /// Default false — single-threaded stays the default until
     /// the threaded path proves itself faster AND correct.
     parallel: bool,
-    /// JIT enabled (Stage 9, `--jit`): off by default.
-    jit: bool,
+    /// Execution engine for bulk runs: interpreter by
+    /// default, optional JIT, or JIT + diff lockstep
+    /// checking.
+    engine: ExecutionEngine,
     /// Snapshot checkpoint: (retired instructions, file path).
     /// When the sequential run's step count reaches `at`, the
     /// run saves a snapshot to the path and stops with
@@ -1002,7 +1062,7 @@ impl SystemEmulator {
             dtb_addr: None,
             shared,
             parallel: false,
-            jit: false,
+            engine: ExecutionEngine::Interpreter,
             snapshot_checkpoint: None,
             tohost_addr: None,
             disk_path: None,
@@ -1045,17 +1105,55 @@ impl SystemEmulator {
         self.parallel = parallel;
     }
 
-    /// Enable or disable the JIT (Stage 9, `--jit`): off by
-    /// default. Takes effect in the next `run()`; single-
+    /// Set the execution engine for bulk runs. Takes effect
+    /// in the next `run()` (live switching between chunks is
+    /// therefore safe, guest state carried over); single-
     /// stepping (`step_hart`) and tracing never use the JIT
-    /// because blocks are off there anyway.
-    pub fn set_jit(&mut self, jit: bool) {
-        self.jit = jit;
+    /// because blocks are off there anyway. Switching engine
+    /// does not clear the JIT + diff checked count or last
+    /// divergence — those are since-load evidence, cleared
+    /// by load/reset/restore.
+    pub fn set_engine(&mut self, engine: ExecutionEngine) {
+        self.engine = engine;
     }
 
-    /// Is the JIT enabled?
+    /// The configured execution engine for bulk runs.
+    pub fn engine(&self) -> ExecutionEngine {
+        self.engine
+    }
+
+    /// Enable or disable the plain JIT (Stage 9, `--jit`):
+    /// compatibility wrapper over [`Self::set_engine`].
+    pub fn set_jit(&mut self, jit: bool) {
+        self.engine = if jit {
+            ExecutionEngine::Jit
+        } else {
+            ExecutionEngine::Interpreter
+        };
+    }
+
+    /// Is native JIT execution requested (plain JIT or
+    /// JIT + diff)?
     pub fn is_jit(&self) -> bool {
-        self.jit
+        self.engine.uses_jit()
+    }
+
+    /// Is JIT + diff lockstep checking requested?
+    pub fn is_jit_diff(&self) -> bool {
+        self.engine.is_diff()
+    }
+
+    /// Derive every hart's block/JIT/diff flags from the
+    /// configured engine for a bulk run.
+    fn apply_engine_flags(&mut self, blocks: bool) {
+        self.cpu.block_enabled = blocks;
+        self.cpu.jit_enabled = self.engine.uses_jit();
+        self.cpu.jit_diff_enabled = self.engine.is_diff();
+        for c in &mut self.extra_cpus {
+            c.block_enabled = blocks;
+            c.jit_enabled = self.engine.uses_jit();
+            c.jit_diff_enabled = self.engine.is_diff();
+        }
     }
 
     /// Is parallel mode enabled?
@@ -1094,15 +1192,19 @@ impl SystemEmulator {
     /// block (or a JIT block) can retire straight through a
     /// breakpoint pc without the pc ever being observed at a
     /// step boundary, so exact stops need one instruction per
-    /// step. `run()` re-derives both flags from its options on
-    /// the next bulk run, so this never leaks into normal
-    /// execution.
+    /// step. JIT + diff is off here too — exact stepping is
+    /// interpreter execution, so there is no native result to
+    /// check. `run()` re-derives the flags from the
+    /// configured engine on the next bulk run, so this never
+    /// leaks into normal execution.
     pub fn set_debug_execution(&mut self, blocks: bool, jit: bool) {
         self.cpu.block_enabled = blocks;
         self.cpu.jit_enabled = jit;
+        self.cpu.jit_diff_enabled = false;
         for c in &mut self.extra_cpus {
             c.block_enabled = blocks;
             c.jit_enabled = jit;
+            c.jit_diff_enabled = false;
         }
     }
 
@@ -1124,6 +1226,10 @@ impl SystemEmulator {
             s.jit_blocks_run += js.blocks_run;
             s.jit_instrs_run += js.instrs_run;
             s.jit_fallbacks += js.fallbacks;
+            s.jit_diff_checked += cpu.jit_diff_checked;
+            if s.jit_diff_divergence.is_none() {
+                s.jit_diff_divergence = cpu.jit_diff_divergence.clone();
+            }
         }
         s
     }
@@ -1345,6 +1451,7 @@ impl SystemEmulator {
         self.cpu.instret = 0;
         self.cpu.halted = false;
         self.cpu.wfi = false;
+        self.cpu.reset_jit_diff_state();
         self.cpu.set_reg(2, RAM_BASE + self.ram_size - 16);
         for cpu in &mut self.extra_cpus {
             cpu.regs = [0; 32];
@@ -1359,6 +1466,7 @@ impl SystemEmulator {
             cpu.instret = 0;
             cpu.halted = false;
             cpu.wfi = false;
+            cpu.reset_jit_diff_state();
         }
         self.shared.bus.reset_hart_states();
         for slot in &self.shared.mtip_forwarded_mtimecmp {
@@ -1854,6 +1962,12 @@ impl SystemEmulator {
             cpu.vec.vxrm = saved.vxrm;
             cpu.virt = saved.virt;
             cpu.block_enabled = false;
+            cpu.jit_enabled = false;
+            cpu.jit_diff_enabled = false;
+            // Diff counters/report are session evidence, not
+            // guest state: a restore starts a fresh count
+            // rather than resurrecting a stale report.
+            cpu.reset_jit_diff_state();
             cpu.retired_this_step = 0;
             // Re-sync the translating bus from the restored CSRs,
             // then drop the derived caches: the TLB and the decode
@@ -2009,17 +2123,24 @@ impl SystemEmulator {
                 steps: 0,
             };
         }
+        if opts.trace && self.engine.is_diff() {
+            // Tracing forces single-step interpreter execution;
+            // silently running unchecked would make JIT + diff
+            // a dead flag. Fail fast instead.
+            return SystemRunResult {
+                outcome: SystemOutcome::Failed(
+                    "JIT + diff cannot be used with tracing (tracing forces exact interpreter stepping)"
+                        .to_string(),
+                ),
+                steps: 0,
+            };
+        }
         // Blocks (the inline straight-line loop in `Cpu::step`) are
         // on for bulk runs and off for tracing — a trace must show
         // every instruction, and a block retires up to 32 per step.
         // Single-stepping (`step_hart`) clears the flag itself.
         let blocks = !opts.trace;
-        self.cpu.block_enabled = blocks;
-        self.cpu.jit_enabled = self.jit;
-        for c in &mut self.extra_cpus {
-            c.block_enabled = blocks;
-            c.jit_enabled = self.jit;
-        }
+        self.apply_engine_flags(blocks);
         if self.parallel {
             self.run_parallel(opts)
         } else {
@@ -2657,6 +2778,18 @@ impl SystemEmulator {
     /// Single-threaded only: `--parallel` is ignored here (the
     /// stub steps the harts round-robin itself), with a warning.
     pub fn run_gdb(&mut self, opts: SystemRunOptions, port: u16) -> SystemRunResult {
+        if self.engine.is_diff() {
+            // The stub owns execution and single-steps exactly;
+            // there is no bulk native execution to check.
+            // Refuse rather than silently run unchecked.
+            return SystemRunResult {
+                outcome: SystemOutcome::Failed(
+                    "JIT + diff cannot be used with the GDB stub (exact stepping forces the interpreter)"
+                        .to_string(),
+                ),
+                steps: 0,
+            };
+        }
         if self.parallel {
             eprintln!(
                 "rv64-emu: --parallel is ignored with --gdb-port (the GDB stub steps harts round-robin)"
@@ -2664,12 +2797,7 @@ impl SystemEmulator {
             self.parallel = false;
         }
         let blocks = !opts.trace;
-        self.cpu.block_enabled = blocks;
-        self.cpu.jit_enabled = self.jit;
-        for c in &mut self.extra_cpus {
-            c.block_enabled = blocks;
-            c.jit_enabled = self.jit;
-        }
+        self.apply_engine_flags(blocks);
         let mut server = match GdbServer::listen(port) {
             Ok(s) => s,
             Err(e) => {
@@ -4609,6 +4737,66 @@ mod tests {
         // the interpreter, so the JIT path needs the same
         // proof, not an assumption.
         run_calibrate_converge(true);
+    }
+
+    #[test]
+    fn jit_diff_system_run_checks_and_reset_clears_count() {
+        // Pure-integer loop (50 iterations) then the halt
+        // sequence. The halt block contains ebreak, so it
+        // falls back whole-block and is unchecked; the loop
+        // instructions are the checked ones.
+        let mut blob = vec![0u8; 0x40];
+        put32(&mut blob, 0x00, enc_addi(1, 0, 0)); // x1 = 0
+        put32(&mut blob, 0x04, enc_addi(2, 0, 50)); // x2 = 50
+        put32(&mut blob, 0x08, enc_addi(1, 1, 1)); // loop: x1 += 1
+        put32(&mut blob, 0x0c, enc_add(3, 3, 1)); // x3 += x1
+        put32(&mut blob, 0x10, enc_bne(1, 2, -8)); // bne x1, x2, loop
+        put_halt(&mut blob, 0x14, 7);
+
+        let mut emu = SystemEmulator::with_default_ram();
+        assert!(emu.load_binary(&blob, RAM_BASE));
+        emu.set_engine(ExecutionEngine::JitDiff);
+        assert!(emu.is_jit());
+        assert!(emu.is_jit_diff());
+        let result = emu.run(SystemRunOptions {
+            max_steps: 100_000,
+            trace: false,
+        });
+        assert_eq!(result.outcome, SystemOutcome::Halted(7));
+        assert_eq!(emu.cpu.reg(3), 1275);
+        let stats = emu.perf_stats();
+        assert!(stats.jit_diff_divergence.is_none());
+        if rv_core::jit_backend_available() {
+            // 2 setup + 50 * (addi + add + bne); halt block
+            // fallback unchecked.
+            assert_eq!(stats.jit_diff_checked, 152);
+        } else {
+            assert_eq!(stats.jit_diff_checked, 0);
+        }
+
+        // Tracing + diff is refused, never silently unchecked.
+        let traced = emu.run(SystemRunOptions {
+            max_steps: 10,
+            trace: true,
+        });
+        assert_eq!(traced.steps, 0);
+        assert!(
+            matches!(&traced.outcome, SystemOutcome::Failed(msg) if msg.contains("tracing")),
+            "{:?}",
+            traced.outcome
+        );
+
+        // Reload clears the since-load count; plain
+        // interpreter execution does not check anything.
+        assert!(emu.load_binary(&blob, RAM_BASE));
+        assert_eq!(emu.perf_stats().jit_diff_checked, 0);
+        emu.set_engine(ExecutionEngine::Interpreter);
+        let result = emu.run(SystemRunOptions {
+            max_steps: 100_000,
+            trace: false,
+        });
+        assert_eq!(result.outcome, SystemOutcome::Halted(7));
+        assert_eq!(emu.perf_stats().jit_diff_checked, 0);
     }
 
     fn run_calibrate_converge(jit: bool) {

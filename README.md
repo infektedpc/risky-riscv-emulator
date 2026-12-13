@@ -193,6 +193,31 @@ range when the run ends — the RISCOF/ACT signature dump.
   `jit_fallbacks`). Tracing and single-stepping never use
   the JIT (blocks are off there). See `ROUNDLOG.md`
   Stage 9.
+- JIT + diff (`--jit-diff`, implies `--jit`; system/kernel/
+  snapshot loads only, Linux x86-64 only): every native
+  instruction is checked in lockstep against the
+  interpreter executing the same instruction from the same
+  state, comparing exit PC and all 32 GPRs (lowered
+  RV64IM ALU/control cannot write FPRs/CSRs, so those are
+  not compared). Granularity is per instruction. Only
+  JIT-lowered instructions are checked: a block containing
+  a load/store/AMO/CSR/FP/vector/B/trap op falls back
+  whole-block to the interpreter in both engines, cannot
+  diverge, and is unchecked. Diff mode therefore catches
+  JIT bugs — including a JIT-built bad pointer — but not
+  bugs shared with the interpreter or in fallback ops. It
+  runs at interpreter speed or slower. On the first
+  disagreement the guest stops with the divergent
+  instruction uncommitted, a report prints (hart, step,
+  checked count, PC, encoding, decoded instruction,
+  JIT vs interpreter PC and differing registers), and the
+  CLI exits 70. `--stats` adds `jit_diff_checked`.
+  `--jit-diff` refuses `--trace`, `--gdb-port`, user mode,
+  and hosts with no native backend rather than running
+  unchecked. The GUI Engine dropdown offers the same mode
+  as Interpreter / JIT / JIT + diff, with the Performance
+  differential card showing the checked count and last
+  divergence.
 - Snapshots / checkpoints (Stage 2): full CPU + RAM + device
   state to a versioned file (`--snapshot-at` /
   `--snapshot-save` / `--snapshot-load`); the TLB and decode

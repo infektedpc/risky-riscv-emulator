@@ -8,7 +8,7 @@
 //! simultaneous machines later are an extension, not a rewrite.
 //!
 //! The config schema is defined complete now — every field the
-//! later stages need (Hardware device tree, engine toggle,
+//! later stages need (Hardware device tree, Engine dropdown,
 //! checkpoints) is already here, so no stage has to migrate the
 //! file. Persistence is one JSON file under the XDG config dir,
 //! versioned, tolerant of unknown fields (a newer GUI's file
@@ -106,24 +106,76 @@ impl LoadKind {
 }
 
 /// Execution engine for system-mode guests.
+///
+/// Serialized kebab-case: `interpreter`, `jit`, `jit-diff`.
+/// Older saved configs carry only the first two and still
+/// load unchanged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum Engine {
     #[default]
     Interpreter,
     Jit,
+    /// JIT with per-instruction lockstep checking against
+    /// the interpreter. Only JIT-lowered integer
+    /// instructions are checked; fallback blocks are not.
+    /// Runs at interpreter speed or slower.
+    JitDiff,
 }
 
 impl Engine {
+    /// Dropdown order (Erin's mockup): Interpreter / JIT /
+    /// JIT + diff.
+    pub const ALL: [Engine; 3] = [Engine::Interpreter, Engine::Jit, Engine::JitDiff];
+
     pub const fn label(self) -> &'static str {
         match self {
             Engine::Interpreter => "Interpreter",
             Engine::Jit => "JIT",
+            Engine::JitDiff => "JIT + diff",
         }
     }
 
+    pub const fn index(self) -> usize {
+        match self {
+            Engine::Interpreter => 0,
+            Engine::Jit => 1,
+            Engine::JitDiff => 2,
+        }
+    }
+
+    pub const fn from_index(index: usize) -> Engine {
+        match index {
+            1 => Engine::Jit,
+            2 => Engine::JitDiff,
+            _ => Engine::Interpreter,
+        }
+    }
+
+    /// True when native JIT execution is requested (plain
+    /// JIT or JIT + diff).
     pub fn is_jit(self) -> bool {
-        matches!(self, Engine::Jit)
+        matches!(self, Engine::Jit | Engine::JitDiff)
+    }
+
+    pub fn is_diff(self) -> bool {
+        matches!(self, Engine::JitDiff)
+    }
+
+    pub fn to_system(self) -> rv_devices::ExecutionEngine {
+        match self {
+            Engine::Interpreter => rv_devices::ExecutionEngine::Interpreter,
+            Engine::Jit => rv_devices::ExecutionEngine::Jit,
+            Engine::JitDiff => rv_devices::ExecutionEngine::JitDiff,
+        }
+    }
+
+    pub fn from_system(engine: rv_devices::ExecutionEngine) -> Engine {
+        match engine {
+            rv_devices::ExecutionEngine::Interpreter => Engine::Interpreter,
+            rv_devices::ExecutionEngine::Jit => Engine::Jit,
+            rv_devices::ExecutionEngine::JitDiff => Engine::JitDiff,
+        }
     }
 }
 
@@ -336,7 +388,7 @@ impl MachineConfig {
         Ok(MachineSettings {
             ram_size: self.ram_mb * 1024 * 1024,
             harts: self.harts.clamp(1, 16) as usize,
-            jit: self.engine.is_jit(),
+            engine: self.engine,
             net_backend: self.net_backend.to_device(),
             net_mac: parse_mac(&self.net_mac)?,
             sound_backend: self.sound_backend.to_device(),
@@ -354,8 +406,8 @@ pub struct MachineSettings {
     pub ram_size: u64,
     /// Hart count, 1..=16.
     pub harts: usize,
-    /// Run the JIT instead of the interpreter.
-    pub jit: bool,
+    /// Execution engine for bulk system-mode runs.
+    pub engine: Engine,
     pub net_backend: rv_devices::NetBackend,
     pub net_mac: [u8; 6],
     pub sound_backend: rv_devices::SoundBackend,
@@ -366,7 +418,7 @@ impl Default for MachineSettings {
         Self {
             ram_size: rv_devices::RAM_SIZE_DEFAULT,
             harts: 1,
-            jit: false,
+            engine: Engine::Interpreter,
             net_backend: rv_devices::NetBackend::Gateway,
             net_mac: rv_devices::VIRTIO_NET_DEFAULT_MAC,
             sound_backend: rv_devices::SoundBackend::Sink,
@@ -733,6 +785,54 @@ mod tests {
     }
 
     #[test]
+    fn engine_variants_round_trip_and_old_configs_load() {
+        // New variant persists as jit-diff and round-trips.
+        let path = temp_path("engine-diff");
+        let mut cfg = MachineConfig::new("diffy".to_string(), LoadKind::Kernel);
+        cfg.engine = Engine::JitDiff;
+        save_machines(&path, &[Machine::new(cfg)], 0).expect("save must work");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"jit-diff\""), "{text}");
+        let loaded = load_machines(&path);
+        assert!(loaded.warning.is_none(), "warning: {:?}", loaded.warning);
+        assert_eq!(loaded.machines[0].config.engine, Engine::JitDiff);
+        assert_eq!(
+            loaded.machines[0].config.settings().unwrap().engine,
+            Engine::JitDiff
+        );
+        std::fs::remove_file(&path).unwrap();
+
+        // Old saved configs with interpreter / jit still load.
+        for (tag, json_engine, want) in [
+            ("engine-old-interp", "interpreter", Engine::Interpreter),
+            ("engine-old-jit", "jit", Engine::Jit),
+        ] {
+            let path = temp_path(tag);
+            std::fs::write(
+                &path,
+                format!(
+                    r#"{{"version":1,"active":0,"machines":[{{"name":"old","kind":"kernel","engine":"{json_engine}"}}]}}"#
+                ),
+            )
+            .unwrap();
+            let loaded = load_machines(&path);
+            assert!(loaded.warning.is_none(), "warning: {:?}", loaded.warning);
+            assert_eq!(loaded.machines[0].config.engine, want);
+            std::fs::remove_file(&path).unwrap();
+        }
+
+        // Dropdown index mapping is the mockup order.
+        assert_eq!(
+            Engine::ALL.map(|e| e.label()),
+            ["Interpreter", "JIT", "JIT + diff"]
+        );
+        for engine in Engine::ALL {
+            assert_eq!(Engine::from_index(engine.index()), engine);
+            assert_eq!(Engine::from_system(engine.to_system()), engine);
+        }
+    }
+
+    #[test]
     fn hand_edited_out_of_range_values_clamp() {
         let path = temp_path("clamp");
         std::fs::write(
@@ -777,7 +877,7 @@ mod tests {
         let s = machines[0].config.settings().expect("valid config");
         assert_eq!(s.ram_size, 512 * 1024 * 1024);
         assert_eq!(s.harts, 4);
-        assert!(s.jit);
+        assert_eq!(s.engine, Engine::Jit);
         assert_eq!(s.net_backend, rv_devices::NetBackend::Loopback);
         assert_eq!(s.net_mac, [0x52, 0x54, 0x00, 0xaa, 0xbb, 0xcc]);
         assert_eq!(

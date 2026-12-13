@@ -297,6 +297,19 @@ impl UserEmulator {
                     // WFI with no device to wake it: keep stepping
                     // against the budget (the run ends at MaxSteps).
                 }
+                StepOutcome::JitDiffDiverged => {
+                    // User mode never enables the JIT or diff
+                    // checking, so this cannot happen; if a
+                    // future change wires it up, stop rather
+                    // than continue past a known divergence.
+                    return RunResult {
+                        outcome: RunOutcome::Trapped(Trap::new(
+                            TrapKind::IllegalInstruction,
+                            self.cpu.pc,
+                        )),
+                        steps: steps + 1,
+                    };
+                }
                 StepOutcome::Halted => {
                     return RunResult {
                         outcome: RunOutcome::Ebreak,

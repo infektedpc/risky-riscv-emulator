@@ -610,10 +610,28 @@ impl HardwarePane {
 
     fn harts_editor<'a>(&self, ctx: &Ctx<'a>) -> Element<'a, Message> {
         let cfg = ctx.config;
-        const ENGINES: &[&str] = &[Engine::Interpreter.label(), Engine::Jit.label()];
-        let selected = match cfg.engine {
-            Engine::Interpreter => 0,
-            Engine::Jit => 1,
+        const ENGINES: &[&str] = &[
+            Engine::ALL[0].label(),
+            Engine::ALL[1].label(),
+            Engine::ALL[2].label(),
+        ];
+        let selected = cfg.engine.index();
+        let engine_blurb = match cfg.engine {
+            Engine::Interpreter => "interpreter executes everything; JIT is off".to_string(),
+            Engine::Jit => {
+                "JIT runs pure-integer blocks natively; interpreter is the fallback".to_string()
+            }
+            Engine::JitDiff => "checks each native integer instruction against the interpreter; \
+                 interpreter speed or slower; fallback ops unchecked"
+                .to_string(),
+        };
+        let engine_blurb = if cfg.engine.is_jit() && !rv_core::jit_backend_available() {
+            format!(
+                "{engine_blurb} — native JIT backend unavailable on this host, \
+                 so the interpreter executes"
+            )
+        } else {
+            engine_blurb
         };
         let mut rows: Vec<Element<'a, Message>> = vec![
             Self::labeled(
@@ -643,18 +661,16 @@ impl HardwarePane {
                     widget::dropdown(ENGINES, Some(selected), Message::EngineSelected)
                         .width(Length::Fixed(220.0))
                         .into(),
-                    widget::text(
-                        "JIT runs pure-integer blocks natively; interpreter is the oracle",
-                    )
-                    .size(12)
-                    .class(theme::text_color(theme::APP_MUTED))
-                    .into(),
+                    widget::text(engine_blurb)
+                        .size(12)
+                        .class(theme::text_color(theme::APP_MUTED))
+                        .into(),
                 ])
                 .spacing(8)
                 .align_y(cosmic::iced::Alignment::Center)
                 .into(),
             ),
-            Self::hint("Hart count applies when the machine loads. Engine switches live (toolbar toggle too); armed breakpoints keep exact stepping."),
+            Self::hint("Hart count applies when the machine loads. Engine switches live (toolbar dropdown too); armed breakpoints and GDB sessions keep exact stepping, so JIT + diff does not check then."),
         ];
         if ctx.status.loaded {
             let s = ctx.status;

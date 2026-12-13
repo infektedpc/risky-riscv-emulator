@@ -56,6 +56,25 @@
 //!   feature off, [`JitCache::run_block`] always returns
 //!   `None` and the interpreter runs everything — the same
 //!   code paths, the same results.
+//! * JIT + diff mode (`--jit-diff` / the GUI's third Engine
+//!   option) is a lockstep check of native code against the
+//!   interpreter. The CPU caps each native call at one
+//!   instruction, shadow-executes that same decoded
+//!   instruction through the interpreter from the same
+//!   pre-state, and compares the exit pc plus all 32 GPRs.
+//!   That per-instruction granularity is possible because
+//!   native code checks its retired-instruction budget at
+//!   every instruction label. Only instructions in a block
+//!   the JIT actually lowers are checked: a block containing
+//!   a load/store/AMO/CSR/FP/vector/B/trap instruction falls
+//!   back whole-block to the identical interpreter path, so
+//!   those instructions cannot diverge between engines and
+//!   are not differentially checked. FPRs and CSRs are not
+//!   compared because lowered RV64IM ALU/control code cannot
+//!   write them. Diff mode therefore catches JIT lowering /
+//!   code-generation bugs, but not bugs shared with the
+//!   interpreter or bugs in fallback execution. It runs at
+//!   interpreter speed or slower.
 //! * Executable memory comes from `mmap` with
 //!   `PROT_READ|PROT_WRITE|PROT_EXEC` via a direct syscall
 //!   (no libc, no new dependency — `rv-core` stays zero
@@ -134,6 +153,104 @@ pub struct JitStats {
     pub blocks_run: u64,
     /// Guest instructions actually executed natively.
     pub instrs_run: u64,
+}
+
+/// True when this build/host has the native JIT backend
+/// (Linux x86-64 with the `jit` feature). Frontends use this
+/// to state honestly when a configured JIT / JIT + diff
+/// engine will actually execute on the interpreter.
+pub const fn jit_backend_available() -> bool {
+    cfg!(all(
+        feature = "jit",
+        target_os = "linux",
+        target_arch = "x86_64"
+    ))
+}
+
+/// One GPR whose JIT and interpreter results differ in a
+/// [`JitDiffDivergence`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JitDiffRegister {
+    /// Register index, 0..=31.
+    pub index: usize,
+    /// Value produced by native code.
+    pub jit: u64,
+    /// Value produced by shadow interpreter execution.
+    pub interpreter: u64,
+}
+
+/// First disagreement found by JIT + diff lockstep checking.
+///
+/// The CPU stops cleanly with the divergent instruction not
+/// committed: architectural registers and pc are restored to
+/// the pre-instruction state, so the guest remains
+/// inspectable at `pc`. `checked_before` is the number of
+/// native instructions that agreed before this one;
+/// `instret_before` is the hart's retired-instruction count
+/// before this instruction. Together with `hart`, the
+/// instruction address/encoding, and the engine mode named
+/// in the `Display` form, that is the reproduction context.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JitDiffDivergence {
+    pub hart: usize,
+    pub pc: u64,
+    /// Instruction encoding. For a compressed instruction
+    /// this is the expanded 32-bit encoding the decoder and
+    /// JIT consumed; `len` distinguishes that case (2).
+    pub raw: u32,
+    pub len: u64,
+    pub instruction: crate::decode::Instruction,
+    pub jit_pc: u64,
+    pub interpreter_pc: u64,
+    /// Instructions native code claimed to retire for the
+    /// checked unit. Diff mode budgets one, so anything else
+    /// is itself a divergence.
+    pub jit_retired: u64,
+    /// Shadow interpreter outcome: normally `next`; anything
+    /// else means the interpreter trapped / ecalled /
+    /// ebreaked on an instruction the JIT retired.
+    pub interpreter_outcome: String,
+    pub registers: Vec<JitDiffRegister>,
+    pub checked_before: u64,
+    pub instret_before: u64,
+}
+
+impl std::fmt::Display for JitDiffDivergence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const REG_NAMES: [&str; 32] = [
+            "zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0", "s1", "a0", "a1", "a2", "a3",
+            "a4", "a5", "a6", "a7", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11",
+            "t3", "t4", "t5", "t6",
+        ];
+        write!(
+            f,
+            "JIT + diff divergence: engine=JIT + diff hart={} step={} checked_before={} pc={:#x} encoding={:#010x} len={} instruction={:?} jit_pc={:#x} interpreter_pc={:#x} jit_retired={} interpreter_outcome={}",
+            self.hart,
+            self.instret_before,
+            self.checked_before,
+            self.pc,
+            self.raw,
+            self.len,
+            self.instruction,
+            self.jit_pc,
+            self.interpreter_pc,
+            self.jit_retired,
+            self.interpreter_outcome,
+        )?;
+        if self.registers.is_empty() {
+            write!(f, "; registers agree")?;
+        } else {
+            for reg in &self.registers {
+                let name = REG_NAMES.get(reg.index).copied().unwrap_or("x?");
+                write!(
+                    f,
+                    "; x{} ({}) JIT={:#018x} interpreter={:#018x}",
+                    reg.index, name, reg.jit, reg.interpreter
+                )?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Direct-mapped compiled-block cache size (power of two).

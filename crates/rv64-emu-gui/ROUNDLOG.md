@@ -17,6 +17,72 @@ push manifest; it is regenerable from
 `riscv-emulator-android/sample/hello/hello.elf`. `target/` is never
 pushed.
 
+## Engine dropdown + JIT + diff vs interpreter (2026-12-12)
+
+Erin chose "Diff vs interpreter first" — an explicit
+change to her mockup spec, which labelled the third
+Engine option "JIT + diff vs QEMU"; QEMU diff is
+deferred. Local only, uncommitted, on top of `702f462`.
+Core harness/CLI details are in the root ROUNDLOG entry
+of the same date; this entry covers the GUI surface.
+
+- Engine is the mockup's 3-option dropdown
+  (Interpreter / JIT / JIT + diff) in the toolbar and
+  Hardware → Harts, replacing the JIT/Interpreter toggle
+  buttons. Order/index/labels come from
+  `Engine::ALL`; both dropdowns share the shell's
+  `set_engine`, so switching stays live on a loaded
+  system guest (thread applies it between chunks, guest
+  state carried over, stored load spec updated so Reset
+  keeps the engine).
+- Config: `Engine::JitDiff` persists as `"jit-diff"`;
+  old saved configs with `"interpreter"`/`"jit"` still
+  load (round-trip test covers both). Machine settings
+  carry the full engine to the emulator thread instead
+  of a `jit: bool`.
+- Effective-engine honesty extended: user mode, armed
+  breakpoints/watchpoints/run-until, and GDB sessions
+  force exact stepping (interpreter, no checking); a
+  host/build with no native JIT backend (non-Linux-
+  x86-64) executes JIT/JIT + diff as the interpreter and
+  says so in the note, the Hardware blurb, and
+  Performance. Selecting JIT + diff notes that checking
+  runs at interpreter speed or slower and fallback ops
+  are unchecked. The dropdown stays usable during
+  GDB/debug (selection noted, takes effect after);
+  a checkpoint in flight still refuses the change.
+- Performance differential card is live (was the honest
+  "no live harness" placeholder): since-load checked
+  count + "in sync" while JIT + diff is effective,
+  `DIVERGED` + the full last-divergence report (GUI
+  disassembly line, then the core report), "not
+  checking" when JIT + diff is configured but not
+  effective, and "off" otherwise. Status snapshots carry
+  engine + checked count + divergence from the thread;
+  a divergence finish is surfaced as an error note.
+  Card states are a pure helper with unit tests.
+- Tests: config round-trip incl. old configs, dropdown
+  index/order/system mapping, effective-engine truth
+  table extended (JitDiff × user/debug/GDB/no-backend/
+  nothing-loaded), live dropdown switching
+  Interpreter→JIT→JIT + diff→Interpreter on a loaded
+  guest with persistence and honest notes, emu-thread
+  live switch to JIT + diff on a pure-integer loop guest
+  asserting a checked count in status (demo hello's
+  blocks all fall back and would check nothing), and
+  diff-card state tests.
+- Verification (sandbox, no display): baseline
+  `cargo test -p rv64-emu-gui` 168 passed / 0 failed →
+  170 passed / 0 failed. `cargo build -p rv64-emu-gui`
+  clean, `cargo fmt --check` clean, clippy clean for
+  this crate. Core/devices/CLI counts are in the root
+  ROUNDLOG entry.
+- Owed on Joel's box (Wayland visual proof): dropdown
+  renders and switches, a real guest in JIT + diff with
+  the Performance checked count growing, divergence
+  card/report if one ever fires. Nothing pushed,
+  nothing committed; Erin approves any push.
+
 ## Full serial/console output, follow-the-tail scroll, earlycon defaults (2026-12-12)
 
 Erin's follow-ups ("Show the full serial output", "Add

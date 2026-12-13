@@ -4300,3 +4300,114 @@ Local only, uncommitted, on top of `8f6376e`. See the GUI
 ROUNDLOG entry of the same date for the accompanying
 default-bootargs (`console=ttyS0 console=hvc0`) and
 Display-attached-at-startup changes.
+
+## JIT + diff vs interpreter (2026-12-12)
+
+Erin chose "Diff vs interpreter first" — an explicit
+change to her GUI mockup spec, which labelled the third
+Engine option "JIT + diff vs QEMU". QEMU diff is
+deferred; this harness diffs the JIT against risky's own
+interpreter, which is kept as oracle. Local only,
+uncommitted, on top of `702f462`; Erin approves any push
+after the report.
+
+Harness (`rv-core`): per-instruction lockstep. In diff
+mode the native budget is forced to 1; each JIT-compiled
+instruction runs natively from a snapshotted GPR/PC
+state, the pre-state is restored, the same decoded
+instruction is shadow-executed through the interpreter,
+and exit PC + all 32 GPRs are compared. FPRs/CSRs are
+not compared because lowered RV64IM ALU/control cannot
+write them. Coverage is honest: only JIT-lowered
+instructions (Lui/Auipc, block-final Jal/Jalr/Branch,
+core OpImm/OpImmW/Op/OpW) are checked. A block
+containing any load/store/AMO/CSR/fence/FP/vector/
+B/Zicond/ECALL/EBREAK/trap op falls back whole-block to
+the interpreter in both engines, cannot diverge, and is
+unchecked and uncounted. So this catches JIT bugs —
+including the never-ruled-out class where JIT integer
+ops built the poisoned `0x89abcdef…` pointer in the
+Linux `shmem_init` panic — but not bugs shared with the
+interpreter or in fallback ops. Plain JIT/interpreter
+paths are unchanged when diff is off (one flag check).
+Diff mode runs at interpreter speed or slower.
+
+First divergence stops the guest cleanly with the
+divergent instruction uncommitted (registers/PC restored
+to pre-instruction state, CPU halted at that PC,
+`instret` excludes it, checked count includes it). The
+report carries engine mode, hart, step count, checked
+count before it, PC, raw encoding (expanded 32-bit form
+for compressed), length, decoded instruction, JIT vs
+interpreter exit PCs, native retired count, interpreter
+outcome, and each differing register as
+`xN (abi) JIT=… interpreter=…` (or "registers agree" for
+a PC/outcome-only divergence). A test-only fault hook
+XORs a mask into a native GPR result before comparison;
+the fault-injection test proves catch/stop/report.
+Agreement tests: core 100-iteration addi/add/mul/bne
+loop checks every native instruction (>300 checked,
+checked == instret); fallback-block test checks exactly
+4 of 9 retired; system test checks exactly 152
+(2 setup + 50×3), halt fallback unchecked, trace+diff
+refused, reload clears the count.
+
+System layer: `ExecutionEngine::{Interpreter,Jit,JitDiff}`
+replaces the `jit: bool`; `SystemOutcome::JitDiffDiverged`
+carries the boxed report; `PerfStats` gains
+`jit_diff_checked` + first divergence across harts.
+Sequential and parallel runners share the outcome
+mapping, so parallel diff checks per hart and the first
+divergence stops the run. Debug exact stepping and GDB
+sessions disable/refuse diff rather than running
+unchecked; trace+diff is refused. Checked count/report
+are since-load session evidence: cleared by load/reset/
+snapshot-restore, preserved across engine switches,
+secondary-hart start, and non-retentive resume; not
+serialized in snapshots.
+
+CLI: `--jit-diff` (implies JIT; `--system`/`--kernel`/
+`--snapshot-load` only; Linux x86-64 only, refused
+elsewhere; refuses `--trace` and `--gdb-port`). On
+divergence it prints the report plus the
+stopped/not-committed message and checked count, honors
+`--dump-regs`, and exits 70. `--stats` adds
+`jit_diff_checked`. Help text states coverage and speed
+honesty.
+
+GUI: Engine is now the mockup's 3-option dropdown
+(Interpreter / JIT / JIT + diff) in the toolbar and
+Hardware → Harts, replacing the toggle buttons, live on
+a loaded system guest. Config persists as `jit-diff`;
+old `interpreter`/`jit` configs still load. Effective-
+engine notes stay honest for user mode, armed debug
+stops, GDB sessions, nothing loaded, and hosts with no
+native backend (interpreter executes, nothing checked).
+The Performance differential card is live: checked count
++ "in sync", `DIVERGED` + last report, "not checking"
+when configured but not effective, or "off". Selecting
+JIT + diff notes interpreter-speed-or-slower and
+fallback-unchecked. See the GUI ROUNDLOG entry.
+
+Verification (sandbox): `cargo test -p rv-core`
+281 passed / 0 failed (was 278; +3 diff tests);
+`cargo test -p rv-devices --lib` 177 passed / 2 failed
+(was 176/2; same known hello.elf false positives);
+`cargo test -p rv64-emu-gui` 170 passed / 0 failed
+(was 168/0; +config round-trip, +diff-card states);
+`cargo test -p rv-cli` unit 11/0, differential 7/0,
+hello 7/0, system 3 passed / 2 failed (same hello.elf
+false positives). Builds of `rv-cli` + `rv64-emu-gui`
+clean, `cargo fmt --check` clean, clippy on touched
+crates shows only pre-existing warnings in untouched
+code (mmu doc list, bus collapsible-if, Clint Default,
+two system.rs test lints). No ISA/DTB/versions changes.
+
+Not done / owed: on-box verification on Joel's box
+after Erin approves the push and Joel pulls/builds —
+Wayland dropdown visual, a real guest (RustOS/Linux) in
+JIT + diff with the checked count growing, Performance
+card behaviour, and using diff mode in the Linux
+poisoned-pointer investigation to rule JIT integer ops
+in or out (fallback/shared bugs remain possible).
+Nothing pushed, nothing committed.

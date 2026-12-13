@@ -62,8 +62,8 @@ use crate::debug::{
     hexdump, parse_addr, parse_len, BreakpointCfg, DebugSnapshot, DebugStop, HartDebug,
     HartSummary, MemoryWindow, SnapshotRequest, WatchpointCfg,
 };
-use crate::disasm::disassemble;
-use crate::machine::MachineSettings;
+use crate::disasm::{disassemble, format_instr};
+use crate::machine::{Engine, MachineSettings};
 
 /// Which kind of guest is loaded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,10 +110,12 @@ pub struct DeviceState {
 /// total. `satp` is that hart's satp CSR (0 in user mode).
 /// `hart_instret` carries every hart's retired count (stage 6
 /// Performance: total throughput and per-hart shares are
-/// sums/deltas of these). `jit` is the
-/// engine flag the next bulk run will use — armed debug stops
-/// and GDB sessions force exact stepping regardless, which the
-/// shell derives from its own state.
+/// sums/deltas of these). `engine` is the engine the next
+/// bulk run will use — armed debug stops and GDB sessions
+/// force exact stepping regardless, which the shell derives
+/// from its own state. `jit_diff_checked` /
+/// `jit_diff_divergence` are the since-load JIT + diff
+/// evidence for the Performance card.
 #[derive(Debug, Clone)]
 pub struct StatusSnapshot {
     pub loaded: bool,
@@ -126,7 +128,9 @@ pub struct StatusSnapshot {
     pub pc: u64,
     pub privilege: String,
     pub hart_instret: Vec<u64>,
-    pub jit: bool,
+    pub engine: Engine,
+    pub jit_diff_checked: u64,
+    pub jit_diff_divergence: Option<String>,
     pub hart: usize,
     pub harts: usize,
     pub satp: u64,
@@ -143,7 +147,9 @@ impl StatusSnapshot {
             pc: 0,
             privilege: "—".to_string(),
             hart_instret: Vec::new(),
-            jit: false,
+            engine: Engine::Interpreter,
+            jit_diff_checked: 0,
+            jit_diff_divergence: None,
             hart: 0,
             harts: 0,
             satp: 0,
@@ -233,19 +239,20 @@ pub enum Command {
     /// button wires it yet — it exists for tests and a future toggle.
     #[allow(dead_code)]
     SetParallel(bool),
-    /// Stage 6: execution engine (toolbar toggle / Hardware
-    /// editor). Live on a loaded system-mode guest:
-    /// `set_jit` takes effect in the next chunk's `run()`,
-    /// so the switch lands between chunks with guest state
-    /// carried over. Armed debug stops keep forcing exact
-    /// stepping (blocks/JIT off) until disarmed — this only
-    /// changes what bulk runs use. The stored load spec is
-    /// updated so Reset/reload keeps the engine. User mode
-    /// has no JIT and nothing-loaded has no guest: the
-    /// machine config owns the choice and the next load
-    /// carries it. Replies with a status event.
+    /// Execution engine (toolbar dropdown / Hardware
+    /// editor): Interpreter, JIT, or JIT + diff. Live on a
+    /// loaded system-mode guest: `set_engine` takes effect
+    /// in the next chunk's `run()`, so the switch lands
+    /// between chunks with guest state carried over. Armed
+    /// debug stops keep forcing exact stepping (blocks/JIT/
+    /// diff off) until disarmed — this only changes what
+    /// bulk runs use. The stored load spec is updated so
+    /// Reset/reload keeps the engine. User mode has no JIT
+    /// and nothing-loaded has no guest: the machine config
+    /// owns the choice and the next load carries it.
+    /// Replies with a status event.
     SetEngine {
-        jit: bool,
+        engine: Engine,
     },
     /// Auto-pause after this many retired instructions (None = no
     /// budget). Default None.
@@ -569,6 +576,20 @@ enum ChunkOutcome {
     Suspended,
 }
 
+/// Full JIT + diff divergence report for the log and the
+/// Performance card: GUI disassembly first (the core report
+/// carries the expanded encoding for compressed
+/// instructions, so `format_instr` renders those correctly),
+/// then the structured core report.
+fn format_jit_diff_divergence(report: &rv_core::JitDiffDivergence) -> String {
+    format!(
+        "{} at {:#x}\n{}",
+        format_instr(report.pc, report.raw),
+        report.pc,
+        report
+    )
+}
+
 impl Loaded {
     /// Entry pc after the load.
     fn entry_pc(&self) -> u64 {
@@ -588,28 +609,38 @@ impl Loaded {
                 pc: e.cpu.pc,
                 privilege: format!("{:?}", e.cpu.privilege),
                 hart_instret: vec![e.cpu.instret],
-                jit: false,
+                engine: Engine::Interpreter,
+                jit_diff_checked: 0,
+                jit_diff_divergence: None,
                 hart: 0,
                 harts: 1,
                 satp: 0,
                 devices: DeviceState::default(),
             },
-            Loaded::System(e) => StatusSnapshot {
-                loaded: true,
-                running,
-                sleeping,
-                powered_off,
-                pc: e.cpu.pc,
-                privilege: format!("{:?}", e.cpu.privilege),
-                hart_instret: std::iter::once(e.cpu.instret)
-                    .chain(e.extra_cpus.iter().map(|c| c.instret))
-                    .collect(),
-                jit: e.is_jit(),
-                hart: 0,
-                harts: e.hart_count(),
-                satp: e.gdb_satp(0),
-                devices: device_state(e),
-            },
+            Loaded::System(e) => {
+                let stats = e.perf_stats();
+                StatusSnapshot {
+                    loaded: true,
+                    running,
+                    sleeping,
+                    powered_off,
+                    pc: e.cpu.pc,
+                    privilege: format!("{:?}", e.cpu.privilege),
+                    hart_instret: std::iter::once(e.cpu.instret)
+                        .chain(e.extra_cpus.iter().map(|c| c.instret))
+                        .collect(),
+                    engine: Engine::from_system(e.engine()),
+                    jit_diff_checked: stats.jit_diff_checked,
+                    jit_diff_divergence: stats
+                        .jit_diff_divergence
+                        .as_ref()
+                        .map(format_jit_diff_divergence),
+                    hart: 0,
+                    harts: e.hart_count(),
+                    satp: e.gdb_satp(0),
+                    devices: device_state(e),
+                }
+            }
         }
     }
 
@@ -648,6 +679,13 @@ impl Loaded {
                     SystemOutcome::PoweredOff => ChunkOutcome::PoweredOff,
                     SystemOutcome::Reboot { cold } => ChunkOutcome::Reboot { cold },
                     SystemOutcome::Suspended => ChunkOutcome::Suspended,
+                    SystemOutcome::JitDiffDiverged(report) => ChunkOutcome::Finished(
+                        None,
+                        format!(
+                            "JIT + diff diverged: {}",
+                            format_jit_diff_divergence(&report)
+                        ),
+                    ),
                     SystemOutcome::MaxSteps => ChunkOutcome::Running,
                     // The GUI never arms a snapshot checkpoint, so
                     // this cannot happen; treat it as still running.
@@ -955,7 +993,7 @@ impl ThreadState {
     fn build_system(&self, settings: &MachineSettings, disk: &Option<Vec<u8>>) -> SystemEmulator {
         let mut emu = SystemEmulator::with_harts(settings.ram_size, settings.harts);
         emu.set_parallel(self.parallel);
-        emu.set_jit(settings.jit);
+        emu.set_engine(settings.engine.to_system());
         if let Some(image) = disk {
             emu.load_disk(image.clone());
         }
@@ -1382,6 +1420,13 @@ impl ThreadState {
                     SystemOutcome::PoweredOff => ChunkOutcome::PoweredOff,
                     SystemOutcome::Reboot { cold } => ChunkOutcome::Reboot { cold },
                     SystemOutcome::Suspended => ChunkOutcome::Suspended,
+                    SystemOutcome::JitDiffDiverged(report) => ChunkOutcome::Finished(
+                        None,
+                        format!(
+                            "JIT + diff diverged: {}",
+                            format_jit_diff_divergence(&report)
+                        ),
+                    ),
                     _ => ChunkOutcome::Finished(None, "finished".to_string()),
                 };
                 let was_running = self.running;
@@ -1807,6 +1852,10 @@ impl ThreadState {
                     "guest suspended to RAM under GDB — Wake to resume".to_string()
                 }
                 SystemOutcome::Reboot { .. } => "guest requested a reboot under GDB".to_string(),
+                SystemOutcome::JitDiffDiverged(report) => format!(
+                    "JIT + diff diverged under GDB: {}",
+                    format_jit_diff_divergence(report)
+                ),
                 _ => "GDB session ended".to_string(),
             }
         };
@@ -1825,6 +1874,16 @@ impl ThreadState {
             }
             SystemOutcome::Reboot { cold } => {
                 self.land_chunk_outcome(ChunkOutcome::Reboot { cold }, false, tx);
+            }
+            SystemOutcome::JitDiffDiverged(report) => {
+                self.finish(
+                    None,
+                    format!(
+                        "JIT + diff diverged: {}",
+                        format_jit_diff_divergence(&report)
+                    ),
+                    tx,
+                );
             }
             _ => {
                 self.drain_output(tx);
@@ -2002,13 +2061,13 @@ impl ThreadState {
                     e.set_parallel(v);
                 }
             }
-            Command::SetEngine { jit } => {
+            Command::SetEngine { engine } => {
                 if let Some(Loaded::System(e)) = &mut self.loaded {
-                    e.set_jit(jit);
+                    e.set_engine(engine.to_system());
                 }
                 if let Some(spec) = &mut self.last_load {
                     if let Some(settings) = spec.settings_mut() {
-                        settings.jit = jit;
+                        settings.engine = engine;
                     }
                 }
                 self.send_status(tx);
@@ -2196,6 +2255,13 @@ impl ThreadState {
                                 SystemOutcome::PoweredOff => ChunkOutcome::PoweredOff,
                                 SystemOutcome::Reboot { cold } => ChunkOutcome::Reboot { cold },
                                 SystemOutcome::Suspended => ChunkOutcome::Suspended,
+                                SystemOutcome::JitDiffDiverged(report) => ChunkOutcome::Finished(
+                                    None,
+                                    format!(
+                                        "JIT + diff diverged: {}",
+                                        format_jit_diff_divergence(&report)
+                                    ),
+                                ),
                                 _ => ChunkOutcome::Finished(None, "finished".to_string()),
                             };
                             self.land_chunk_outcome(chunk, false, tx);
@@ -3084,7 +3150,7 @@ mod tests {
         let settings = MachineSettings {
             ram_size: 512 * 1024 * 1024,
             harts: 4,
-            jit: true,
+            engine: Engine::Jit,
             net_backend: rv_devices::NetBackend::Loopback,
             net_mac: [0x52, 0x54, 0x00, 0xaa, 0xbb, 0xcc],
             sound_backend: rv_devices::SoundBackend::Wav("/tmp/stage1.wav".to_string()),
@@ -3171,28 +3237,38 @@ mod tests {
 
     #[test]
     fn set_engine_switches_live_and_survives_reset() {
-        // Stage 6: the toolbar engine toggle is live on a
-        // loaded system guest — set_jit lands between chunks,
+        // The toolbar Engine dropdown is live on a loaded
+        // system guest — set_engine lands between chunks,
         // guest state carries over, and the stored load spec
-        // keeps the engine across Reset.
+        // keeps the engine across Reset. All three engines
+        // (Interpreter / JIT / JIT + diff) switch this way.
         let (tx, rx) = mpsc::channel::<Event>();
         let mut state = ThreadState::new(Arc::new(AtomicBool::new(false)));
         state.do_load(system_spec(demo_hello_bytes(), None), &tx);
         while rx.try_recv().is_ok() {}
-        let jit_of = |state: &mut ThreadState| match state.loaded.as_mut() {
-            Some(Loaded::System(emu)) => emu.is_jit(),
+        let engine_of = |state: &mut ThreadState| match state.loaded.as_mut() {
+            Some(Loaded::System(emu)) => Engine::from_system(emu.engine()),
             _ => panic!("expected a system-mode guest"),
         };
-        assert!(!jit_of(&mut state), "default settings: interpreter");
+        assert_eq!(
+            engine_of(&mut state),
+            Engine::Interpreter,
+            "default settings: interpreter"
+        );
 
         // Switch to JIT live; the status reply carries it.
-        state.handle(Command::SetEngine { jit: true }, &tx);
-        assert!(jit_of(&mut state), "live switch to JIT");
+        state.handle(
+            Command::SetEngine {
+                engine: Engine::Jit,
+            },
+            &tx,
+        );
+        assert_eq!(engine_of(&mut state), Engine::Jit, "live switch to JIT");
         let ev = rx.try_recv().expect("status reply");
         let Event::Status(s) = ev else {
             panic!("expected Status, got {ev:?}");
         };
-        assert!(s.jit, "status reports the JIT engine flag");
+        assert_eq!(s.engine, Engine::Jit, "status reports the engine");
 
         // The guest still runs to completion under the JIT
         // (interpreter fallback covers what it cannot compile).
@@ -3208,23 +3284,106 @@ mod tests {
 
         // Reset reloads from the stored spec: engine kept.
         state.handle(Command::Reset, &tx);
-        assert!(jit_of(&mut state), "Reset keeps the switched engine");
+        assert_eq!(engine_of(&mut state), Engine::Jit, "Reset keeps engine");
         while rx.try_recv().is_ok() {}
 
+        // Load a pure-integer loop guest (demo hello's blocks
+        // all fall back, so it would check nothing), switch
+        // to JIT + diff live and run: agreement, with a
+        // checked count in status on a native-backend host.
+        state.handle(Command::Stop, &tx);
+        while rx.try_recv().is_ok() {}
+        let mut words = vec![
+            testelf::addi(5, 0, 50),
+            testelf::addi(6, 0, 0),
+            testelf::addi(6, 6, 1),
+            0x0063_83b3, // add x7, x7, x6
+            0xfe53_1ce3, // bne x6, x5, -8
+        ];
+        words.extend(halt_words(0));
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let elf = testelf::build_elf(
+            0x8000_0000 + testelf::header_size(1),
+            &[testelf::SegmentSpec {
+                vaddr: 0x8000_0000,
+                flags: 7,
+                memsz: testelf::header_size(1) + code.len() as u64,
+                data: code,
+            }],
+        );
+        state.do_load(system_spec(elf, None), &tx);
+        while rx.try_recv().is_ok() {}
+        state.handle(
+            Command::SetEngine {
+                engine: Engine::JitDiff,
+            },
+            &tx,
+        );
+        assert_eq!(engine_of(&mut state), Engine::JitDiff);
+        while rx.try_recv().is_ok() {}
+        let mut finished = false;
+        for _ in 0..200 {
+            if state.run_some(1_000_000, &tx) {
+                finished = true;
+                break;
+            }
+        }
+        assert!(finished, "integer loop finishes under JIT + diff");
+        while rx.try_recv().is_ok() {}
+        state.send_status(&tx);
+        let ev = rx.try_recv().expect("status after diff run");
+        let Event::Status(s) = ev else {
+            panic!("expected Status, got {ev:?}");
+        };
+        assert_eq!(s.engine, Engine::JitDiff);
+        assert!(
+            s.jit_diff_divergence.is_none(),
+            "{:?}",
+            s.jit_diff_divergence
+        );
+        if rv_core::jit_backend_available() {
+            assert!(
+                s.jit_diff_checked > 100,
+                "checked={} pc={:#x} instret={:?} loaded={}",
+                s.jit_diff_checked,
+                s.pc,
+                s.hart_instret,
+                s.loaded
+            );
+        } else {
+            assert_eq!(s.jit_diff_checked, 0);
+        }
+
         // And back to the interpreter, live again.
-        state.handle(Command::SetEngine { jit: false }, &tx);
-        assert!(!jit_of(&mut state), "live switch back to interpreter");
+        state.handle(
+            Command::SetEngine {
+                engine: Engine::Interpreter,
+            },
+            &tx,
+        );
+        assert_eq!(
+            engine_of(&mut state),
+            Engine::Interpreter,
+            "live switch back to interpreter"
+        );
         while rx.try_recv().is_ok() {}
 
         // Nothing loaded: a safe no-op that still replies.
         state.handle(Command::Stop, &tx);
         while rx.try_recv().is_ok() {}
-        state.handle(Command::SetEngine { jit: true }, &tx);
+        state.handle(
+            Command::SetEngine {
+                engine: Engine::JitDiff,
+            },
+            &tx,
+        );
         let ev = rx.try_recv().expect("status reply with nothing loaded");
         let Event::Status(s) = ev else {
             panic!("expected Status, got {ev:?}");
         };
-        assert!(!s.loaded && !s.jit);
+        assert!(!s.loaded && s.engine == Engine::Interpreter);
+        assert_eq!(s.jit_diff_checked, 0);
+        assert!(s.jit_diff_divergence.is_none());
     }
 
     #[test]

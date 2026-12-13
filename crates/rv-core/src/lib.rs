@@ -51,7 +51,10 @@ pub use decode::{
     decode, expand_compressed, extract_fields, sext, sext32, CsrOp, CsrSrc, Fields, Instruction,
 };
 pub use ir::{block_raw_words, lower_block, IrBlock, IrInstr, IrOp};
-pub use jit::{JitCache, JitExit, JitState, JitStats, JIT_CACHE_SIZE};
+pub use jit::{
+    jit_backend_available, JitCache, JitDiffDivergence, JitDiffRegister, JitExit, JitState,
+    JitStats, JIT_CACHE_SIZE,
+};
 pub use mmu::{
     amo_apply16, amo_apply32, amo_apply64, amo_apply8, pmp_entries_from_csrs, pmp_match_range,
     AmoOp, BlockInfo, Decoded, FlatMemory, MemoryBus, Perms, PmpEntry, PteStep, PteWalk,

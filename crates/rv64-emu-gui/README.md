@@ -32,8 +32,8 @@ possible"). The window is a machine manager:
   Performance (measured throughput chart, per-hart shares,
   host CPU, stage 6). None of them detach.
 - **Toolbar:** one Run/Pause toggle whose label and color follow
-  state, Step, Reset, Stop, the Engine toggle (JIT /
-  Interpreter), Speed + Budget + Apply.
+  state, Step, Reset, Stop, the Engine dropdown
+  (Interpreter / JIT / JIT + diff), Speed + Budget + Apply.
 - **Status bar:** state, real MIPS from instret deltas (total
   across harts; the same tracker feeds Performance, so the
   two always agree), hart / privilege / paging / satp, device
@@ -45,7 +45,9 @@ Machine configs persist as JSON under the XDG config dir
 `~/.config/...`), versioned and tolerant of unknown/missing fields.
 The schema is complete now — name, load kind (user ELF / bare-metal
 ELF / Linux kernel), ELF path, kernel path, initrd path, disk path,
-bootargs, RAM MiB, hart count, engine (interpreter/JIT), net
+bootargs, RAM MiB, hart count, engine
+(interpreter/JIT/JIT + diff, saved as `jit-diff`; old
+interpreter/JIT configs still load), net
 backend + MAC, sound backend — and **every field is honored at
 load**. Stage 7 (console + power states) slots in without
 migrating the file or rewriting the panes: panes are
@@ -82,17 +84,27 @@ self-contained modules with their own state and message types.
 - **Speed** is the approximate instructions-per-second target
   (0 = unpaced); **Budget** auto-pauses after that many retired
   instructions. Both fields do nothing until **Apply**.
-- **Engine** (JIT / Interpreter, toolbar toggle or Hardware →
-  Harts) persists to the machine config and switches live on a
-  loaded system-mode guest, guest state carried over; with
-  nothing loaded it applies at load, and user mode always
-  interprets. Armed breakpoints/watchpoints/run-until or a GDB
-  session force exact stepping (interpreter) regardless — the
-  Performance tab shows the effective engine and why it differs
-  from the config. There is no "JIT + diff vs QEMU" option: no
-  live differential-test harness exists yet, and the
-  Performance differential card says so instead of inventing a
-  sync state.
+- **Engine** (Interpreter / JIT / JIT + diff dropdown, toolbar
+  or Hardware → Harts) persists to the machine config and
+  switches live on a loaded system-mode guest, guest state
+  carried over; with nothing loaded it applies at load, and
+  user mode always interprets. JIT + diff checks every native
+  instruction against the interpreter (exit PC + all GPRs,
+  per instruction) and stops on the first disagreement with
+  a report; it runs at interpreter speed or slower, and only
+  JIT-lowered RV64IM ALU/control instructions are checked —
+  fallback blocks run the identical interpreter path and are
+  unchecked, so bugs shared with the interpreter are not
+  caught. Armed breakpoints/watchpoints/run-until or a GDB
+  session force exact stepping (interpreter, no checking)
+  regardless, and on a host with no native JIT backend
+  (non-Linux-x86-64) JIT/JIT + diff execute as the
+  interpreter — the Performance tab shows the effective
+  engine and why it differs from the config, and its
+  differential card shows the since-load checked count or
+  the last divergence report. (Erin chose diff-vs-interpreter
+  first on 2026-12-12, changing the mockup's "JIT + diff vs
+  QEMU" label; QEMU diff is deferred. CLI parity: `--jit-diff`.)
 - **Performance** shows measured numbers only: throughput MIPS
   (total all-hart retired deltas over wall time, the same value
   as the status bar), a last-minute chart of one bar per

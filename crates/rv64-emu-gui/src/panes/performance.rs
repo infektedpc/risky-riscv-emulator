@@ -9,13 +9,18 @@
 //! `/proc/self/stat`, per-hart shares of retired
 //! instructions over a trailing window.
 //!
-//! The mockup's differential-test card is present but
-//! honest: no live QEMU lockstep harness exists, so the card
-//! says so instead of inventing a sync state. Likewise the
-//! toolbar engine toggle has no "JIT + diff vs QEMU" option
-//! until a harness exists. The pane has no controls — the
-//! mockup's Performance is read-only cards — so its message
-//! type is empty rather than carrying dead buttons.
+//! The differential-test card is live for JIT + diff
+//! against the interpreter (Erin chose diff-vs-interpreter
+//! first on 2026-12-12, changing the mockup's "JIT + diff
+//! vs QEMU" label; QEMU diff is deferred). It shows the
+//! since-load count of native instructions checked, or the
+//! last divergence report. Coverage is honest: only
+//! JIT-lowered RV64IM ALU/control instructions are checked;
+//! fallback blocks run the identical interpreter path and
+//! are unchecked, and bugs shared with the interpreter are
+//! not caught. The pane has no controls — the mockup's
+//! Performance is read-only cards — so its message type is
+//! empty rather than carrying dead buttons.
 //!
 //! Sits in the main-area strip next to Hardware and
 //! Snapshots; never detaches.
@@ -47,12 +52,19 @@ pub struct Ctx<'a> {
     /// Instructions retired since load (since restore for a
     /// restored checkpoint); `None` before the first status.
     pub retired_since_load: Option<u64>,
+    /// Configured engine (toolbar dropdown / Hardware).
+    pub config_engine: Engine,
     /// Engine actually executing (differs under armed
-    /// breakpoints, a GDB session, or user mode).
+    /// breakpoints, a GDB session, user mode, or a host
+    /// with no native JIT backend).
     pub effective_engine: Engine,
     /// Why effective differs from config, or when config
     /// takes effect; composed by the shell.
     pub engine_note: Option<String>,
+    /// Native instructions checked by JIT + diff since load.
+    pub jit_diff_checked: u64,
+    /// Last JIT + diff divergence report, if any.
+    pub jit_diff_divergence: Option<String>,
     /// This process's CPU use, percent of one core.
     pub host_cpu_percent: Option<f64>,
     /// Configured guest RAM in MiB.
@@ -67,6 +79,56 @@ pub struct Ctx<'a> {
 /// dead buttons.
 #[derive(Debug, Clone)]
 pub enum Message {}
+
+/// Differential card value + note. Pure, so every state is
+/// testable: diverged, actively checking, configured but
+/// not currently checking (user mode / debug / GDB / no
+/// native backend / nothing loaded), and off.
+fn diff_card(
+    config_engine: Engine,
+    effective_engine: Engine,
+    loaded: bool,
+    checked: u64,
+    divergence: Option<&str>,
+) -> (String, String) {
+    if let Some(report) = divergence {
+        return (
+            "DIVERGED".to_string(),
+            format!(
+                "{} native instructions checked since load · last divergence: {report}",
+                format_count(checked)
+            ),
+        );
+    }
+    if effective_engine == Engine::JitDiff && loaded {
+        return (
+            format!("{} checked", format_count(checked)),
+            "JIT vs interpreter, per native instruction · in sync · \
+             interpreter speed or slower · fallback ops unchecked"
+                .to_string(),
+        );
+    }
+    if config_engine == Engine::JitDiff {
+        let why = if !loaded {
+            "no guest loaded — checking starts at load"
+        } else {
+            "not checking now — effective engine is not JIT + diff (see Throughput)"
+        };
+        return (
+            "not checking".to_string(),
+            format!(
+                "{why} · {} checked since load · fallback ops unchecked",
+                format_count(checked)
+            ),
+        );
+    }
+    (
+        "off".to_string(),
+        "select JIT + diff to check native instructions against the interpreter · \
+         fallback ops unchecked"
+            .to_string(),
+    )
+}
 
 pub struct PerformancePane;
 
@@ -112,17 +174,18 @@ impl PerformancePane {
             Some(p) => format!("{p:.1}% CPU"),
             None => "— % CPU".to_string(),
         };
+        let (diff_value, diff_note) = diff_card(
+            ctx.config_engine,
+            ctx.effective_engine,
+            ctx.loaded,
+            ctx.jit_diff_checked,
+            ctx.jit_diff_divergence.as_deref(),
+        );
         body = body.push(
             row![
                 card("Throughput", ctx.mips_label.clone(), engine_line,),
                 card("Instructions retired", retired, retired_note.to_string(),),
-                card(
-                    "Differential test",
-                    "no live harness".to_string(),
-                    "risky has no QEMU lockstep comparison yet, so there is \
-                     no sync state to show"
-                        .to_string(),
-                ),
+                card("Differential test", diff_value, diff_note),
                 card(
                     "Host",
                     host,
@@ -287,4 +350,47 @@ fn hart_card(ctx: &Ctx<'_>) -> Element<'static, Message> {
         .padding(10)
         .width(Length::Fill)
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diff_card_states_are_live_and_honest() {
+        // Actively checking.
+        let (value, note) = diff_card(Engine::JitDiff, Engine::JitDiff, true, 1234, None);
+        assert!(value.contains("checked"), "{value}");
+        assert!(note.contains("in sync"), "{note}");
+        assert!(note.contains("interpreter speed or slower"), "{note}");
+        assert!(note.contains("fallback ops unchecked"), "{note}");
+
+        // Diverged: report is shown, count retained.
+        let (value, note) = diff_card(
+            Engine::JitDiff,
+            Engine::JitDiff,
+            true,
+            42,
+            Some("addi t0, zero, 7 at 0x1000"),
+        );
+        assert_eq!(value, "DIVERGED");
+        assert!(note.contains("last divergence"), "{note}");
+        assert!(note.contains("addi t0"), "{note}");
+
+        // Configured but not effective (debug/GDB/user/no
+        // backend): never claims to be checking.
+        let (value, note) = diff_card(Engine::JitDiff, Engine::Interpreter, true, 42, None);
+        assert_eq!(value, "not checking");
+        assert!(note.contains("not checking now"), "{note}");
+
+        // Configured, nothing loaded.
+        let (value, note) = diff_card(Engine::JitDiff, Engine::JitDiff, false, 0, None);
+        assert_eq!(value, "not checking");
+        assert!(note.contains("checking starts at load"), "{note}");
+
+        // Off.
+        let (value, note) = diff_card(Engine::Jit, Engine::Jit, true, 0, None);
+        assert_eq!(value, "off");
+        assert!(note.contains("select JIT + diff"), "{note}");
+    }
 }

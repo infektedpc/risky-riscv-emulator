@@ -10,9 +10,9 @@
 //!   paging) at the end.
 //! * Toolbar: one Run/Pause toggle whose label and color follow
 //!   the machine state (Wake while sleeping), Step, Reset,
-//!   Stop, Sleep, Power Off, the engine toggle
-//!   (JIT / Interpreter, stage 6 — live on a loaded system
-//!   guest), speed + budget + Apply (the fields do nothing
+//!   Stop, Sleep, Power Off, the Engine dropdown
+//!   (Interpreter / JIT / JIT + diff — live on a loaded
+//!   system guest), speed + budget + Apply (the fields do nothing
 //!   until Apply; Speed 0 is unpaced — unchanged semantics).
 //! * Left rail: the machine list with live states and
 //!   `+ New machine`. One machine instance runs at a time;
@@ -72,19 +72,23 @@
 //! detached cannot corrupt the machine configs (they are
 //! saved on every mutation, homes never enter the file).
 //!
-//! Stage 6: Performance tab + toolbar engine toggle. One
+//! Stage 6: Performance tab + toolbar Engine dropdown. One
 //! sampler ([`crate::perf`]) feeds the status bar and the
 //! Performance cards, so their MIPS can never disagree:
 //! throughput is total (all-hart) retired deltas over wall
 //! time, the chart is completed one-second buckets, per-hart
 //! bars are shares of retired instructions, host CPU is this
-//! process from `/proc/self/stat`. The engine toggle switches
-//! live on a loaded system guest (`set_jit` lands between
-//! chunks); armed breakpoints and GDB sessions still force
-//! exact stepping, and the UI shows the effective engine
-//! honestly when it differs from the config. No differential
-//! harness exists, so there is no "JIT + diff vs QEMU" option
-//! and the diff card says so instead of inventing sync state.
+//! process from `/proc/self/stat`. The Engine dropdown
+//! switches live on a loaded system guest (`set_engine`
+//! lands between chunks); armed breakpoints and GDB
+//! sessions still force exact stepping, and the UI shows
+//! the effective engine honestly when it differs from the
+//! config (including a host with no native JIT backend).
+//! JIT + diff checks native instructions against the
+//! interpreter (Erin chose diff-vs-interpreter first on
+//! 2026-12-12, changing the mockup's "JIT + diff vs QEMU"
+//! label); the Performance diff card shows the checked
+//! count and last divergence. Fallback ops are unchecked.
 //!
 //! Stage 5: named checkpoints in a branching tree
 //! ([`crate::checkpoints`]), keyed by each machine's stable
@@ -167,9 +171,10 @@ pub enum Message {
     SpeedChanged(String),
     BudgetChanged(String),
     ApplySpeedBudget,
-    /// Toolbar engine toggle (stage 6): set the active
-    /// machine's engine, live when a system guest is loaded.
-    EngineSelected(Engine),
+    /// Toolbar Engine dropdown: set the active machine's
+    /// engine by dropdown index, live when a system guest
+    /// is loaded.
+    EngineSelected(usize),
     /// Select a machine in the rail (refused while a guest is
     /// loaded — see `select_machine`).
     SelectMachine(usize),
@@ -339,9 +344,11 @@ impl PendingCheckpoint {
 
 /// Why the effective engine differs from the config engine
 /// (or when the config engine takes effect). The toolbar
-/// toggle shows the config; Performance shows the effective
-/// engine with this note — the toggle must never claim JIT
-/// is executing while something forces exact stepping.
+/// dropdown shows the config; Performance shows the
+/// effective engine with this note — the dropdown must
+/// never claim JIT / JIT + diff is executing while
+/// something forces exact stepping or the host has no
+/// native backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EngineNote {
     /// No guest loaded: the config engine applies at load.
@@ -349,11 +356,15 @@ enum EngineNote {
     /// User-mode guests always interpret (no JIT there).
     UserMode,
     /// Armed breakpoints/watchpoints/run-until force exact
-    /// stepping (blocks/JIT off) until disarmed.
+    /// stepping (blocks/JIT/diff off) until disarmed.
     DebugArmed,
     /// A GDB stub session owns execution and forces exact
     /// stepping.
     GdbSession,
+    /// JIT / JIT + diff configured, but this host/build has
+    /// no native JIT backend (Linux x86-64 only), so the
+    /// interpreter executes and nothing is checked.
+    NoNativeBackend,
 }
 
 impl EngineNote {
@@ -373,30 +384,45 @@ impl EngineNote {
                 "config {} — GDB session forces exact stepping",
                 config.label()
             ),
+            EngineNote::NoNativeBackend => format!(
+                "config {} — native JIT backend unavailable on this host",
+                config.label()
+            ),
         }
     }
 }
 
 /// The engine actually executing, from the config engine and
 /// what is loaded. Pure, so the truth table is testable:
-/// nothing loaded → config (applies at load); user mode →
+/// nothing loaded → config (applies at load), unless JIT is
+/// configured on a host with no native backend; user mode →
 /// interpreter; GDB session or armed debug stops → forced
-/// interpreter; otherwise the config engine, which the
-/// toggle switches live.
+/// interpreter; no native backend → interpreter; otherwise
+/// the config engine, which the dropdown switches live.
 fn effective_engine(
     config: Engine,
     loaded: Option<EmuMode>,
     debug_armed: bool,
     gdb_active: bool,
+    backend_available: bool,
 ) -> (Engine, Option<EngineNote>) {
+    let no_backend = config.is_jit() && !backend_available;
     match loaded {
-        None => (config, Some(EngineNote::AppliesAtLoad)),
+        None => {
+            if no_backend {
+                (Engine::Interpreter, Some(EngineNote::NoNativeBackend))
+            } else {
+                (config, Some(EngineNote::AppliesAtLoad))
+            }
+        }
         Some(EmuMode::User) => (Engine::Interpreter, Some(EngineNote::UserMode)),
         Some(EmuMode::System) | Some(EmuMode::Kernel) => {
             if gdb_active {
                 (Engine::Interpreter, Some(EngineNote::GdbSession))
             } else if debug_armed {
                 (Engine::Interpreter, Some(EngineNote::DebugArmed))
+            } else if no_backend {
+                (Engine::Interpreter, Some(EngineNote::NoNativeBackend))
             } else {
                 (config, None)
             }
@@ -1342,7 +1368,10 @@ impl App {
                     None => format!("Finished: {reason}"),
                 };
                 // Faults and traps are errors; clean exits info.
-                if reason.starts_with("failed") || reason.starts_with("trapped") {
+                if reason.starts_with("failed")
+                    || reason.starts_with("trapped")
+                    || reason.starts_with("JIT + diff diverged")
+                {
                     self.log.error(text.clone());
                     self.note = text;
                 } else {
@@ -1978,33 +2007,35 @@ impl App {
     fn engine_state(&self) -> (Engine, Engine, Option<EngineNote>) {
         let config = self.active_config().engine;
         let gdb_active = self.debug.gdb_state() != crate::panes::debug::GdbUiState::Off;
-        // For a loaded system guest the thread's own flag is
-        // the truth for what bulk runs use (it can lag the
-        // config by one status round-trip after a toggle);
-        // otherwise the config is the base.
+        // For a loaded system guest the thread's own engine
+        // is the truth for what bulk runs use (it can lag
+        // the config by one status round-trip after a
+        // switch); otherwise the config is the base.
         let base = match self.loaded_mode {
             Some(EmuMode::System) | Some(EmuMode::Kernel) if self.status.loaded => {
-                if self.status.jit {
-                    Engine::Jit
-                } else {
-                    Engine::Interpreter
-                }
+                self.status.engine
             }
             _ => config,
         };
-        let (effective, note) =
-            effective_engine(base, self.loaded_mode, self.debug_armed(), gdb_active);
+        let (effective, note) = effective_engine(
+            base,
+            self.loaded_mode,
+            self.debug_armed(),
+            gdb_active,
+            rv_core::jit_backend_available(),
+        );
         (config, effective, note)
     }
 
-    /// Set the active machine's engine (toolbar toggle and
+    /// Set the active machine's engine (toolbar dropdown and
     /// Hardware editor share this). Persists to the config
     /// and switches live on a loaded system guest — the
-    /// thread applies `set_jit` between chunks, guest state
-    /// carried over. The note states exactly what the
+    /// thread applies `set_engine` between chunks, guest
+    /// state carried over. The note states exactly what the
     /// switch does in the current state; it never claims
-    /// JIT is executing while breakpoints, a GDB session,
-    /// or user mode force the interpreter.
+    /// JIT / JIT + diff is executing while breakpoints, a
+    /// GDB session, user mode, or a missing native backend
+    /// force the interpreter.
     fn set_engine(&mut self, engine: Engine) {
         if self.refuse_if_checkpoint_pending("change the engine") {
             return;
@@ -2014,11 +2045,9 @@ impl App {
         }
         self.machines[self.active].config.engine = engine;
         self.persist();
-        self.send(Command::SetEngine {
-            jit: engine.is_jit(),
-        });
+        self.send(Command::SetEngine { engine });
         let gdb_active = self.debug.gdb_state() != crate::panes::debug::GdbUiState::Off;
-        let note = match self.loaded_mode {
+        let mut note = match self.loaded_mode {
             None => format!(
                 "Engine set to {} — applies when the machine loads.",
                 engine.label()
@@ -2046,6 +2075,16 @@ impl App {
                 }
             }
         };
+        if engine.is_diff() {
+            note.push_str(
+                " Diff checking runs at interpreter speed or slower;                  only JIT-compiled integer instructions are checked, fallback ops are not.",
+            );
+        }
+        if engine.is_jit() && !rv_core::jit_backend_available() {
+            note.push_str(
+                " Native JIT backend is unavailable on this host, so the interpreter will execute.",
+            );
+        }
         self.note_info(note);
     }
 
@@ -3411,8 +3450,8 @@ impl App {
                 }
                 Task::none()
             }
-            Message::EngineSelected(engine) => {
-                self.set_engine(engine);
+            Message::EngineSelected(index) => {
+                self.set_engine(Engine::from_index(index));
                 Task::none()
             }
             Message::SelectMachine(index) => {
@@ -4169,11 +4208,8 @@ impl App {
                 Task::none()
             }
             Hw::EngineSelected(index) => {
-                // Same live switch as the toolbar toggle.
-                self.set_engine(match index {
-                    1 => Engine::Jit,
-                    _ => Engine::Interpreter,
-                });
+                // Same live switch as the toolbar dropdown.
+                self.set_engine(Engine::from_index(index));
                 Task::none()
             }
             Hw::NetBackendSelected(index) => {
@@ -4351,8 +4387,11 @@ impl App {
                         chart: self.perf.chart(),
                         chart_peak: self.perf.chart_peak(),
                         retired_since_load: self.perf.retired_since_load(),
+                        config_engine,
                         effective_engine,
                         engine_note: note.map(|n| n.describe(config_engine)),
+                        jit_diff_checked: self.status.jit_diff_checked,
+                        jit_diff_divergence: self.status.jit_diff_divergence.clone(),
                         host_cpu_percent: self.perf.host_cpu_percent(),
                         guest_ram_mb: self.active_config().ram_mb,
                         hart_shares,
@@ -4474,20 +4513,29 @@ impl App {
                     .into(),
             );
         }
-        // Engine toggle (stage 6): config engine, switched
-        // live on a loaded system guest. Disabled while the
-        // GDB stub owns execution, like the run controls;
-        // armed breakpoints keep exact stepping regardless
-        // and Performance states the effective engine.
+        // Engine dropdown (Erin's mockup): Interpreter /
+        // JIT / JIT + diff, config engine, switched live on
+        // a loaded system guest. Selecting during a GDB
+        // session or with breakpoints armed is allowed and
+        // noted honestly — exact stepping continues until
+        // then, and Performance states the effective engine.
+        // A checkpoint in flight refuses the change in
+        // set_engine, with a note.
+        const ENGINES: &[&str] = &[
+            Engine::ALL[0].label(),
+            Engine::ALL[1].label(),
+            Engine::ALL[2].label(),
+        ];
         items.push(widget::text("Engine:").size(13).into());
-        for engine in [Engine::Jit, Engine::Interpreter] {
-            let mut button = widget::button::text(engine.label())
-                .class(theme::tab_class(self.active_config().engine == engine));
-            if !gdb_active && !checkpoint_pending {
-                button = button.on_press(Message::EngineSelected(engine));
-            }
-            items.push(button.into());
-        }
+        items.push(
+            widget::dropdown(
+                ENGINES,
+                Some(self.active_config().engine.index()),
+                Message::EngineSelected,
+            )
+            .width(Length::Fixed(150.0))
+            .into(),
+        );
         items.extend([
             widget::text("Speed (instr/s):").size(13).into(),
             widget::text_input("1000000", self.speed_text.as_str())
@@ -4708,50 +4756,74 @@ mod tests {
 
     #[test]
     fn effective_engine_truth_table() {
-        use Engine::{Interpreter, Jit};
+        use Engine::{Interpreter, Jit, JitDiff};
         // Nothing loaded: config, applies at load.
         assert_eq!(
-            effective_engine(Jit, None, false, false),
+            effective_engine(Jit, None, false, false, true),
             (Jit, Some(EngineNote::AppliesAtLoad))
         );
         assert_eq!(
-            effective_engine(Interpreter, None, true, true),
+            effective_engine(JitDiff, None, false, false, true),
+            (JitDiff, Some(EngineNote::AppliesAtLoad))
+        );
+        assert_eq!(
+            effective_engine(Interpreter, None, true, true, false),
             (Interpreter, Some(EngineNote::AppliesAtLoad))
+        );
+        // No native backend: JIT/diff never claim to execute.
+        assert_eq!(
+            effective_engine(JitDiff, None, false, false, false),
+            (Interpreter, Some(EngineNote::NoNativeBackend))
+        );
+        assert_eq!(
+            effective_engine(Jit, Some(EmuMode::Kernel), false, false, false),
+            (Interpreter, Some(EngineNote::NoNativeBackend))
         );
         // User mode always interprets.
         assert_eq!(
-            effective_engine(Jit, Some(EmuMode::User), false, false),
+            effective_engine(JitDiff, Some(EmuMode::User), false, false, true),
             (Interpreter, Some(EngineNote::UserMode))
         );
         // System guest, nothing forcing: config executes.
         assert_eq!(
-            effective_engine(Jit, Some(EmuMode::Kernel), false, false),
+            effective_engine(Jit, Some(EmuMode::Kernel), false, false, true),
             (Jit, None)
         );
         assert_eq!(
-            effective_engine(Interpreter, Some(EmuMode::System), false, false),
+            effective_engine(JitDiff, Some(EmuMode::Kernel), false, false, true),
+            (JitDiff, None)
+        );
+        assert_eq!(
+            effective_engine(Interpreter, Some(EmuMode::System), false, false, false),
             (Interpreter, None)
         );
-        // Armed debug stops force the interpreter.
+        // Armed debug stops force the interpreter (diff does
+        // not check while exact stepping).
         assert_eq!(
-            effective_engine(Jit, Some(EmuMode::Kernel), true, false),
+            effective_engine(JitDiff, Some(EmuMode::Kernel), true, false, true),
             (Interpreter, Some(EngineNote::DebugArmed))
         );
         // GDB session forces it too, and wins the note.
         assert_eq!(
-            effective_engine(Jit, Some(EmuMode::Kernel), true, true),
+            effective_engine(JitDiff, Some(EmuMode::Kernel), true, true, true),
             (Interpreter, Some(EngineNote::GdbSession))
         );
         // Notes name the config they differ from.
-        assert!(EngineNote::DebugArmed.describe(Jit).contains("JIT"));
+        assert!(EngineNote::DebugArmed
+            .describe(JitDiff)
+            .contains("JIT + diff"));
+        assert!(EngineNote::NoNativeBackend
+            .describe(JitDiff)
+            .contains("unavailable on this host"));
         assert_eq!(EngineNote::AppliesAtLoad.describe(Jit), "applies at load");
     }
 
     #[test]
-    fn engine_toggle_live_on_loaded_guest_and_honest_notes() {
+    fn engine_dropdown_live_on_loaded_guest_and_honest_notes() {
         let mut app = test_app();
         // Powered off: config changes, applies at load.
-        let _ = app.update(Message::EngineSelected(Engine::Jit));
+        // Dropdown index 1 = JIT.
+        let _ = app.update(Message::EngineSelected(1));
         assert_eq!(app.active_config().engine, Engine::Jit);
         assert!(
             app.note.contains("applies when the machine loads"),
@@ -4763,30 +4835,63 @@ mod tests {
         assert_eq!(loaded.machines[0].config.engine, Engine::Jit);
         // Same engine again: no-op, note untouched.
         let note = app.note.clone();
-        let _ = app.update(Message::EngineSelected(Engine::Jit));
+        let _ = app.update(Message::EngineSelected(1));
         assert_eq!(app.note, note);
 
         // Load demo hello (system mode, JIT from config).
         app.load_demo_hello();
         wait_for(&mut app, |a| a.loaded_mode == Some(EmuMode::System));
-        wait_for(&mut app, |a| a.status.loaded && a.status.jit);
+        wait_for(&mut app, |a| {
+            a.status.loaded && a.status.engine == Engine::Jit
+        });
         let (config, effective, note) = app.engine_state();
-        assert_eq!((config, effective, note), (Engine::Jit, Engine::Jit, None));
+        assert_eq!(config, Engine::Jit);
+        if rv_core::jit_backend_available() {
+            assert_eq!((effective, note), (Engine::Jit, None));
+        } else {
+            assert_eq!(
+                (effective, note),
+                (Engine::Interpreter, Some(EngineNote::NoNativeBackend))
+            );
+        }
 
-        // Toggle to Interpreter live: note says live, thread
+        // Switch to JIT + diff live (dropdown index 2): note
+        // states the speed/coverage honesty, thread follows.
+        let _ = app.update(Message::EngineSelected(2));
+        assert_eq!(app.active_config().engine, Engine::JitDiff);
+        assert!(
+            app.note.contains("switched to JIT + diff live"),
+            "{}",
+            app.note
+        );
+        assert!(
+            app.note.contains("interpreter speed or slower"),
+            "{}",
+            app.note
+        );
+        assert!(app.note.contains("fallback ops are not"), "{}", app.note);
+        wait_for(&mut app, |a| {
+            a.status.loaded && a.status.engine == Engine::JitDiff
+        });
+        let loaded = machine::load_machines(&app.config_path);
+        assert_eq!(loaded.machines[0].config.engine, Engine::JitDiff);
+
+        // Switch to Interpreter live: note says live, thread
         // flag follows.
-        let _ = app.update(Message::EngineSelected(Engine::Interpreter));
+        let _ = app.update(Message::EngineSelected(0));
         assert!(
             app.note.contains("switched to Interpreter live"),
             "{}",
             app.note
         );
-        wait_for(&mut app, |a| a.status.loaded && !a.status.jit);
+        wait_for(&mut app, |a| {
+            a.status.loaded && a.status.engine == Engine::Interpreter
+        });
 
-        // Armed run-until forces exact stepping: toggling to
-        // JIT must not claim JIT is executing.
+        // Armed run-until forces exact stepping: selecting
+        // JIT + diff must not claim it is checking.
         app.run_until_armed = true;
-        let _ = app.update(Message::EngineSelected(Engine::Jit));
+        let _ = app.update(Message::EngineSelected(2));
         assert!(
             app.note.contains("breakpoints armed keep exact stepping"),
             "{}",
@@ -5186,7 +5291,9 @@ mod tests {
             pc: 0x8000_0000,
             privilege: "Supervisor".to_string(),
             hart_instret: if loaded { vec![0] } else { Vec::new() },
-            jit: false,
+            engine: Engine::Interpreter,
+            jit_diff_checked: 0,
+            jit_diff_divergence: None,
             hart: 0,
             harts: 1,
             satp: 0,
@@ -5438,7 +5545,7 @@ mod tests {
         // Harts node: count + engine.
         let _ = app.update(Message::Hardware(Hw::NodeSelected(HwNode::Harts)));
         let _ = app.update(Message::Hardware(Hw::HartsChanged(4)));
-        let _ = app.update(Message::Hardware(Hw::EngineSelected(1)));
+        let _ = app.update(Message::Hardware(Hw::EngineSelected(2)));
         // Memory node: slider release.
         let _ = app.update(Message::Hardware(Hw::NodeSelected(HwNode::Memory)));
         let _ = app.update(Message::Hardware(Hw::RamSliderChanged(2)));
@@ -5468,7 +5575,7 @@ mod tests {
         assert_eq!(cfg.initrd_path, "/path/initrd");
         assert_eq!(cfg.bootargs, "console=ttyS0 root=/dev/vda rw");
         assert_eq!(cfg.harts, 4);
-        assert_eq!(cfg.engine, Engine::Jit);
+        assert_eq!(cfg.engine, Engine::JitDiff);
         assert_eq!(cfg.ram_mb, 512);
         assert_eq!(cfg.disk_path, "/path/rootfs.img");
         assert_eq!(cfg.net_backend, NetBackendCfg::Loopback);
@@ -5480,7 +5587,7 @@ mod tests {
         let settings = cfg.settings().expect("edited config is loadable");
         assert_eq!(settings.ram_size, 512 * 1024 * 1024);
         assert_eq!(settings.harts, 4);
-        assert!(settings.jit);
+        assert_eq!(settings.engine, Engine::JitDiff);
         assert_eq!(settings.net_mac, [0x52, 0x54, 0x00, 0xaa, 0xbb, 0xcc]);
     }
 
