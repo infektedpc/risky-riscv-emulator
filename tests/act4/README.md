@@ -1,99 +1,175 @@
-# ACT4 harness for risky (the forward path)
+# ACT4 harness for risky
 
 Upstream riscv-arch-test has moved to the ACT4 Framework, which
 replaces the deprecated RISCOF tool. ACT4 generates self-checking
 ELFs and needs a UDB configuration file, an `rvmodel_macros.h`,
-and a linker script; expected results are computed with the Sail
-reference model. This directory holds risky's ACT4 DUT files.
+a linker script, and a Sail reference-model config; expected
+results are computed with Sail. This directory holds risky's
+ACT4 DUT files. The config was validated and run end-to-end on
+2026-12-13 (Erin's chosen order, stage 3, downloads approved).
 
 ## Files
 
 - `risky-rv64-m/test_config.yaml` — the ACT4 config: compiler,
   UDB config, linker script, DUT include dir, reference model.
-- `risky-rv64-m/rvmodel_macros.h` — DUT macros adapted from the
-  Spike config: tohost halt (pass 1 / fail 3), NS16550 UART at
-  0x10000000 on PLIC source 10 (risky's wiring, QEMU-virt
-  numbering — Spike uses source 1), CLINT/PLIC addresses
-  matching risky's map.
-- `risky-rv64-m/link.ld` — RAM 128 MiB at 0x80000000, matching
-  the emulator; `.text.rvmodel` after `.data` as ACT4 requires.
-- `risky-rv64-m/risky-rv64-m.yaml` — **DRAFT, NOT VALIDATED**
-  against the UDB schema or Sail (see Status). UDB config
-  adapted from spike-rv64-max.yaml. V and H are implemented in
-  risky but deliberately not yet in this config (their UDB
-  params were dropped from the draft and not re-audited), so
-  ACT4 would not generate V/H tests from it. Sdtrig, Zbc,
-  Zbkb, Zbkx, Zknh, and full Zfh are unimplemented and absent.
-- `risky-rv64-m/run_cmd.txt` + `run-risky.sh` — the run command.
-  The framework appends the ELF path; the wrapper finds `tohost`
-  with `nm` and runs `rv64-emu --system --tohost`. ACT4 tests
-  are self-checking, so no `--sig-dump` is needed; the test
-  prints `RVCP-SUMMARY: TEST PASSED` to the UART, which the
-  framework reads from the wrapper's stdout.
+- `risky-rv64-m/risky-rv64-m.yaml` — UDB configuration, schema-
+  validated (udb gem 0.1.18). 49 extensions. V and H are
+  implemented in risky but not yet in this config (params not
+  audited), so ACT4 does not generate V/H tests. Sdtrig, Zbc,
+  Zbkb, Zbkx, Zknh, full Zfh, Sstvala, and Sscofpmf are absent
+  (Sscofpmf: UDB requires a counting HPM counter; risky's are
+  non-counting storage). See the YAML header for corrections.
+- `risky-rv64-m/sail.json` — Sail 0.17.1 reference config,
+  adapted from spike-rv64-max and audited against risky:
+  extensions risky does not implement are disabled (Zbc/Zbkb/
+  Zbkc/Zbkx/Zknd/Zkne/Zknh/Zkr/Zksed/Zksh/Zkt, full Zfh,
+  Zfbfmin, Zicfilp/Zicfiss, vector crypto, Sdtrig, Svadu,
+  Sv57, Ssqosid, Svvptc, csrind, Ssccfg, dbltrp, Smcdeleg,
+  Smnpm/Smmpm, Sstvala, Sscofpmf), PMLEN 16 off, medeleg/
+  mideleg delegatable bits set to the no-H sets. RAM/CLINT/
+  PLIC addresses match `link.ld` and `rvmodel_macros.h`
+  (CLINT 0x02000000, interrupt generator at PLIC 0x0c000000).
+- `risky-rv64-m/rvmodel_macros.h` — DUT macros: tohost halt
+  (pass 1 / fail 3), NS16550 UART at 0x10000000 on PLIC
+  source 10 (risky's wiring, QEMU-virt numbering), CLINT/PLIC
+  addresses matching risky's map.
+- `risky-rv64-m/link.ld` — RAM 128 MiB at 0x80000000;
+  `.text.rvmodel` after `.data` as ACT4 requires.
+- `risky-rv64-m/run_cmd.txt` + `../run-risky.sh` — the run
+  command, resolved from the riscv-arch-test checkout root
+  after copying (below). The wrapper finds `tohost` with `nm`
+  and runs `rv64-emu --system --tohost`; tests print
+  `RVCP-SUMMARY: TEST PASSED/FAILED` to the UART.
 
-## Status: DUT side proven offline; framework run blocked on downloads
+## Setup (as run 2026-12-13, sandbox)
 
-Surveyed 2026-12-12 (ACT4 stage, Erin's chosen order):
+Versions: riscv-arch-test clone `0d4a90a` (2026-12-10),
+mise 2026.12.6, Ruby 3.4.13, uv 0.13.12, Bundler 4.1.1,
+udb gem 0.1.18 / udb-gen 0.1.17, Sail 0.17.1, xPack
+riscv64 GCC 15.2.0.
 
-- riscv-arch-test clone: `0d4a90a` (2026-12-10), ACT4
-  framework, `.mise.toml` pins uv 0.13.12, Ruby 3.4.13,
-  Bundler 4.1.1. Compatible Sail version: **0.17.1**.
-- Present in this sandbox: `uv` (0.13.13, in a venv), the
-  xPack riscv64 GCC toolchain, Python 3, clang, make, git.
-- **Missing, and each is a hard dependency:** `sail_riscv_sim`
-  (computes expected signatures — without it no self-checking
-  ELF can be built), Ruby + Bundler (the UDB gem validates the
-  config and derives test parameters), `mise`, and the
-  framework's Python packages (not installed; `uv sync`
-  downloads them). Obtaining any of these means external
-  downloads, which were not done in this stage. That is the
-  only blocker to an end-to-end run; nothing in risky or in
-  this config is known to block it.
+1. Install mise (https://mise.run) and Sail 0.17.1
+   (`https://github.com/riscv/sail-riscv/releases/download/0.17.1/sail-riscv-Linux-x86_64.tar.gz`).
+2. In the riscv-arch-test checkout: `mise trust .mise.toml`
+   and `mise install` (uv, Ruby, Bundler per `.mise.toml`),
+   then `uv sync`.
+   Sandbox note: Ruby's gem cannot use this sandbox's egress
+   proxy (rubygems.org open-times-out from Ruby while curl
+   works), so Bundler and the 74 UDB gems were fetched as
+   `.gem` files with curl into
+   `framework/src/act/data/vendor/cache/` and installed with
+   `bundle install --local`. On a normal machine plain
+   `mise install` + first ACT run does this itself.
+   Also keep `mise` off PATH for make runs here (its
+   auto-install retries the bundler gem); put uv, ruby/bundle,
+   sail, the xPack toolchain, and `rv64-emu` on PATH and pass
+   `MISE=` empty so the Makefile uses uv directly.
+3. Copy `risky-rv64-m/` into the checkout as
+   `config/cores/risky/risky-rv64-m/` and `run-risky.sh` to
+   `config/cores/risky/run-risky.sh` (chmod +x).
+4. Build and run, e.g.:
+   `EXTENSIONS=I make -k risky-rv64-m`
+   (builds self-checking ELFs via Sail, then runs them).
+   Summaries land in `work/risky-rv64-m/summary.log`, logs in
+   `work/risky-rv64-m/logs/`.
 
-What was done and verified offline instead:
+## Results (2026-12-13, after the fixes below)
 
-- Config factual corrections: PMP 16 entries NA4/NAPOT/TOR
-  (draft predated PMP and said 0), Smepmp added, trigger CSRs
-  marked absent (Sdtrig unimplemented; `tselect`/`tdata*` trap
-  illegal), UART interrupt source fixed 1 -> 10 in
-  `rvmodel_macros.h`. The YAML parses (50 extensions,
-  159 params); schema validation still needs the UDB gem.
-- DUT-side proof: an ACT4-style self-checking ELF assembled
-  with this directory's `rvmodel_macros.h` and `link.ld`
-  (xPack GCC, rv64imafdc) and run through `run-risky.sh`
-  prints `RVCP-SUMMARY: TEST PASSED` on the UART and exits 0
-  via tohost pass; a deliberately failing variant exits 1 via
-  tohost fail. So macros, linker script, wrapper, and
-  `rv64-emu --system --tohost` agree. This is **not** an ACT4
-  run: no framework-generated test, no Sail signature.
+858 tests with summary lines: **594 passed, 264 failed.**
+Every unprivileged integer suite is clean; failures cluster
+in FP rounding, privileged CSR/trap details, Sv, and
+Interrupts. Per suite (pass/fail):
 
-## To run end-to-end (Joel's box, or any machine with the downloads)
+| Suite | Pass | Fail | Suite | Pass | Fail |
+|---|---:|---:|---|---:|---:|
+| I | 51 | 0 | Zba | 8 | 0 |
+| M | 13 | 0 | Zbb | 24 | 0 |
+| Zmmul | 5 | 0 | Zbs | 8 | 0 |
+| Zaamo | 18 | 0 | Zicond | 2 | 0 |
+| Zalrsc | 4 | 0 | Zicbom | 3 | 0 |
+| Zabha | 18 | 0 | Zicbop | 3 | 0 |
+| Zacas | 5 | 0 | Zicboz | 1 | 0 |
+| Zca | 31 | 1 | Zicclsm | 20 | 0 |
+| Zcb | 12 | 0 | Zicntr | 2 | 0 |
+| Zcd | 3 | 1 | Zicsr | 6 | 0 |
+| Zcmop | 8 | 0 | Zifencei | 1 | 0 |
+| Zfa | 26 | 0 | Zihpm | 2 | 0 |
+| Zfhmin | 12 | 2 | Zimop | 40 | 0 |
+| F | 15 | 69 | Ssccptr | 1 | 0 |
+| D | 48 | 68 | Sscounterenw | 1 | 0 |
+| Sm | 16 | 14 | Sstc | 1 | 1 |
+| S | 5 | 5 | Sstvecd | 1 | 0 |
+| U | 8 | 2 | Svade | 2 | 2 |
+| PMP | 96 | 14 | Svinval | 2 | 1 |
+| Sv | 52 | 44 | Svnapot | 6 | 2 |
+| Svpbmt | 0 | 8 | Interrupts | 14 | 29 |
+| ZicsrF | 0 | 1 | | | |
 
-1. Install `mise` (https://mise.jdx.dev), then in the
-   riscv-arch-test checkout: `mise trust .mise.toml` and
-   `mise install` (uv, Ruby, Bundler per `.mise.toml`).
-2. Install Sail 0.17.1:
-   `curl --location https://github.com/riscv/sail-riscv/releases/download/0.17.1/sail-riscv-$(uname)-$(arch).tar.gz | tar xvz --directory=$HOME/riscv --strip-components=1`
-   and put `$HOME/riscv/bin` on PATH. Verify:
-   `sail_riscv_sim --version`.
-3. Put `riscv64-unknown-elf-gcc`/`-nm`/`-objdump` and a built
-   `rv64-emu` on PATH.
-4. Copy this directory's `risky-rv64-m/` into the checkout as
-   `config/cores/risky/risky-rv64-m/`, add a `sail.json` for
-   the reference model with the memory map matching `link.ld`
-   (RAM 0x80000000, 128 MiB; start from
-   `config/spike/spike-rv64-m/sail.json` and audit every field
-   against risky — extensions, PMP entries, mtvec modes), and
-   fix `run_cmd.txt` to point at `run-risky.sh`.
-5. Validate and run one suite first:
-   `EXTENSIONS=I CONFIG_FILES=config/cores/risky/risky-rv64-m/test_config.yaml make -k`
-   then the run target for the config. Expect config/UDB
-   audit findings on the first pass (params copied from Spike
-   are marked in the YAML header); triage in the order: UDB
-   config, sail.json, generated test, then risky behaviour.
-6. Only remove the NOT VALIDATED markers for suites that
-   actually ran, and record per-extension counts here.
+Not run: Ssnpm (Sail signature generation itself overflows
+the trap signature on the bare-mode PMM edge-case tests —
+sail.json envcfg/PMM audit owed), V/H suites (not in config),
+and suites for unclaimed extensions.
 
-Until then, the working harness is the riscv-tests runner in
-`tests/differential/` (210 passed / 27 failed / 0 errors; the
-27 are the known unimplemented set).
+## Failure classification
+
+- **FP rounding (F 69, D 68, Zfhmin 2, ZicsrF 1):** risky
+  implements RNE everywhere and RTZ only on conversions;
+  RDN/RUP/RMM and dynamic-frm arithmetic are treated as RNE
+  (documented in cpu.rs). Genuine risky incompleteness —
+  full rounding-mode support is its own stage.
+- **Counters (Sm/S/U Zicntr cases):** minstret/mcycle/HPM
+  are non-counting storage; tests expecting increments fail.
+  Known limitation, same root as Sscofpmf above.
+- **CSR WARL walks (Sm/S/U):** mstatus/sstatus/senvcfg/sepc
+  writable-bit mismatches vs UDB params (e.g. senvcfg.FIOM
+  writable in risky, read-only-zero in config), misa (V/H
+  bits present in risky, absent from config), medeleg/
+  mideleg H bits (config is no-H), dcsr (0x7b0) access.
+  Mixed config-scope and genuine masking gaps; per-CSR audit
+  owed.
+- **Sv (44) / Svpbmt (8) / Svnapot / Svade / Svinval:**
+  trap-cause and PTE-reserved-field mismatches (e.g.
+  misaligned AMO through translation: risky cause 6, Sail
+  cause 7; CBO/PMP causes partly fixed below). Needs
+  case-by-case triage against the spec — some will be
+  config params, some risky bugs.
+- **Interrupts (29):** priority/enable/trigger/WFI cases
+  (e.g. MEI vs MTI priority order). Triage owed; the
+  framework drives interrupts via CLINT/PLIC addresses in
+  rvmodel_macros.h, so wiring vs priority logic must be
+  separated first.
+- **PMP (14):** remaining CBO/Zicbo and cfg cases after the
+  store-fault fix below.
+- **Zca c.lui / Zcd c.fldsp (1 each):** trap-signature
+  overflow — reserved-encoding trap count differs from Sail.
+
+## Bugs found and fixed in this stage
+
+- `medeleg`/`mideleg` writes were unmasked (ecall-from-M and
+  reserved bits writable). Now masked to delegatable causes
+  (`MEDELEG_MASK`/`MIDELEG_MASK` in csr.rs) with a regression
+  test.
+- `mstatus`/`sstatus`/`vsstatus` SD bit was stored, not
+  derived. Now computed on read from FS/VS/XS Dirty.
+- `mepc`/`sepc`/`vsepc` bit 0 was writable; IALIGN=16 makes
+  it read-only zero. Now masked on write.
+- CBO.INVAL/CLEAN/FLUSH faulted as loads. Now probed as
+  stores (`MemoryBus::probe_store`), raising store/AMO
+  access/page faults per Zicbom.
+- Config: UART IRQ source 10 (earlier stage), PMLEN 16
+  over-claim removed, Sscofpmf dropped, delegatable lists
+  corrected, undefined params removed (see YAML header).
+
+Baselines after fixes: rv-core 297/0, rv-devices lib 177/2
+(known hello.elf false positives), rv64-emu-gui 170/0,
+riscv-tests 210 passed / 27 failed / 0 errors, fmt clean.
+
+## Still owed
+
+- Ssnpm sail.json audit so its 25 tests can generate.
+- V and H UDB params + suites; medeleg/mideleg/misa config
+  alignment follows from that.
+- FP rounding modes; counting counters (then Sscofpmf).
+- Per-failure triage of Sv/Interrupts/PMP/CSR-walk lists
+  above, in that order: UDB config, sail.json, generated
+  test, then risky behaviour.

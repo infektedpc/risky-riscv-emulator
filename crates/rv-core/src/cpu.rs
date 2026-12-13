@@ -2052,7 +2052,10 @@ impl<B: MemoryBus> Cpu<B> {
                 let addr = self.reg(rs1);
                 match funct7 {
                     0..=2 => {
-                        let _ = self.bus.read_u8(addr)?;
+                        // CBO.INVAL/CLEAN/FLUSH fault as stores
+                        // (store/AMO access/page fault), per the
+                        // Zicbom spec — probe with store kind.
+                        self.bus.probe_store(addr)?;
                         Ok(ExecResult::Next(next))
                     }
                     4 => {
@@ -10790,6 +10793,19 @@ mod tests {
         let mut buf = [0u8; 64];
         assert!(cpu.bus.read_bytes(0x2000, &mut buf));
         assert_eq!(buf, [0u8; 64]);
+    }
+
+    #[test]
+    fn cbo_clean_faults_as_store() {
+        // Zicbom: CBO.CLEAN on an unmapped address raises a
+        // store/AMO access fault, not a load access fault.
+        let code = [(1 << 20) | (10 << 15) | (2 << 12) | 0x0f]; // cbo.clean (x10)
+        let mut cpu = cpu_with(&code);
+        cpu.set_reg(10, 0x9000_0000);
+        assert_eq!(
+            cpu.run(1),
+            RunOutcome::Trapped(Trap::new(TrapKind::StoreAccessFault, 0x9000_0000))
+        );
     }
 
     #[test]

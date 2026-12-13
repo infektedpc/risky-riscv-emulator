@@ -1,1 +1,1 @@
-../run-risky.sh
+config/cores/risky/run-risky.sh

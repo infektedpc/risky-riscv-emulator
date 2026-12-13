@@ -1117,6 +1117,24 @@ pub trait MemoryBus {
     fn write_ram(&mut self, _addr: u64, _data: &[u8]) -> bool {
         false
     }
+
+    /// Check that a store to `addr` would be permitted (translation,
+    /// PMP, physical mapping) without modifying memory. Used by
+    /// CBO.CLEAN/FLUSH/INVAL, which fault as stores. The default
+    /// reads the byte and writes it back, remapping load trap
+    /// kinds to their store counterparts.
+    fn probe_store(&mut self, addr: u64) -> Result<(), Trap> {
+        let v = self.read_u8(addr).map_err(|t| Trap {
+            kind: match t.kind {
+                TrapKind::LoadAccessFault => TrapKind::StoreAccessFault,
+                TrapKind::LoadPageFault => TrapKind::StorePageFault,
+                TrapKind::LoadGuestPageFault => TrapKind::StoreGuestPageFault,
+                k => k,
+            },
+            tval: t.tval,
+        })?;
+        self.write_u8(addr, v)
+    }
 }
 
 /// One AMO operation (funct5), as decoded by the CPU.
@@ -3074,6 +3092,17 @@ impl<B: MemoryBus> MemoryBus for Sv39Memory<B> {
             .map_err(|_| Trap::new(TrapKind::StoreAccessFault, addr))?;
         self.note_access(addr, 1, WatchpointKind::Write);
         Ok(())
+    }
+
+    fn probe_store(&mut self, addr: u64) -> Result<(), Trap> {
+        // Store-kind translation (page-table W permission, A/D
+        // handling) plus PMP, then a physical probe on the inner
+        // bus; no memory is modified.
+        let pa = self.translate(addr, AccessKind::Store)?;
+        self.check_pmp_range(pa, 1, AccessKind::Store, self.data_privilege, addr)?;
+        self.inner
+            .probe_store(pa)
+            .map_err(|_| Trap::new(TrapKind::StoreAccessFault, addr))
     }
 
     fn write_u16(&mut self, addr: u64, value: u16) -> Result<(), Trap> {

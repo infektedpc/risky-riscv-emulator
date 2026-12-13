@@ -4672,3 +4672,43 @@ No emulator code changed; baselines untouched (rv-core
 294/0, rv-devices 177/2 known false positives, gui 170/0,
 riscv-tests 210/27/0 from stage 2). NOT VALIDATED markers
 remain, correctly, until a suite actually runs with Sail.
+
+## ACT4 end-to-end (2026-12-13, Erin's order stage 3, downloads approved)
+
+ACT4 ran for real: mise 2026.12.6, Ruby 3.4.13, uv 0.13.12,
+Bundler 4.1.1, udb gem 0.1.18, Sail 0.17.1 against the
+riscv-arch-test clone at 0d4a90a. Sandbox quirk: Ruby's gem
+cannot use the egress proxy, so the 74 UDB gems were fetched
+with curl into vendor/cache and installed `bundle install
+--local`; make runs use uv directly (`MISE=` empty) to avoid
+mise auto-install retrying the bundler gem.
+
+UDB validation passed after config corrections (Zmmul added,
+Sscofpmf dropped — UDB requires a counting HPM counter,
+MISALIGNED_LDST true with granule 0, medeleg/mideleg
+delegatable lists set to the no-H sets, PMLEN [0,7],
+undefined params for unclaimed extensions removed).
+`sail.json` authored from spike-rv64-max and audited:
+unimplemented extensions disabled, delegatable bits aligned,
+stateen CSRIND/CONTEXT/SRMCFG read-only-zero.
+
+Results: 858 tests, 594 passed / 264 failed. All
+unprivileged integer suites clean (I 51/51, M, A subsets,
+B subsets, Zca/Zcb/Zcd/Zcmop/Zfa, Zicbo*, Zicclsm, Zicsr,
+Zimop, ...). Failures cluster in FP rounding modes (F 69,
+D 68 — RNE/RTZ only, documented limitation), non-counting
+counters, CSR WARL walks, Sv/Svpbmt trap causes, and
+Interrupts priority/trigger cases. Ssnpm signature
+generation itself fails in Sail (envcfg/PMM audit owed);
+V/H not in config yet. Full table and classification in
+`tests/act4/README.md`.
+
+Bugs found by ACT4 and fixed, each with a regression test:
+medeleg/mideleg writes unmasked; mstatus SD bit stored
+instead of derived from FS/VS/XS; mepc/sepc/vsepc bit 0
+writable; CBO.INVAL/CLEAN/FLUSH faulting as loads instead
+of stores (`MemoryBus::probe_store`).
+
+Baselines: rv-core 297/0, rv-devices lib 177/2 (known
+hello.elf false positives), gui 170/0, riscv-tests
+210/27/0, fmt clean.

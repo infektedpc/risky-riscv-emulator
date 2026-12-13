@@ -248,6 +248,15 @@ pub const HPM_COUNT: u16 = 29;
 /// SBI calls must reach M-mode firmware.
 pub const MEDELEG_HANDOFF: u64 = 0xb159;
 pub const MIDELEG_HANDOFF: u64 = 0x222;
+/// Writable `medeleg` bits: the delegatable exception causes
+/// (0-10, 12, 13, 15, 18-23, including the H causes 10 and
+/// 20-23). Bit 11 (ecall from M) and reserved causes are
+/// read-only zero, per the privileged spec.
+pub const MEDELEG_MASK: u64 = 0x00fc_b7ff;
+/// Writable `mideleg` bits: SSI/VSSI/STI/VSTI/SEI/VSEI/SGEI
+/// (1, 2, 5, 6, 9, 10, 12). Machine interrupts and reserved
+/// bits are read-only zero.
+pub const MIDELEG_MASK: u64 = 0x1666;
 /// (counters 0xc00..0xcff, M-mode ID registers 0xf11..0xf14, ...);
 /// the CPU faults a write attempt to any of them (see `execute_csr`).
 /// CSRRW/CSRRWI to them is an illegal instruction. CSRRS/CSRRC to
@@ -305,6 +314,15 @@ pub const MSTATUS_RESET: u64 = (2 << MSTATUS_UXL_SHIFT) | (2 << MSTATUS_SXL_SHIF
 /// the U-mode path (sp = kernel_sp of the zeroed boot frame = 0)
 /// and looped in the handler prologue forever.
 pub const SSTATUS_MASK: u64 = 0x8000_0003_000D_E722;
+
+/// `mstatus`/`sstatus`/`vsstatus` value with the SD bit (63)
+/// derived from FS/VS/XS: SD is set iff any of them is Dirty.
+fn with_sd(status: u64) -> u64 {
+    let dirty = (status >> 13) & 0b11 == 0b11
+        || (status >> 9) & 0b11 == 0b11
+        || (status >> 15) & 0b11 == 0b11;
+    (status & !(1 << 63)) | ((dirty as u64) << 63)
+}
 
 // mip/mie interrupt bits.
 pub const MIP_SSIP: u64 = 1 << 1;
@@ -393,7 +411,10 @@ impl CsrFile {
     /// what a guest needs to arm SBI timer deadlines against).
     pub fn read(&self, csr: u16, cycles: u64, instret: u64, time: u64) -> u64 {
         match csr {
-            CSR_SSTATUS => self.regs[CSR_MSTATUS as usize] & SSTATUS_MASK,
+            // SD (bit 63) is read-only and derived: set iff FS,
+            // VS, or XS is Dirty (0b11).
+            CSR_MSTATUS => with_sd(self.regs[CSR_MSTATUS as usize]),
+            CSR_SSTATUS => with_sd(self.regs[CSR_MSTATUS as usize]) & SSTATUS_MASK,
             CSR_SIE => self.regs[CSR_MIE as usize] & (MIP_SSIP | MIP_STIP | MIP_SEIP),
             CSR_SIP => {
                 // SSIP is writable; STIP/SEIP are read-only mirrors of MIP.
@@ -408,7 +429,7 @@ impl CsrFile {
             // of mip OR hvip, with SGEIP derived from
             // hgeip & hgeie; hvip is plain storage masked to
             // the VS bits.
-            CSR_VSSTATUS => self.regs[CSR_VSSTATUS as usize] & VSSTATUS_MASK,
+            CSR_VSSTATUS => with_sd(self.regs[CSR_VSSTATUS as usize]) & VSSTATUS_MASK,
             CSR_VSIE => (self.regs[CSR_MIE as usize] >> 1) & (MIP_SSIP | MIP_STIP | MIP_SEIP),
             CSR_VSIP => {
                 let hip = (self.regs[CSR_MIP as usize] | self.regs[CSR_HVIP as usize])
@@ -677,6 +698,13 @@ impl CsrFile {
                 }
                 self.regs[CSR_MSECCFG as usize] = new;
             }
+            // Trap delegation: only delegatable causes are
+            // writable; ecall-from-M, machine interrupts, and
+            // reserved bits read as zero.
+            CSR_MEDELEG => self.regs[csr as usize] = value & MEDELEG_MASK,
+            CSR_MIDELEG => self.regs[csr as usize] = value & MIDELEG_MASK,
+            // IALIGN=16: epc bit 0 is read-only zero.
+            CSR_MEPC | CSR_SEPC | CSR_VSEPC => self.regs[csr as usize] = value & !1,
             // Read-only in practice: writes are ignored, not faults.
             CSR_MISA | CSR_MHARTID | CSR_MVENDORID | CSR_MARCHID | CSR_MIMPID | CSR_SCOUNTOVF => {}
             // Counters read the live values; writes to the array would be
@@ -918,6 +946,34 @@ mod tests {
         csrs.apply_handoff_delegation();
         assert_eq!(csrs.raw(CSR_MEDELEG), 0xb159);
         assert_eq!(csrs.raw(CSR_MIDELEG), 0x222);
+    }
+
+    #[test]
+    fn medeleg_mideleg_writes_are_masked() {
+        // Only delegatable causes stick: ecall-from-M (11),
+        // machine interrupts, and reserved bits read as zero.
+        let mut csrs = CsrFile::new();
+        csrs.write(CSR_MEDELEG, u64::MAX);
+        assert_eq!(csrs.raw(CSR_MEDELEG), MEDELEG_MASK);
+        assert_eq!(csrs.raw(CSR_MEDELEG) & (1 << 11), 0);
+        csrs.write(CSR_MIDELEG, u64::MAX);
+        assert_eq!(csrs.raw(CSR_MIDELEG), MIDELEG_MASK);
+    }
+
+    #[test]
+    fn status_sd_bit_is_derived_and_epc_bit0_is_zero() {
+        let mut csrs = CsrFile::new();
+        // FS=Initial: SD clear. FS=Dirty: SD set on read.
+        csrs.write(CSR_MSTATUS, MSTATUS_FS_DIRTY);
+        assert_ne!(csrs.read(CSR_MSTATUS, 0, 0, 0) & (1 << 63), 0);
+        assert_ne!(csrs.read(CSR_SSTATUS, 0, 0, 0) & (1 << 63), 0);
+        csrs.write(CSR_MSTATUS, 1 << 63);
+        assert_eq!(csrs.read(CSR_MSTATUS, 0, 0, 0) & (1 << 63), 0);
+        // IALIGN=16: epc bit 0 reads zero.
+        csrs.write(CSR_MEPC, 0x1001);
+        assert_eq!(csrs.raw(CSR_MEPC), 0x1000);
+        csrs.write(CSR_SEPC, 0x2001);
+        assert_eq!(csrs.raw(CSR_SEPC), 0x2000);
     }
 
     #[test]
