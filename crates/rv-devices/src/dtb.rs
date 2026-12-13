@@ -268,6 +268,7 @@ pub fn build_dtb_multi(
                 "svpbmt",
                 "supm",
                 "ssnpm",
+                "smepmp",
             ],
         );
         b.prop_u32("riscv,cbom-block-size", &[64]);
@@ -546,6 +547,7 @@ mod tests {
             "svpbmt",
             "supm",
             "ssnpm",
+            "smepmp",
         ] {
             // "h" is the first entry in the string list and also
             // the last letter of the `riscv,isa` string

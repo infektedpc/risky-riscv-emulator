@@ -1036,7 +1036,8 @@ impl<B: MemoryBus> Cpu<B> {
         // PMP (Stage 8): pushed on every step, like the VM
         // state above — a PMP CSR write is visible to the next
         // access, and the bus flushes its caches on a change.
-        self.bus.set_pmp(&pmp_entries_from_csrs(&self.csrs));
+        self.bus
+            .set_pmp(&pmp_entries_from_csrs(&self.csrs), self.csrs.mseccfg());
     }
 
     /// Push a one-off bus state for a hypervisor load/store
@@ -1068,7 +1069,8 @@ impl<B: MemoryBus> Cpu<B> {
             mstatus & MSTATUS_MXR != 0,
         );
         self.bus.set_pmm((self.csrs.raw(CSR_SENVCFG) >> 32) & 3);
-        self.bus.set_pmp(&pmp_entries_from_csrs(&self.csrs));
+        self.bus
+            .set_pmp(&pmp_entries_from_csrs(&self.csrs), self.csrs.mseccfg());
     }
 
     /// Pending interrupts: raw MIP, plus SSIP from the SIP register
@@ -3688,6 +3690,13 @@ impl<B: MemoryBus> Cpu<B> {
         // that could never fire (riscv-tests
         // rv64mi-p-breakpoint test 2).
         if (0x7a0..=0x7a5).contains(&csr) {
+            return Err(Trap::new(TrapKind::IllegalInstruction, raw as u64));
+        }
+        // Smepmp: `mseccfg` (0x747) exists; `mseccfgh`
+        // (0x757) is the RV32-only high half and does not
+        // exist on this RV64 hart — any access traps, rather
+        // than falling through to plain CSR storage.
+        if csr == 0x757 {
             return Err(Trap::new(TrapKind::IllegalInstruction, raw as u64));
         }
         // A CSR may only be accessed from its minimum privilege level or
@@ -7848,14 +7857,20 @@ mod tests {
 
     #[test]
     fn pmp_s_mode_load_faults_without_grant() {
-        // (Stage 8) End to end: M-mode configures a PMP entry
-        // that covers the code page (0x1000) but not the data
+        // (Stage 8) End to end: M-mode configures PMP entries
+        // that cover the code page (0x1000) and the page
+        // tables (0x3000-0x7000 — PTE reads are PMP-checked,
+        // so the tables need a grant too) but not the data
         // page (0x2000); the S-mode load then faults with a
         // load access fault, mtval = the faulting VA.
         let mut cpu = cpu_sv39(&[enc_u(0x40000, 10, 0x37), enc_i(0, 10, 3, 1, 0x03)]);
-        // NAPOT 4 KiB RWX at 0x1000: pmpaddr = (0x1000>>2)|0x1ff.
-        cpu.csrs.write(crate::csr::CSR_PMPCFG0, 0x1f);
+        // Entry 0: NAPOT 4 KiB RWX at 0x1000 (code).
+        // Entry 1: NAPOT 16 KiB R at 0x4000 (L1/L0/L1b/L0b).
+        // Entry 2: NAPOT 4 KiB R at 0x3000 (root).
+        cpu.csrs.write(crate::csr::CSR_PMPCFG0, 0x19_191f);
         cpu.csrs.write(crate::csr::CSR_PMPADDR0, 0x5ff);
+        cpu.csrs.write(crate::csr::CSR_PMPADDR0 + 1, 0x17ff);
+        cpu.csrs.write(crate::csr::CSR_PMPADDR0 + 2, 0xdff);
         assert_eq!(
             cpu.run(2),
             RunOutcome::Trapped(Trap::new(TrapKind::LoadAccessFault, 0x4000_0000))

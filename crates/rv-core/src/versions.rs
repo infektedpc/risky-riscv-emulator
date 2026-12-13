@@ -39,16 +39,24 @@
 //!   CSR-caused illegal instruction reports the CSR address
 //!   as tval instead of the faulting instruction, which the
 //!   Sstvala wording does not allow.
-//! * PMP (Stage 8): 16 entries (pmpcfg0 + pmpcfg2 — the RV64
-//!   even-only layout — pmpaddr0-15), TOR/NA4/NAPOT matching,
-//!   locked entries enforced for M-mode, unlocked entries
-//!   bypassed by M-mode. No Smepmp: `mseccfg` reads 0.
-//!   Page-table-walk PTE reads are NOT PMP-checked (known
-//!   gap). The firmware handoff installs one unlocked NAPOT
-//!   RWX entry over the whole address space before entering
-//!   S-mode, like OpenSBI; the DTB advertises no PMP property
-//!   (there is no standard one) — firmware discovers the 16
-//!   entries by probing the CSRs.
+//! * PMP (Stage 8) + Smepmp: 16 entries (pmpcfg0 + pmpcfg2 —
+//!   the RV64 even-only layout — pmpaddr0-15), TOR/NA4/NAPOT
+//!   matching, locked entries enforced for M-mode, unlocked
+//!   entries bypassed by M-mode (legacy rules while
+//!   `mseccfg` = 0). Smepmp is implemented: `mseccfg`
+//!   MML/MMWP/RLB with sticky MML/MMWP, RLB lockout once an
+//!   entry locks, the MML truth table (M-only / S/U-only /
+//!   Shared-Region rules), rule 4b write rejection, and
+//!   rule 4c M-fetch denial; `smepmp` is in the DTB list.
+//!   Page-table-walk PTE reads are PMP-checked at effective
+//!   privilege S (first-stage, G-stage, and VS PTE host
+//!   reads), denial raising an access fault for the original
+//!   access type. The firmware handoff installs one unlocked
+//!   NAPOT RWX entry over the whole address space before
+//!   entering S-mode, like OpenSBI, and leaves `mseccfg` at
+//!   its reset value 0; firmware discovers the 16 entries by
+//!   probing the CSRs (there is no standard DTB PMP
+//!   property).
 //! * SBI: BASE `get_spec_version` reports 2.0, but only a
 //!   subset of SBI 2.0 is implemented (BASE, TIME, DBCN, HSM
 //!   including hart_suspend, SRST, SUSP suspend-to-RAM, IPI,
@@ -82,7 +90,7 @@ pub const ISA_BASELINE: &str = "RV64GCVH (rv64imafdcvh)";
 pub const ISA_EXTENSIONS: &str =
     "h, v, zvl128b, zba, zbb, zbs, zicbom, zicbop, zicboz, zicond, zicsr, \
     zifencei, zicntr, zfhmin, zfa, zcb, zimop, zcmop, zawrs, zacas, zabha, sstc, ssccptr, \
-    sstvecd, sscounterenw, zihpm, sv48, svade, svinval, svnapot, svpbmt, supm, ssnpm";
+    sstvecd, sscounterenw, zihpm, sv48, svade, svinval, svnapot, svpbmt, supm, ssnpm, smepmp";
 
 /// Privileged spec version, honestly stated. See the module
 /// docs above for what is and is not included.
@@ -93,15 +101,16 @@ pub const PRIVILEGED_SPEC: &str =
 pub const PRIVILEGED_NOT_IMPLEMENTED: &str = "not full privileged 1.13: no Sv57, \
     HPM counters are non-counting storage (Zihpm), Zkt not claimed (hardware timing property)";
 
-/// PMP, honestly stated (Stage 8). See the module docs
-/// above for what is and is not included.
+/// PMP, honestly stated (Stage 8 + Smepmp). See the module
+/// docs above for what is and is not included.
 pub const PMP_SPEC: &str = "16 entries (pmpcfg0 + pmpcfg2, pmpaddr0-15), TOR/NA4/NAPOT, \
-    locked entries enforced for M-mode; firmware handoff grants one unlocked NAPOT RWX entry \
-    over all memory before entering S-mode";
+    locked entries enforced for M-mode, page-table-walk PTE reads PMP-checked at S-mode; \
+    Smepmp mseccfg MML/MMWP/RLB (resets 0 = legacy rules); firmware handoff grants one \
+    unlocked NAPOT RWX entry over all memory before entering S-mode";
 
 /// What the PMP label deliberately does NOT cover.
-pub const PMP_NOT_IMPLEMENTED: &str = "no Smepmp (mseccfg reads 0, no MML/MMWP/RLB); \
-    page-table-walk PTE reads are not PMP-checked";
+pub const PMP_NOT_IMPLEMENTED: &str = "no Zkr (mseccfg.USEED reads 0); \
+    no PMP granularity coarser than 4 bytes (NA4 supported)";
 
 /// SBI version, honestly stated. `BASE get_spec_version`
 /// reports 2.0, but only the listed subset is implemented.
@@ -163,10 +172,13 @@ mod tests {
         assert!(report.contains("h, v, zvl128b"), "{report}");
         assert!(!report.contains("no H"), "{report}");
         assert!(!report.contains("missing H"), "{report}");
-        // Stage 8: PMP is stated, with its limits.
+        // Stage 8 + Smepmp: PMP is stated, Smepmp is
+        // implemented and advertised, PTE reads are checked.
         assert!(report.contains("PMP: 16 entries"), "{report}");
-        assert!(report.contains("no Smepmp"), "{report}");
-        assert!(report.contains("not PMP-checked"), "{report}");
+        assert!(report.contains("smepmp"), "{report}");
+        assert!(!report.contains("no Smepmp"), "{report}");
+        assert!(report.contains("PTE reads PMP-checked"), "{report}");
+        assert!(!report.contains("not PMP-checked"), "{report}");
         // SBI must be stated as a subset, not a full version.
         assert!(report.contains("subset only"), "{report}");
         assert!(report.contains("not SBI 3.0"), "{report}");

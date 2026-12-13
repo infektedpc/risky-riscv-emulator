@@ -241,12 +241,19 @@ range when the run ends — the RISCOF/ACT signature dump.
   DTB's `riscv,isa-extensions` lists exactly this set —
   nothing unimplemented is advertised. See `ROUNDLOG.md`
   Stages 4, 6, 3 and 4.
-- PMP (Stage 8): 16 entries (`pmpcfg0` + `pmpcfg2`,
-  `pmpaddr0-15`), TOR/NA4/NAPOT matching, locked entries
-  enforced for M-mode. The firmware handoff grants S/U
-  access to all memory with one unlocked NAPOT RWX entry.
-  No Smepmp; page-table-walk PTE reads are not PMP-checked
-  (known gap). See `ROUNDLOG.md` Stage 8.
+- PMP (Stage 8) + Smepmp: 16 entries (`pmpcfg0` +
+  `pmpcfg2`, `pmpaddr0-15`), TOR/NA4/NAPOT matching, locked
+  entries enforced for M-mode, page-table-walk PTE reads
+  PMP-checked at effective privilege S (first-stage,
+  G-stage and VS PTE reads; denial is an access fault for
+  the original access type). Smepmp `mseccfg` MML/MMWP/RLB
+  is implemented (sticky MML/MMWP, RLB lockout, MML truth
+  table with M-only / S/U-only / Shared-Region rules) and
+  `smepmp` is advertised in the DTB; `mseccfg` resets to 0,
+  so guests that never touch it see the legacy rules. The
+  firmware handoff grants S/U access to all memory with one
+  unlocked NAPOT RWX entry. See `ROUNDLOG.md` Stage 8 and
+  the PMP/Smepmp stage.
 - Virtio-net + virtio-rng (Stage 5): virtio-net (device 1,
   slot 3, IRQ 4) with RX/TX queues, MAC 52:54:00:12:34:56,
   link up, MTU 1500 — default backend is a slirp-style
@@ -344,14 +351,19 @@ these labels than they say.
 - **PMP:** 16 entries (`pmpcfg0` + `pmpcfg2` — the RV64
   even-only layout — `pmpaddr0-15`), TOR/NA4/NAPOT matching,
   locked entries enforced for M-mode, unlocked entries
-  bypassed by M-mode (Stage 8). No Smepmp: `mseccfg` reads 0.
-  The firmware handoff installs one unlocked NAPOT RWX entry
-  over all memory before entering S-mode, like OpenSBI —
-  without it, S/U accesses with no matching entry fault.
-  Known gap: page-table-walk PTE reads are not PMP-checked.
-  There is no standard DTB property for PMP, so the DTB
-  advertises none; firmware discovers the 16 entries by
-  probing the CSRs.
+  bypassed by M-mode (Stage 8). Smepmp is implemented:
+  `mseccfg` (0x747) MML/MMWP/RLB with sticky MML/MMWP, RLB
+  lockout once any entry locks, rule 4b write rejection and
+  rule 4c M-fetch denial; `smepmp` is in the DTB's
+  `riscv,isa-extensions`. `mseccfg` resets to 0 (legacy
+  rules), and `mseccfg.USEED` reads 0 (no Zkr).
+  Page-table-walk PTE reads are PMP-checked at effective
+  privilege S. The firmware handoff installs one unlocked
+  NAPOT RWX entry over all memory before entering S-mode,
+  like OpenSBI — without it, S/U accesses (and page-table
+  walks) with no matching entry fault. There is no standard
+  DTB property for the entry count, so firmware discovers
+  the 16 entries by probing the CSRs.
 - **Zkt:** not claimed. It is a hardware timing property
   (data-independent timing of certain instructions), not an
   ISA feature a software emulator can implement — host

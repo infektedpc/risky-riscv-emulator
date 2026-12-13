@@ -2461,12 +2461,13 @@ impl SystemEmulator {
             mstatus & MSTATUS_SUM != 0,
             mstatus & MSTATUS_MXR != 0,
         );
-        // PMP (Stage 8): push the entries too, so a GDB
-        // read/walk after a register write sees the current
-        // PMP state (the VA access itself bypasses PMP below
-        // — this push is for the bus's stored entries).
+        // PMP (Stage 8) + Smepmp: push the entries and
+        // mseccfg too, so a GDB read/walk after a register
+        // write sees the current PMP state (the VA access
+        // itself bypasses PMP below — this push is for the
+        // bus's stored entries).
         let entries = pmp_entries_from_csrs(&cpu.csrs);
-        cpu.bus.set_pmp(&entries);
+        cpu.bus.set_pmp(&entries, cpu.csrs.mseccfg());
     }
 
     /// All GDB registers of `hart` (x0-x31, pc, f0-f31, fcsr,

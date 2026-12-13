@@ -54,13 +54,31 @@
 //!   cannot trap, so it reads 0 / ignores writes for them).
 //!   `pmpcfg4-14` (entries 16-63, unimplemented) read 0 and ignore
 //!   writes, as do `pmpaddr16-63`. Each `pmpcfg` byte is WARL:
-//!   only L/A/X/W/R survive (mask 0x8F), and the reserved R=0,W=1
-//!   combination is clamped to R=0,W=0. A locked entry's config
-//!   byte and address are immutable until reset; a locked TOR
-//!   entry also locks the previous entry's address. `pmpaddr` is
-//!   the physical address >> 2, 54 bits on RV64. `mseccfg`
-//!   (0x747, Smepmp) is NOT implemented: it reads 0 and ignores
-//!   writes, so nothing can claim Smepmp behaviour.
+//!   only L/A/X/W/R survive (mask 0x9F). The R=0,W=1 combination
+//!   is stored as written: it is reserved while `mseccfg`.MML=0
+//!   (software must not rely on it; the permission check applies
+//!   the R/W bits literally), but with MML=1 it encodes a
+//!   Shared-Region rule (Smepmp), so clamping it away would make
+//!   shared regions unprogrammable. A locked entry's config
+//!   byte and address are immutable until reset, unless
+//!   `mseccfg`.RLB is set; a locked TOR entry also locks the
+//!   previous entry's address. `pmpaddr` is the physical
+//!   address >> 2, 54 bits on RV64.
+//! * Smepmp (`mseccfg`, 0x747): MML (bit 0) and MMWP (bit 1)
+//!   are sticky — once set they cannot be cleared until reset.
+//!   RLB (bit 2) lets locked entries be edited while set; it
+//!   can be set only while no entry is locked (once an entry
+//!   locks with RLB=0, RLB is locked at 0 until reset), and it
+//!   can always be cleared. While MML=1 and RLB=0, a `pmpcfg`
+//!   byte write that would create an M-mode-only or locked
+//!   Shared-Region rule with execute permission (LRWX =
+//!   1001/1010/1011/1101) is ignored, leaving the byte
+//!   unchanged (Smepmp rule 4b). `mseccfg` resets to 0, so a
+//!   guest that never touches it sees legacy PMP behaviour
+//!   exactly. `mseccfgh` (0x757) is RV32-only and traps as an
+//!   illegal instruction here (see `Cpu::execute_csr`). The
+//!   permission table itself lives in `mmu.rs`
+//!   (`pmp_permits`).
 //!   `apply_firmware_pmp` is the emulator-as-firmware grant: with
 //!   PMP present, an S/U access with no matching entry faults, so
 //!   the S-mode handoff (see `rv-devices/src/system.rs`) installs
@@ -141,9 +159,20 @@ pub const CSR_PMPCFG0: u16 = 0x3a0;
 pub const CSR_PMPCFG2: u16 = 0x3a2;
 /// First PMP address CSR (`pmpaddr0`); entries run 0x3B0-0x3EF.
 pub const CSR_PMPADDR0: u16 = 0x3b0;
-/// Machine security configuration (Smepmp) — NOT implemented:
-/// reads 0, ignores writes (see the module docs).
+/// Machine security configuration (Smepmp): MML/MMWP/RLB
+/// (see the module docs). `mseccfgh` (0x757) is RV32-only
+/// and does not exist on this RV64 hart.
 pub const CSR_MSECCFG: u16 = 0x747;
+/// `mseccfg`.MML — Machine Mode Lockdown (sticky).
+pub const MSECCFG_MML: u64 = 1 << 0;
+/// `mseccfg`.MMWP — Machine Mode Whitelist Policy (sticky).
+pub const MSECCFG_MMWP: u64 = 1 << 1;
+/// `mseccfg`.RLB — Rule Locking Bypass.
+pub const MSECCFG_RLB: u64 = 1 << 2;
+/// Writable `mseccfg` bits. Bit 8 (USEED) belongs to Zkr,
+/// which is not implemented, so it reads 0 like every other
+/// reserved bit.
+pub const MSECCFG_MASK: u64 = MSECCFG_MML | MSECCFG_MMWP | MSECCFG_RLB;
 /// Number of PMP entries implemented (16: pmpcfg0 + pmpcfg2).
 pub const PMP_COUNT: usize = 16;
 /// `pmpaddr` holds physical address bits [55:2]: 54 bits.
@@ -155,17 +184,12 @@ pub const PMPCFG_BYTE_MASK: u64 = 0x9f;
 /// one unlocked NAPOT entry, R/W/X.
 pub const PMP_FIRMWARE_CFG: u64 = 0x1f;
 
-/// Mask one `pmpcfg` byte to its WARL fields (L/A/X/W/R) and
-/// clamp the reserved R=0,W=1 combination to R=0,W=0 — a
-/// write-only PMP entry is not a legal encoding, and the
-/// WARL choice here is to drop the W bit.
+/// Mask one `pmpcfg` byte to its WARL fields (L/A/X/W/R).
+/// The R=0,W=1 combination is stored as written: reserved
+/// while `mseccfg`.MML=0, but a Shared-Region encoding when
+/// MML=1 (Smepmp) — see the module docs.
 fn pmp_cfg_byte(value: u64) -> u64 {
-    let b = value & PMPCFG_BYTE_MASK;
-    if b & 1 == 0 {
-        b & !2
-    } else {
-        b
-    }
+    value & PMPCFG_BYTE_MASK
 }
 pub const CSR_MCOUNTINHIBIT: u16 = 0x320;
 pub const CSR_SCOUNTOVF: u16 = 0xda0;
@@ -417,14 +441,14 @@ impl CsrFile {
             // read back their WARL-masked bytes; every other
             // pmpcfg (odd ones, and the even ones for entries
             // 16-63) reads 0. pmpaddr0-15 read back masked to 54
-            // bits; pmpaddr16-63 read 0. mseccfg (Smepmp, not
-            // implemented) reads 0.
+            // bits; pmpaddr16-63 read 0. mseccfg (Smepmp) reads
+            // back MML/MMWP/RLB; reserved bits read 0.
             CSR_PMPCFG0 => self.pmp_cfg_reg(CSR_PMPCFG0),
             CSR_PMPCFG2 => self.pmp_cfg_reg(CSR_PMPCFG2),
             0x3a1..=0x3af => 0,
             CSR_PMPADDR0..=0x3bf => self.regs[csr as usize] & PMPADDR_MASK,
             0x3c0..=0x3ef => 0,
-            CSR_MSECCFG => 0,
+            CSR_MSECCFG => self.regs[CSR_MSECCFG as usize] & MSECCFG_MASK,
             _ => self.regs[csr as usize],
         }
     }
@@ -465,6 +489,21 @@ impl CsrFile {
             }
         }
         false
+    }
+
+    /// Current `mseccfg` value (Smepmp MML/MMWP/RLB only).
+    /// The CPU pushes this into the bus with the PMP entries
+    /// on every step.
+    pub fn mseccfg(&self) -> u64 {
+        self.regs[CSR_MSECCFG as usize] & MSECCFG_MASK
+    }
+
+    /// True when any PMP entry (including OFF entries) has
+    /// its L bit set. Gates `mseccfg`.RLB: while RLB=0 and
+    /// any entry is locked, RLB is locked at 0 (Smepmp
+    /// rule 2b).
+    pub fn any_pmp_locked(&self) -> bool {
+        (0..PMP_COUNT).any(|i| self.pmp_cfg(i) & 0x80 != 0)
     }
 
     /// Firmware PMP grant (Stage 8): one unlocked NAPOT RWX
@@ -571,21 +610,39 @@ impl CsrFile {
             CSR_MCOUNTEREN | CSR_SCOUNTEREN => {
                 self.regs[csr as usize] = value & 0xffff_ffff;
             }
-            // PMP (Stage 8): a config write touches one byte at a
-            // time — a locked byte is immutable, the others take
-            // the WARL-masked value. An address write is ignored
-            // when the address is locked (its own entry, or the
-            // next entry locked with A=TOR), and is masked to 54
+            // PMP (Stage 8) + Smepmp: a config write touches one
+            // byte at a time — a locked byte is immutable unless
+            // mseccfg.RLB is set, the others take the WARL-masked
+            // value. While MML=1 and RLB=0, a byte write that
+            // would create an M-mode-only or locked Shared-Region
+            // rule with execute permission (LRWX =
+            // 1001/1010/1011/1101) is ignored, leaving the byte
+            // unchanged (Smepmp rule 4b: no new M-executable
+            // regions after lockdown, unless RLB lifts it).
+            // An address write is ignored when the address is
+            // locked (its own entry, or the next entry locked
+            // with A=TOR) and RLB is clear, and is masked to 54
             // bits otherwise. Unimplemented pmpcfg/pmpaddr CSRs
-            // and mseccfg (Smepmp) ignore writes.
+            // ignore writes.
             CSR_PMPCFG0 | CSR_PMPCFG2 => {
                 let base = if csr == CSR_PMPCFG0 { 0 } else { 8 };
+                let mseccfg = self.mseccfg();
+                let rlb = mseccfg & MSECCFG_RLB != 0;
+                let mml = mseccfg & MSECCFG_MML != 0;
                 let mut cur = self.regs[csr as usize];
                 for j in 0..8 {
-                    if self.pmp_cfg(base + j) & 0x80 != 0 {
+                    if !rlb && self.pmp_cfg(base + j) & 0x80 != 0 {
                         continue; // locked byte: immutable
                     }
                     let byte = pmp_cfg_byte(value >> (8 * j));
+                    // LRWX: L is bit 7, R/W/X are bits 0/1/2.
+                    let lrw = ((byte >> 7) << 3)
+                        | ((byte & 1) << 2)
+                        | (((byte >> 1) & 1) << 1)
+                        | ((byte >> 2) & 1);
+                    if mml && !rlb && matches!(lrw, 0b1001 | 0b1010 | 0b1011 | 0b1101) {
+                        continue; // rule 4b: write ignored
+                    }
                     cur = (cur & !(0xff << (8 * j))) | (byte << (8 * j));
                 }
                 self.regs[csr as usize] = cur;
@@ -593,12 +650,33 @@ impl CsrFile {
             0x3a1..=0x3af => {}
             CSR_PMPADDR0..=0x3bf => {
                 let i = (csr - CSR_PMPADDR0) as usize;
-                if !self.pmp_addr_locked(i) {
+                if self.mseccfg() & MSECCFG_RLB != 0 || !self.pmp_addr_locked(i) {
                     self.regs[csr as usize] = value & PMPADDR_MASK;
                 }
             }
             0x3c0..=0x3ef => {}
-            CSR_MSECCFG => {}
+            // Smepmp mseccfg: MML and MMWP are sticky (once set,
+            // writes cannot clear them until reset). RLB can be
+            // cleared at any time; it can be set only while no
+            // PMP entry is locked — with RLB=0 and any entry
+            // locked (including OFF entries), RLB is locked at
+            // 0 and writes to it are ignored (rule 2b). Keeping
+            // RLB=1 across a write is always allowed.
+            CSR_MSECCFG => {
+                let old = self.mseccfg();
+                let mut new = old & (MSECCFG_MML | MSECCFG_MMWP);
+                new |= value & (MSECCFG_MML | MSECCFG_MMWP);
+                let want_rlb = value & MSECCFG_RLB != 0;
+                let rlb = if want_rlb && old & MSECCFG_RLB == 0 && self.any_pmp_locked() {
+                    false // locked at 0 by an existing locked entry
+                } else {
+                    want_rlb
+                };
+                if rlb {
+                    new |= MSECCFG_RLB;
+                }
+                self.regs[CSR_MSECCFG as usize] = new;
+            }
             // Read-only in practice: writes are ignored, not faults.
             CSR_MISA | CSR_MHARTID | CSR_MVENDORID | CSR_MARCHID | CSR_MIMPID | CSR_SCOUNTOVF => {}
             // Counters read the live values; writes to the array would be
@@ -975,12 +1053,15 @@ mod tests {
         csrs.write(0x3a4, u64::MAX);
         assert_eq!(csrs.read(0x3a1, 0, 0, 0), 0);
         assert_eq!(csrs.read(0x3a4, 0, 0, 0), 0);
-        // The reserved R=0,W=1 combination is clamped to R=0,W=0.
+        // The R=0,W=1 combination is stored as written: it is
+        // reserved while mseccfg.MML=0, but encodes a
+        // Shared-Region rule when MML=1 (Smepmp), so it must
+        // not be clamped away.
         let mut csrs = CsrFile::new();
         csrs.write(CSR_PMPCFG0, 0x02); // entry 0: W only
-        assert_eq!(csrs.read(CSR_PMPCFG0, 0, 0, 0), 0);
+        assert_eq!(csrs.read(CSR_PMPCFG0, 0, 0, 0), 0x02);
         csrs.write(CSR_PMPCFG0, 0x1a); // entry 0: A=NAPOT, W only
-        assert_eq!(csrs.read(CSR_PMPCFG0, 0, 0, 0), 0x18);
+        assert_eq!(csrs.read(CSR_PMPCFG0, 0, 0, 0), 0x1a);
         // pmpaddr is masked to 54 bits; pmpaddr16+ read 0.
         csrs.write(CSR_PMPADDR0, u64::MAX);
         assert_eq!(csrs.read(CSR_PMPADDR0, 0, 0, 0), PMPADDR_MASK);
@@ -1020,18 +1101,148 @@ mod tests {
     }
 
     #[test]
-    fn pmp_mseccfg_reads_zero_and_firmware_grant() {
-        // (Stage 8, PMP): Smepmp is not implemented — mseccfg
-        // reads 0 and ignores writes.
-        let mut csrs = CsrFile::new();
-        csrs.write(CSR_MSECCFG, u64::MAX);
-        assert_eq!(csrs.read(CSR_MSECCFG, 0, 0, 0), 0);
+    fn pmp_firmware_grant() {
         // The firmware grant: entry 0 unlocked NAPOT RWX over
-        // the whole address space.
+        // the whole address space; mseccfg stays 0, so the
+        // guest sees legacy PMP behaviour.
+        let mut csrs = CsrFile::new();
         csrs.apply_firmware_pmp();
         assert_eq!(csrs.read(CSR_PMPCFG0, 0, 0, 0), PMP_FIRMWARE_CFG);
         assert_eq!(csrs.read(CSR_PMPADDR0, 0, 0, 0), PMPADDR_MASK);
         assert_eq!(csrs.pmp_cfg(0), 0x1f);
         assert!(!csrs.pmp_addr_locked(0));
+        assert_eq!(csrs.mseccfg(), 0);
+    }
+
+    #[test]
+    fn smepmp_mseccfg_sticky_bits_and_warl() {
+        // Smepmp: mseccfg resets to 0; only MML/MMWP/RLB are
+        // writable (bit 8 USEED is Zkr, not implemented, and
+        // reads 0 like every reserved bit).
+        let mut csrs = CsrFile::new();
+        assert_eq!(csrs.read(CSR_MSECCFG, 0, 0, 0), 0);
+        csrs.write(CSR_MSECCFG, u64::MAX);
+        assert_eq!(csrs.read(CSR_MSECCFG, 0, 0, 0), MSECCFG_MASK);
+        // MML and MMWP are sticky: writing 0 cannot clear
+        // them. RLB can be cleared at any time.
+        csrs.write(CSR_MSECCFG, 0);
+        assert_eq!(csrs.read(CSR_MSECCFG, 0, 0, 0), MSECCFG_MML | MSECCFG_MMWP);
+        // Each sticky bit also sticks on its own.
+        let mut csrs = CsrFile::new();
+        csrs.write(CSR_MSECCFG, MSECCFG_MML);
+        csrs.write(CSR_MSECCFG, MSECCFG_MMWP);
+        assert_eq!(csrs.read(CSR_MSECCFG, 0, 0, 0), MSECCFG_MML | MSECCFG_MMWP);
+    }
+
+    #[test]
+    fn smepmp_rlb_locked_out_by_locked_entry() {
+        // Smepmp rule 2b: with RLB=0 and any entry locked
+        // (including an OFF entry), RLB is locked at 0.
+        let mut csrs = CsrFile::new();
+        // Lock entry 3 (L set, A=OFF — a disabled entry).
+        csrs.write(CSR_PMPCFG0, 0x80 << 24);
+        csrs.write(CSR_MSECCFG, MSECCFG_RLB);
+        assert_eq!(csrs.mseccfg() & MSECCFG_RLB, 0);
+        // With no locked entries RLB can be set, cleared, and
+        // set again.
+        let mut csrs = CsrFile::new();
+        csrs.write(CSR_MSECCFG, MSECCFG_RLB);
+        assert_eq!(csrs.mseccfg() & MSECCFG_RLB, MSECCFG_RLB);
+        csrs.write(CSR_MSECCFG, 0);
+        assert_eq!(csrs.mseccfg() & MSECCFG_RLB, 0);
+        csrs.write(CSR_MSECCFG, MSECCFG_RLB);
+        assert_eq!(csrs.mseccfg() & MSECCFG_RLB, MSECCFG_RLB);
+        // Locking an entry while RLB=1 does not clear RLB,
+        // and keeping RLB=1 across a write is allowed; but
+        // once cleared with a locked entry present, it is
+        // locked out.
+        csrs.write(CSR_PMPCFG0, 0x80);
+        csrs.write(CSR_MSECCFG, MSECCFG_RLB);
+        assert_eq!(csrs.mseccfg() & MSECCFG_RLB, MSECCFG_RLB);
+        csrs.write(CSR_MSECCFG, 0);
+        csrs.write(CSR_MSECCFG, MSECCFG_RLB);
+        assert_eq!(csrs.mseccfg() & MSECCFG_RLB, 0);
+    }
+
+    #[test]
+    fn smepmp_rlb_makes_locked_entries_editable() {
+        // With RLB=1, locked config bytes and addresses
+        // (including a locked TOR entry's previous address)
+        // can be edited; clearing RLB locks them again.
+        let mut csrs = CsrFile::new();
+        csrs.write(CSR_MSECCFG, MSECCFG_RLB);
+        csrs.write(CSR_PMPADDR0, 0x100);
+        csrs.write(CSR_PMPADDR0 + 1, 0x200);
+        // Entry 0: locked NAPOT RWX. Entry 1: locked TOR RWX.
+        csrs.write(CSR_PMPCFG0, 0x9f | (0x8f << 8));
+        // Both locked, but RLB=1: edits land.
+        csrs.write(CSR_PMPADDR0, 0x300); // own addr + TOR lower bound
+        assert_eq!(csrs.read(CSR_PMPADDR0, 0, 0, 0), 0x300);
+        csrs.write(CSR_PMPADDR0 + 1, 0x400);
+        assert_eq!(csrs.read(CSR_PMPADDR0 + 1, 0, 0, 0), 0x400);
+        csrs.write(CSR_PMPCFG0, 0x1f); // unlock entry 0, clear entry 1
+        assert_eq!(csrs.read(CSR_PMPCFG0, 0, 0, 0), 0x1f);
+        // Re-lock entry 0, clear RLB: immutable again, and
+        // RLB is now locked out.
+        csrs.write(CSR_PMPCFG0, 0x9f);
+        csrs.write(CSR_MSECCFG, 0);
+        csrs.write(CSR_PMPCFG0, 0);
+        assert_eq!(csrs.read(CSR_PMPCFG0, 0, 0, 0) & 0xff, 0x9f);
+        csrs.write(CSR_PMPADDR0, 0x999);
+        assert_eq!(csrs.read(CSR_PMPADDR0, 0, 0, 0), 0x300);
+        csrs.write(CSR_MSECCFG, MSECCFG_RLB);
+        assert_eq!(csrs.mseccfg() & MSECCFG_RLB, 0);
+    }
+
+    #[test]
+    fn smepmp_mml_rejects_new_m_executable_rules() {
+        // Smepmp rule 4b: while MML=1 and RLB=0, pmpcfg byte
+        // writes creating an M-mode-only or locked
+        // Shared-Region rule with execute permission
+        // (LRWX = 1001/1010/1011/1101) are ignored.
+        // Byte = L<<7 | A<<3 | X<<2 | W<<1 | R, A=NAPOT (3).
+        let byte = |lrwx: u8| -> u64 {
+            let l = (lrwx >> 3) & 1;
+            let r = (lrwx >> 2) & 1;
+            let w = (lrwx >> 1) & 1;
+            let x = lrwx & 1;
+            ((l << 7) | (3 << 3) | (x << 2) | (w << 1) | r) as u64
+        };
+        for lrw in [0b1001u8, 0b1010, 0b1011, 0b1101] {
+            let mut csrs = CsrFile::new();
+            csrs.write(CSR_MSECCFG, MSECCFG_MML);
+            csrs.write(CSR_PMPCFG0, byte(lrw));
+            assert_eq!(
+                csrs.read(CSR_PMPCFG0, 0, 0, 0) & 0xff,
+                0,
+                "LRWX {lrw:04b} must be rejected under MML"
+            );
+            // RLB lifts the restriction (set RLB before any
+            // entry locks; MML is already sticky-set).
+            let mut csrs = CsrFile::new();
+            csrs.write(CSR_MSECCFG, MSECCFG_MML | MSECCFG_RLB);
+            csrs.write(CSR_PMPCFG0, byte(lrw));
+            assert_eq!(csrs.read(CSR_PMPCFG0, 0, 0, 0) & 0xff, byte(lrw));
+            // With MML=0 the same write is a legacy locked
+            // executable rule and is accepted.
+            let mut csrs = CsrFile::new();
+            csrs.write(CSR_PMPCFG0, byte(lrw));
+            assert_eq!(csrs.read(CSR_PMPCFG0, 0, 0, 0) & 0xff, byte(lrw));
+        }
+        // Non-executable locked rules and S/U-only executable
+        // rules are still addable under MML.
+        let mut csrs = CsrFile::new();
+        csrs.write(CSR_MSECCFG, MSECCFG_MML);
+        for (i, lrw) in [0b1000u8, 0b1100, 0b1110, 0b1111, 0b0001, 0b0101, 0b0111]
+            .iter()
+            .enumerate()
+        {
+            csrs.write(CSR_PMPCFG0, byte(*lrw) << (8 * i));
+            assert_eq!(
+                (csrs.read(CSR_PMPCFG0, 0, 0, 0) >> (8 * i)) & 0xff,
+                byte(*lrw),
+                "LRWX {lrw:04b} must be accepted under MML"
+            );
+        }
     }
 }

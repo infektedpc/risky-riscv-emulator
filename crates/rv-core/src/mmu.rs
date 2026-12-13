@@ -485,9 +485,9 @@ pub struct WatchpointHit {
     pub kind: WatchpointKind,
 }
 
-/// Physical Memory Protection (Stage 8): 16 entries, as in
-/// the privileged spec §3.7 (privileged 1.12, without
-/// Smepmp — see below).
+/// Physical Memory Protection (Stage 8) with Smepmp: 16
+/// entries, as in the privileged spec §3.7 plus the Smepmp
+/// `mseccfg` enhancements (MML/MMWP/RLB).
 ///
 /// * One entry is a masked `pmpcfg` byte (L/A/R/W/X) plus a
 ///   `pmpaddr` value (physical address >> 2, 54 bits on RV64).
@@ -496,23 +496,38 @@ pub struct WatchpointHit {
 ///   for i=0), NA4 (A=2: one 4-byte word), and NAPOT (A=3:
 ///   a naturally aligned power-of-two region, size from the
 ///   trailing ones of `pmpaddr`).
-/// * Matching is lowest-numbered-entry-wins. No matching entry
-///   denies S/U and allows M. A matching UNLOCKED entry allows
-///   an M-mode access regardless of its R/W/X bits; a matching
-///   LOCKED entry enforces its permissions on M too. (This is
-///   why the firmware grant in `CsrFile::apply_firmware_pmp`
-///   is unlocked: it grants S/U without constraining M.)
-/// * Smepmp is NOT implemented: `mseccfg` reads 0, so there is
-///   no MML/MMWP/RLB — M-mode has no whitelist policy and no
-///   lockdown mode.
-/// * Page-table-walk PTE reads are NOT PMP-checked here. The
-///   spec applies PMP to them (effective privilege S), but this
-///   emulator's walker reads PTEs straight from the inner bus;
-///   that is a known gap, owed — explicit CPU accesses (fetch /
-///   load / store / AMO / LR / SC, including HLV) are checked.
-/// * The DTB advertises no PMP property (there is no standard
-///   one): firmware discovers the 16 entries by probing the
-///   CSRs, exactly as OpenSBI does.
+/// * Matching is lowest-numbered-entry-wins. With
+///   `mseccfg` = 0 the legacy rules apply exactly: no matching
+///   entry denies S/U and allows M; a matching UNLOCKED entry
+///   allows an M-mode access regardless of its R/W/X bits; a
+///   matching LOCKED entry enforces its permissions on M too.
+///   (This is why the firmware grant in
+///   `CsrFile::apply_firmware_pmp` is unlocked: it grants S/U
+///   without constraining M.)
+/// * Smepmp: MMWP flips the M-mode no-match default to denied.
+///   MML replaces the permission rule with the Smepmp truth
+///   table over {L,R,W,X} (see [`pmp_mml_perms`]): L marks an
+///   M-mode-only rule, no L an S/U-mode-only rule, and the
+///   RW=01 / LRWX=1111 encodings are Shared-Regions; M-mode
+///   execution from a region with no matching rule is denied
+///   even when MMWP is clear (rule 4c). RLB and the sticky
+///   MML/MMWP bits are CSR-write rules, in `csr.rs`.
+/// * Page-table-walk PTE reads ARE PMP-checked (privileged
+///   spec §3.7: "PMP checks are also applied to page-table
+///   accesses for virtual-address translation, for which the
+///   effective privilege mode is S"; §4.3.2: a PTE access that
+///   violates a PMP check raises an access exception
+///   corresponding to the original access type). Every PTE
+///   fetch — first-stage, G-stage, and the host-PA read of a
+///   VS-stage PTE — goes through `read_pte`, which checks the
+///   8-byte PTE as an S-mode load before reading it. Explicit
+///   CPU accesses (fetch / load / store / AMO / LR / SC,
+///   including HLV) are checked at their final physical
+///   address, as before.
+/// * The DTB advertises `smepmp` in `riscv,isa-extensions`
+///   (there is no standard PMP property): firmware discovers
+///   the 16 entries by probing the CSRs, exactly as OpenSBI
+///   does.
 // Number of PMP entries implemented (pmpcfg0 + pmpcfg2).
 pub const PMP_ENTRIES: usize = 16;
 
@@ -611,15 +626,81 @@ pub fn pmp_match_range(entries: &[PmpEntry; PMP_ENTRIES], pa: u64) -> Option<(u6
     None
 }
 
+/// The Smepmp permission table for `mseccfg`.MML=1, indexed
+/// by LRWX (L<<3 | R<<2 | W<<1 | X). Each entry is
+/// `(m_perms, su_perms)` as R=1/W=2/X=4 masks. From the
+/// Smepmp spec's truth table ("Truth table when
+/// mseccfg.MML is set"): L marks an M-mode-only rule, no L
+/// an S/U-mode-only rule, RW=01 and LRWX=1111 are
+/// Shared-Regions (unlocked shared data is never executable;
+/// locked shared code is never writable; LRWX=1111 is
+/// read-only for both).
+const PMP_MML_TABLE: [(u8, u8); 16] = [
+    (0, 0),         // 0000 inaccessible
+    (0, 0b100),     // 0001 S/U execute-only
+    (0b011, 0b001), // 0010 shared data: M RW, S/U R
+    (0b011, 0b011), // 0011 shared data: M RW, S/U RW
+    (0, 0b001),     // 0100 S/U read-only
+    (0, 0b101),     // 0101 S/U read/execute
+    (0, 0b011),     // 0110 S/U read/write
+    (0, 0b111),     // 0111 S/U read/write/execute
+    (0, 0),         // 1000 locked inaccessible
+    (0b100, 0),     // 1001 locked execute-only (M)
+    (0b100, 0b100), // 1010 locked shared code: X for both
+    (0b101, 0b100), // 1011 locked shared code: M RX, S/U X
+    (0b001, 0),     // 1100 locked read-only (M)
+    (0b101, 0),     // 1101 locked read/execute (M)
+    (0b011, 0),     // 1110 locked read/write (M)
+    (0b001, 0b001), // 1111 locked shared data: R for both
+];
+
+/// The permission mask (R=1/W=2/X=4) one entry grants under
+/// `mseccfg`.MML=1 to M-mode (`m_mode` true) or S/U-mode.
+fn pmp_mml_perms(cfg: u8, m_mode: bool) -> u8 {
+    let lrw = ((cfg >> 7) << 3) | ((cfg & 1) << 2) | (((cfg >> 1) & 1) << 1) | ((cfg >> 2) & 1);
+    let (m_perms, su_perms) = PMP_MML_TABLE[lrw as usize];
+    if m_mode {
+        m_perms
+    } else {
+        su_perms
+    }
+}
+
 /// Whether the PMP entries permit an access to `pa` of `kind`
 /// at effective privilege `eff` (WARL encoding: 0 = U, 1 = S,
-/// 3 = M). Lowest matching entry decides; no match denies S/U
-/// and allows M; a matching unlocked entry allows M outright.
-fn pmp_permits(entries: &[PmpEntry; PMP_ENTRIES], pa: u64, kind: AccessKind, eff: u64) -> bool {
+/// 3 = M), under `mseccfg` (Smepmp MML/MMWP; RLB does not
+/// affect checks). Lowest matching entry decides.
+///
+/// * MML=0 (legacy): a matching unlocked entry allows M
+///   outright; otherwise the entry's R/W/X bits decide.
+/// * MML=1: the Smepmp truth table decides for both M and
+///   S/U — there is no M bypass.
+/// * No match: S/U always denied. M denied when MMWP=1
+///   (whitelist policy), and M fetch denied when MML=1 even
+///   with MMWP=0 (rule 4c: M-mode execution only from an
+///   M-mode-only or locked shared executable rule); other
+///   M accesses allowed.
+fn pmp_permits(
+    entries: &[PmpEntry; PMP_ENTRIES],
+    mseccfg: u64,
+    pa: u64,
+    kind: AccessKind,
+    eff: u64,
+) -> bool {
+    let mml = mseccfg & crate::csr::MSECCFG_MML != 0;
     for i in 0..PMP_ENTRIES {
         let prev = if i == 0 { 0 } else { entries[i - 1].addr };
         if let Some((lo, hi)) = entries[i].range(prev) {
             if pa >= lo && pa < hi {
+                if mml {
+                    let perms = pmp_mml_perms(entries[i].cfg, eff == 3);
+                    let need = match kind {
+                        AccessKind::Fetch | AccessKind::Hlvx => 0b100,
+                        AccessKind::Load => 0b001,
+                        AccessKind::Store => 0b010,
+                    };
+                    return perms & need != 0;
+                }
                 if eff == 3 && !entries[i].locked() {
                     return true;
                 }
@@ -627,8 +708,17 @@ fn pmp_permits(entries: &[PmpEntry; PMP_ENTRIES], pa: u64, kind: AccessKind, eff
             }
         }
     }
-    // No match: M-mode is allowed, S/U denied.
-    eff == 3
+    // No match.
+    if eff != 3 {
+        return false;
+    }
+    if mseccfg & crate::csr::MSECCFG_MMWP != 0 {
+        return false;
+    }
+    if mml && kind == AccessKind::Fetch {
+        return false;
+    }
+    true
 }
 
 /// Build the PMP entry table from a CSR file (the CPU pushes
@@ -789,15 +879,15 @@ pub trait MemoryBus {
     /// ([`Sv39Memory`]) use it.
     fn set_pmm(&mut self, _pmm: u64) {}
 
-    /// Push the PMP entries (Stage 8, from the CPU's
-    /// `pmpcfg`/`pmpaddr` CSRs — see
+    /// Push the PMP entries and `mseccfg` (Stage 8 + Smepmp,
+    /// from the CPU's `pmpcfg`/`pmpaddr`/`mseccfg` CSRs — see
     /// [`pmp_entries_from_csrs`]). Default: no-op — only
     /// translating buses ([`Sv39Memory`]) enforce PMP; a flat
     /// user-mode bus has no M-mode firmware to configure it,
     /// and enforcing an all-OFF PMP there would deny every
     /// U-mode access. The CPU calls this on every step, so a
     /// PMP CSR write is visible to the next access.
-    fn set_pmp(&mut self, _entries: &[PmpEntry; PMP_ENTRIES]) {}
+    fn set_pmp(&mut self, _entries: &[PmpEntry; PMP_ENTRIES], _mseccfg: u64) {}
 
     /// Enable or suppress PMP enforcement (Stage 8). The GDB
     /// stub turns it off while it does its own memory
@@ -1769,7 +1859,10 @@ pub struct Sv39Memory<B: MemoryBus> {
     /// all-OFF table denies every S/U access (no matching
     /// entry) while M-mode still passes — so the flag tracks
     /// "pushed at least once", not "any entry is non-OFF".
+    /// `mseccfg` (Smepmp MML/MMWP/RLB) is pushed alongside
+    /// the entries; 0 is the legacy rule set.
     pmp: [PmpEntry; PMP_ENTRIES],
+    mseccfg: u64,
     pmp_configured: bool,
     pmp_enabled: bool,
     /// Software TLB: one cached leaf translation per slot,
@@ -1856,6 +1949,7 @@ impl<B: MemoryBus> Sv39Memory<B> {
             mxr: false,
             pmm: 0,
             pmp: [PmpEntry::OFF; PMP_ENTRIES],
+            mseccfg: 0,
             pmp_configured: false,
             pmp_enabled: true,
             tlb: [TlbEntry::INVALID; TLB_SIZE],
@@ -2223,7 +2317,7 @@ impl<B: MemoryBus> Sv39Memory<B> {
         if !self.pmp_configured || !self.pmp_enabled {
             return Ok(());
         }
-        if pmp_permits(&self.pmp, pa, kind, eff) {
+        if pmp_permits(&self.pmp, self.mseccfg, pa, kind, eff) {
             Ok(())
         } else {
             Err(Trap::new(kind.access_fault(), va))
@@ -2508,7 +2602,22 @@ impl<B: MemoryBus> Sv39Memory<B> {
     /// Read one PTE from physical memory: RAM fast path first,
     /// ordinary bus read second (PTEs live in RAM, but the bus
     /// is the only thing that knows that).
+    ///
+    /// The read is PMP-checked as an S-mode load over the
+    /// whole 8-byte PTE (privileged spec §3.7: page-table
+    /// accesses take effective privilege S; §4.3.2: a PTE
+    /// access violating a PMP check raises an access
+    /// exception corresponding to the original access type).
+    /// The error returned here is a load access fault with
+    /// `tval` = the PTE address; every caller remaps it to
+    /// the original access kind and faulting VA/GPA, exactly
+    /// as it does for a physical PTE-read failure. This one
+    /// funnel covers first-stage walks, G-stage walks, and
+    /// the host-PA read of a VS-stage PTE. The GDB bypass
+    /// (`set_pmp_enabled(false)`) suppresses the check, like
+    /// every other PMP check.
     fn read_pte(&mut self, addr: u64) -> Result<u64, Trap> {
+        self.check_pmp_range(addr, 8, AccessKind::Load, 1, addr)?;
         let mut buf = [0u8; 8];
         if self.inner.read_ram(addr, &mut buf) {
             return Ok(u64::from_le_bytes(buf));
@@ -3228,18 +3337,20 @@ impl<B: MemoryBus> MemoryBus for Sv39Memory<B> {
         self.pmm = pmm;
     }
 
-    /// PMP entries, pushed by the CPU on every step (Stage 8).
-    /// A change can flip a cached translation from allowed to
-    /// denied (or back) — the TLB caches translations without
-    /// a PMP verdict, so it is flushed, along with the decode
-    /// cache and the block table, exactly as a satp change
-    /// does. Unchanged entries cost one array comparison.
-    fn set_pmp(&mut self, entries: &[PmpEntry; PMP_ENTRIES]) {
+    /// PMP entries + `mseccfg`, pushed by the CPU on every
+    /// step (Stage 8 + Smepmp). A change can flip a cached
+    /// translation from allowed to denied (or back) — the TLB
+    /// caches translations without a PMP verdict, so it is
+    /// flushed, along with the decode cache and the block
+    /// table, exactly as a satp change does. Unchanged state
+    /// costs one array comparison.
+    fn set_pmp(&mut self, entries: &[PmpEntry; PMP_ENTRIES], mseccfg: u64) {
         // Marking "configured" even when the table is all-OFF
         // matters: all-OFF denies S/U (see the field docs).
         self.pmp_configured = true;
-        if *entries != self.pmp {
+        if *entries != self.pmp || mseccfg != self.mseccfg {
             self.pmp = *entries;
+            self.mseccfg = mseccfg;
             self.tlb_flush();
             self.dcache_flush();
             self.blocks.bump_gen();
@@ -4900,7 +5011,7 @@ mod tests {
         // All entries OFF: S/U accesses fault, M-mode passes.
         let mut mem = pmp_mem();
         mem.set_vm_state(0, 1, false, false); // Bare, S-mode
-        mem.set_pmp(&pmp_table(&[]));
+        mem.set_pmp(&pmp_table(&[]), 0);
         assert_eq!(
             mem.read_u8(0x1000),
             Err(Trap::new(TrapKind::LoadAccessFault, 0x1000))
@@ -4932,7 +5043,7 @@ mod tests {
         // the whole address space.
         let mut mem = pmp_mem();
         let grant = pmp_table(&[(pmp_cfg(false, 3, 0x7), crate::csr::PMPADDR_MASK)]);
-        mem.set_pmp(&grant);
+        mem.set_pmp(&grant, 0);
         mem.set_vm_state(0, 1, false, false); // Bare, S-mode
         assert_eq!(mem.read_u8(0x1000), Ok(0));
         assert_eq!(mem.write_u8(0x1000, 0x42), Ok(()));
@@ -4943,7 +5054,7 @@ mod tests {
     fn pmp_permissions_and_lowest_match_wins() {
         // Entry 0: NAPOT 4 KiB at 0x2000, read-only.
         let mut mem = pmp_mem();
-        mem.set_pmp(&pmp_table(&[(pmp_cfg(false, 3, 0x1), 0x9ff)]));
+        mem.set_pmp(&pmp_table(&[(pmp_cfg(false, 3, 0x1), 0x9ff)]), 0);
         mem.set_vm_state(0, 1, false, false); // Bare, S-mode
         assert_eq!(mem.read_u8(0x2000), Ok(0));
         assert_eq!(
@@ -4956,22 +5067,28 @@ mod tests {
         );
         // A wider RWX entry at index 1 does NOT override the
         // read-only entry at index 0: lowest match wins.
-        mem.set_pmp(&pmp_table(&[
-            (pmp_cfg(false, 3, 0x1), 0x9ff),
-            (pmp_cfg(false, 3, 0x7), 0x9ff),
-        ]));
+        mem.set_pmp(
+            &pmp_table(&[
+                (pmp_cfg(false, 3, 0x1), 0x9ff),
+                (pmp_cfg(false, 3, 0x7), 0x9ff),
+            ]),
+            0,
+        );
         assert_eq!(
             mem.write_u8(0x2000, 1),
             Err(Trap::new(TrapKind::StoreAccessFault, 0x2000))
         );
         // Reversed: RWX at index 0 wins over R-only at index 1.
-        mem.set_pmp(&pmp_table(&[
-            (pmp_cfg(false, 3, 0x7), 0x9ff),
-            (pmp_cfg(false, 3, 0x1), 0x9ff),
-        ]));
+        mem.set_pmp(
+            &pmp_table(&[
+                (pmp_cfg(false, 3, 0x7), 0x9ff),
+                (pmp_cfg(false, 3, 0x1), 0x9ff),
+            ]),
+            0,
+        );
         assert_eq!(mem.write_u8(0x2000, 1), Ok(()));
         // Locked entry, read-only: M-mode is denied too.
-        mem.set_pmp(&pmp_table(&[(pmp_cfg(true, 3, 0x1), 0x9ff)]));
+        mem.set_pmp(&pmp_table(&[(pmp_cfg(true, 3, 0x1), 0x9ff)]), 0);
         mem.set_vm_state(0, 3, false, false); // M-mode
         assert_eq!(mem.read_u8(0x2000), Ok(1));
         assert_eq!(
@@ -4979,7 +5096,7 @@ mod tests {
             Err(Trap::new(TrapKind::StoreAccessFault, 0x2000))
         );
         // Same entry unlocked: M-mode bypasses it.
-        mem.set_pmp(&pmp_table(&[(pmp_cfg(false, 3, 0x1), 0x9ff)]));
+        mem.set_pmp(&pmp_table(&[(pmp_cfg(false, 3, 0x1), 0x9ff)]), 0);
         assert_eq!(mem.write_u8(0x2000, 2), Ok(()));
     }
 
@@ -4988,7 +5105,7 @@ mod tests {
         // Entry 0: NA4 RW at 0x6000 — exactly 4 bytes. An
         // 8-byte load starting there touches denied bytes.
         let mut mem = pmp_mem();
-        mem.set_pmp(&pmp_table(&[(pmp_cfg(false, 2, 0x3), 0x1800)]));
+        mem.set_pmp(&pmp_table(&[(pmp_cfg(false, 2, 0x3), 0x1800)]), 0);
         mem.set_vm_state(0, 1, false, false); // Bare, S-mode
         assert_eq!(mem.read_u32(0x6000), Ok(0));
         assert_eq!(
@@ -5012,10 +5129,10 @@ mod tests {
         mem.set_vm_state(sv39_satp(), 0, false, false);
         assert_eq!(mem.read_u8(0x1000), Ok(0));
         // Deny everything for S/U: NAPOT, no permissions.
-        mem.set_pmp(&pmp_table(&[(
-            pmp_cfg(false, 3, 0x0),
-            crate::csr::PMPADDR_MASK,
-        )]));
+        mem.set_pmp(
+            &pmp_table(&[(pmp_cfg(false, 3, 0x0), crate::csr::PMPADDR_MASK)]),
+            0,
+        );
         assert_eq!(
             mem.read_u8(0x1000),
             Err(Trap::new(TrapKind::LoadAccessFault, 0x1000))
@@ -5031,10 +5148,10 @@ mod tests {
         // The GDB bypass: with enforcement off, a deny-all
         // PMP config does not fault the debugger's access.
         let mut mem = pmp_mem();
-        mem.set_pmp(&pmp_table(&[(
-            pmp_cfg(false, 3, 0x0),
-            crate::csr::PMPADDR_MASK,
-        )]));
+        mem.set_pmp(
+            &pmp_table(&[(pmp_cfg(false, 3, 0x0), crate::csr::PMPADDR_MASK)]),
+            0,
+        );
         mem.set_vm_state(0, 1, false, false); // Bare, S-mode
         assert_eq!(
             mem.read_u8(0x1000),
@@ -5075,5 +5192,297 @@ mod tests {
             }
         );
         assert_eq!(entries[15], PmpEntry::OFF);
+    }
+
+    /// Grant-all PMP table (the firmware grant shape): one
+    /// unlocked NAPOT RWX entry over the whole address space.
+    fn pmp_grant_all() -> [PmpEntry; PMP_ENTRIES] {
+        pmp_table(&[(pmp_cfg(false, 3, 0x7), crate::csr::PMPADDR_MASK)])
+    }
+
+    /// TOR-deny `[lo, hi)` at entries 0-1 (entry 0 OFF holds
+    /// the lower bound), then grant everything else at
+    /// entry 2 — so a fault can only come from the denied
+    /// range itself.
+    fn pmp_deny_range(lo: u64, hi: u64, rwx: u8) -> [PmpEntry; PMP_ENTRIES] {
+        pmp_table(&[
+            (pmp_cfg(false, 0, 0), lo >> 2),
+            (pmp_cfg(false, 1, rwx), hi >> 2),
+            (pmp_cfg(false, 3, 0x7), crate::csr::PMPADDR_MASK),
+        ])
+    }
+
+    #[test]
+    fn pmp_walk_pte_reads_are_checked() {
+        // Privileged spec §3.7 + §4.3.2: page-table accesses
+        // are PMP-checked at effective privilege S, and a
+        // denial raises an access exception corresponding to
+        // the original access type, tval = the VA.
+        // sv39_setup: VA 0x1000 -> PA 0x1000 (RWXU); tables
+        // at PA 0x3000/0x4000/0x5000.
+        let mut mem = sv39_setup();
+        mem.set_vm_state(sv39_satp(), 0, false, false); // U-mode
+                                                        // Baseline: grant-all, the walk and the access pass.
+        mem.set_pmp(&pmp_grant_all(), 0);
+        assert_eq!(mem.read_u8(0x1000), Ok(0));
+        // Deny only the page-table pages; the data page stays
+        // granted, so the fault must come from the walk.
+        mem.set_pmp(&pmp_deny_range(0x3000, 0x6000, 0), 0);
+        assert_eq!(
+            mem.read_u8(0x1000),
+            Err(Trap::new(TrapKind::LoadAccessFault, 0x1000))
+        );
+        assert_eq!(
+            mem.write_u8(0x1000, 1),
+            Err(Trap::new(TrapKind::StoreAccessFault, 0x1000))
+        );
+        assert_eq!(
+            mem.fetch_u16(0x1000),
+            Err(Trap::new(TrapKind::InstructionAccessFault, 0x1000))
+        );
+        // The PTE check is a load check: tables readable (R)
+        // pass the walk; tables write-only (W, no R) do not,
+        // even though the data page is fully granted.
+        mem.set_pmp(&pmp_deny_range(0x3000, 0x6000, 0x1), 0);
+        assert_eq!(mem.read_u8(0x1000), Ok(0));
+        mem.set_pmp(&pmp_deny_range(0x3000, 0x6000, 0x2), 0);
+        assert_eq!(
+            mem.read_u8(0x1000),
+            Err(Trap::new(TrapKind::LoadAccessFault, 0x1000))
+        );
+        // Deny only the data page: tables walk fine, the
+        // final-PA check faults — same trap, other cause.
+        mem.set_pmp(&pmp_deny_range(0x1000, 0x2000, 0), 0);
+        assert_eq!(
+            mem.read_u8(0x1000),
+            Err(Trap::new(TrapKind::LoadAccessFault, 0x1000))
+        );
+        // MPRV shape: M-mode hart, data privilege S — the
+        // walk runs and its PTE reads are checked the same.
+        mem.set_vm_state(sv39_satp(), 3, true, false);
+        mem.set_data_privilege(1);
+        mem.set_pmp(&pmp_deny_range(0x3000, 0x6000, 0), 0);
+        assert_eq!(
+            mem.read_u8(0x1000),
+            Err(Trap::new(TrapKind::LoadAccessFault, 0x1000))
+        );
+        mem.set_pmp(&pmp_grant_all(), 0);
+        assert_eq!(mem.read_u8(0x1000), Ok(0));
+    }
+
+    #[test]
+    fn pmp_walk_pte_reads_checked_two_stage() {
+        // Two-stage: G-stage PTE reads and the host-PA read
+        // of a VS-stage PTE are PMP-checked too.
+        // two_stage_setup: VA 0x1000 -> GPA 0x1000 -> PA
+        // 0x2000; VS tables at GPA/PA 0x3000-0x5000; G tables
+        // at PA 0xc000-0xe000.
+        let mut mem = two_stage_setup();
+        enter_vs(&mut mem);
+        mem.set_pmp(&pmp_grant_all(), 0);
+        assert_eq!(mem.read_u8(0x1000), Ok(0));
+        // Deny the G-stage table pages: the VS PTE read's
+        // G-stage translation faults on its own PTE read.
+        // PMP failure is a physical access failure, not a
+        // G-stage translation failure, so it is an access
+        // fault with tval = VA (like a physical PTE-read
+        // failure), not a guest-page fault.
+        mem.set_pmp(&pmp_deny_range(0xc000, 0xf000, 0), 0);
+        assert_eq!(
+            mem.read_u8(0x1000),
+            Err(Trap::new(TrapKind::LoadAccessFault, 0x1000))
+        );
+        // Deny the VS table host pages: G-stage translation
+        // of the PTE GPA succeeds, the PTE read itself is
+        // PMP-denied.
+        mem.set_pmp(&pmp_deny_range(0x3000, 0x6000, 0), 0);
+        assert_eq!(
+            mem.read_u8(0x1000),
+            Err(Trap::new(TrapKind::LoadAccessFault, 0x1000))
+        );
+        // Deny only the data PA.
+        mem.set_pmp(&pmp_deny_range(0x2000, 0x3000, 0), 0);
+        assert_eq!(
+            mem.read_u8(0x1000),
+            Err(Trap::new(TrapKind::LoadAccessFault, 0x1000))
+        );
+        // Grant-all again: everything passes.
+        mem.set_pmp(&pmp_grant_all(), 0);
+        assert_eq!(mem.read_u8(0x1000), Ok(0));
+    }
+
+    #[test]
+    fn smepmp_mml_permission_table() {
+        // The Smepmp truth table, every LRWX encoding, for
+        // M-mode and S/U-mode. Entry: NAPOT 4 KiB at 0x2000.
+        // Expected (M, S/U) permission masks, R=1/W=2/X=4,
+        // transcribed from the spec table independently of
+        // PMP_MML_TABLE's layout.
+        let expected: [(u8, u8); 16] = [
+            (0, 0), // 0000 inaccessible
+            (0, 4), // 0001 S/U execute-only
+            (3, 1), // 0010 shared data M RW, S/U R
+            (3, 3), // 0011 shared data M RW, S/U RW
+            (0, 1), // 0100 S/U read-only
+            (0, 5), // 0101 S/U read/execute
+            (0, 3), // 0110 S/U read/write
+            (0, 7), // 0111 S/U read/write/execute
+            (0, 0), // 1000 locked inaccessible
+            (4, 0), // 1001 locked execute-only
+            (4, 4), // 1010 locked shared code X/X
+            (5, 4), // 1011 locked shared code M RX, S/U X
+            (1, 0), // 1100 locked read-only
+            (5, 0), // 1101 locked read/execute
+            (3, 0), // 1110 locked read/write
+            (1, 1), // 1111 locked shared data R/R
+        ];
+        for (lrw, &(m_perms, su_perms)) in expected.iter().enumerate() {
+            let lrw = lrw as u8;
+            let byte = (((lrw >> 3) & 1) << 7)
+                | (3 << 3)
+                | ((lrw & 1) << 2)
+                | (((lrw >> 1) & 1) << 1)
+                | ((lrw >> 2) & 1);
+            let entries = pmp_table(&[(byte, 0x9ff)]);
+            for (eff, perms) in [(3u64, m_perms), (1, su_perms), (0, su_perms)] {
+                for (kind, bit) in [
+                    (AccessKind::Load, 1u8),
+                    (AccessKind::Store, 2),
+                    (AccessKind::Fetch, 4),
+                ] {
+                    assert_eq!(
+                        pmp_permits(&entries, crate::csr::MSECCFG_MML, 0x2000, kind, eff),
+                        perms & bit != 0,
+                        "LRWX {lrw:04b} eff {eff} kind {kind:?}"
+                    );
+                }
+            }
+        }
+        // The firmware grant shape under MML: unlocked RWX
+        // (LRWX=0111) becomes S/U-only — M-mode is denied,
+        // which is why firmware reconfigures PMP when it
+        // sets MML. (Our handoff leaves mseccfg=0.)
+        let grant = pmp_grant_all();
+        assert!(pmp_permits(
+            &grant,
+            crate::csr::MSECCFG_MML,
+            0x1000,
+            AccessKind::Load,
+            1
+        ));
+        assert!(!pmp_permits(
+            &grant,
+            crate::csr::MSECCFG_MML,
+            0x1000,
+            AccessKind::Load,
+            3
+        ));
+    }
+
+    #[test]
+    fn smepmp_no_match_defaults() {
+        // No matching entry: S/U always denied. M-mode:
+        // legacy allows; MMWP denies everything; MML alone
+        // denies fetch only (rule 4c).
+        let entries = pmp_table(&[]);
+        for eff in [0u64, 1] {
+            for mseccfg in [
+                0,
+                crate::csr::MSECCFG_MML,
+                crate::csr::MSECCFG_MMWP,
+                crate::csr::MSECCFG_MML | crate::csr::MSECCFG_MMWP,
+            ] {
+                assert!(!pmp_permits(
+                    &entries,
+                    mseccfg,
+                    0x1000,
+                    AccessKind::Load,
+                    eff
+                ));
+                assert!(!pmp_permits(
+                    &entries,
+                    mseccfg,
+                    0x1000,
+                    AccessKind::Fetch,
+                    eff
+                ));
+            }
+        }
+        // M-mode, legacy: all allowed.
+        for kind in [AccessKind::Load, AccessKind::Store, AccessKind::Fetch] {
+            assert!(pmp_permits(&entries, 0, 0x1000, kind, 3));
+        }
+        // M-mode, MMWP: all denied.
+        for kind in [AccessKind::Load, AccessKind::Store, AccessKind::Fetch] {
+            assert!(!pmp_permits(
+                &entries,
+                crate::csr::MSECCFG_MMWP,
+                0x1000,
+                kind,
+                3
+            ));
+        }
+        // M-mode, MML only: data allowed, fetch denied.
+        assert!(pmp_permits(
+            &entries,
+            crate::csr::MSECCFG_MML,
+            0x1000,
+            AccessKind::Load,
+            3
+        ));
+        assert!(pmp_permits(
+            &entries,
+            crate::csr::MSECCFG_MML,
+            0x1000,
+            AccessKind::Store,
+            3
+        ));
+        assert!(!pmp_permits(
+            &entries,
+            crate::csr::MSECCFG_MML,
+            0x1000,
+            AccessKind::Fetch,
+            3
+        ));
+        // MMWP does not change matching-entry verdicts: an
+        // unlocked RWX entry still bypasses M under legacy
+        // rules, and a locked read-only entry still denies
+        // M writes.
+        let grant = pmp_grant_all();
+        assert!(pmp_permits(
+            &grant,
+            crate::csr::MSECCFG_MMWP,
+            0x1000,
+            AccessKind::Store,
+            3
+        ));
+        let locked_ro = pmp_table(&[(pmp_cfg(true, 3, 0x1), 0x9ff)]);
+        assert!(!pmp_permits(
+            &locked_ro,
+            crate::csr::MSECCFG_MMWP,
+            0x2000,
+            AccessKind::Store,
+            3
+        ));
+    }
+
+    #[test]
+    fn smepmp_mseccfg_change_flushes_tlb() {
+        // A cached translation must not survive an mseccfg
+        // change that flips its PMP verdict. Locked RWX over
+        // everything: legacy rules let S/U write; under MML
+        // LRWX=1111 is shared read-only, so the store must
+        // fault with no SFENCE issued.
+        let mut mem = sv39_setup();
+        mem.set_vm_state(sv39_satp(), 0, false, false); // U-mode
+        let locked_rwx = pmp_table(&[(pmp_cfg(true, 3, 0x7), crate::csr::PMPADDR_MASK)]);
+        mem.set_pmp(&locked_rwx, 0);
+        assert_eq!(mem.write_u8(0x1000, 0x42), Ok(()));
+        mem.set_pmp(&locked_rwx, crate::csr::MSECCFG_MML);
+        assert_eq!(mem.read_u8(0x1000), Ok(0x42));
+        assert_eq!(
+            mem.write_u8(0x1000, 0x43),
+            Err(Trap::new(TrapKind::StoreAccessFault, 0x1000))
+        );
     }
 }

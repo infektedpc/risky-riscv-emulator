@@ -4473,3 +4473,91 @@ Re-running `tests/differential/run-riscv-tests.sh` to
 confirm the counts is still owed. No ISA/DTB/versions
 changes (Sdtrig remains unadvertised). Nothing pushed,
 nothing committed.
+
+## PMP page-table-walk check + Smepmp (2026-12-12)
+
+Stage 1 of Erin's chosen order (PMP walk check + Smepmp,
+then JIT B-op coverage, then ACT4). Closes the gap recorded
+since the PMP stage: page-table-walk PTE reads were not
+PMP-checked, and there was no Smepmp.
+
+**What landed**
+
+- PTE reads PMP-checked: every PTE fetch in `mmu.rs` goes
+  through `read_pte`, which now checks the 8-byte PTE as an
+  S-mode load before reading it (privileged spec §3.7:
+  "PMP checks are also applied to page-table accesses for
+  virtual-address translation, for which the effective
+  privilege mode is S"; §4.3.2: a PTE access violating a
+  PMP check raises an access exception corresponding to the
+  original access type). The one funnel covers first-stage
+  walks, G-stage walks, and the host-PA read of a VS-stage
+  PTE; callers remap the fault to the original access kind
+  and faulting VA (G-stage PTE failure: access fault, not
+  guest-page fault — PMP failure is a physical access
+  failure, treated like the existing physical PTE-read
+  failure path). The GDB bypass (`set_pmp_enabled(false)`)
+  suppresses it like every PMP check. The firmware grant
+  covers all of RAM, so normal guests (Linux/RustOS page
+  tables in RAM) are unaffected.
+- Smepmp `mseccfg` (0x747): MML/MMWP/RLB per spec.
+  MML/MMWP sticky until reset; RLB locks to 0 once any
+  entry (including OFF) has L=1, and RLB=1 makes locked
+  entries editable; rule 4b (MML=1, RLB=0: writes creating
+  M-executable rules LRWX 1001/1010/1011/1101 are ignored);
+  rule 4c (MML=1: M fetch from a no-match region denied
+  even with MMWP=0); MMWP flips the M no-match default to
+  denied; MML replaces the permission rule with the spec
+  truth table (M-only / S/U-only / Shared-Region rules, no
+  M bypass). `mseccfg` resets 0 = legacy rules exactly, so
+  guests that never touch it see no change. `mseccfgh`
+  (0x757, RV32-only) traps illegal. `mseccfg.USEED` reads 0
+  (no Zkr). `smepmp` added to the DTB `riscv,isa-extensions`
+  and `--version`; README/versions updated.
+- One behaviour change beyond Smepmp: `pmpcfg` RW=01 is now
+  stored raw instead of clamped to R=0,W=0. RW=01 is
+  reserved while MML=0 but must be storable for Smepmp
+  Shared-Regions; with MML=0 the permission check applies
+  the bits literally. Affects only reserved-encoding
+  writes.
+- `set_pmp` now pushes `mseccfg` alongside the entries; an
+  mseccfg change flushes TLB/decode/block caches like an
+  entry change. Snapshot format unchanged (mseccfg rides in
+  the serialized CSR array).
+
+**Tests**: 9 new — PTE denial first-stage (load/store/fetch
+kinds, tval=VA, R-vs-W table grant proves it is a load
+check, MPRV shape) and two-stage (G-table denial, VS-table
+host-PA denial, data-PA denial); full 16-encoding MML
+matrix x M/S/U x load/store/fetch; no-match defaults for
+MML/MMWP combinations; mseccfg-change TLB flush; CSR-side
+sticky bits/WARL, RLB lockout, RLB editable locked entries,
+rule 4b rejection matrix. One existing CPU test updated:
+`pmp_s_mode_load_faults_without_grant` now grants the page
+tables too (without a table grant the first fetch faults
+on its PTE read — the new correct behaviour).
+
+Verification (sandbox): `cargo test -p rv-core --lib` 292
+passed / 0 failed (was 283/0); `cargo test -p rv-devices
+--lib` 177 passed / 2 failed (same known hello.elf false
+positives); `cargo test -p rv64-emu-gui` 170 passed / 0
+failed; full workspace shows only the 4 known hello.elf
+failures. `cargo fmt --check` clean; clippy on rv-core /
+rv-devices shows only pre-existing warnings, none in
+touched code. Real riscv-tests suite re-run
+(`run-riscv-tests.sh`, suite + xPack toolchain from
+scratch): 210 passed / 27 failed / 0 errors maintained —
+the 27 are exactly the known unimplemented set (Sdtrig,
+Zbc, Zbkb, Zbkx, full Zfh, Zknh); `rv64mi-p-pmpaddr`
+passes.
+
+Known limits / owed: no Zkr (USEED reads 0); PMP
+granularity is 4 bytes (NA4 supported, no coarser grain);
+a guest that sets MML without reconfiguring PMP first
+denies itself (the unlocked firmware grant becomes
+S/U-only) — software's responsibility, as on real
+hardware. On-box proof owed: Linux/RustOS boot unchanged
+after pull (page tables under the firmware grant), and a
+guest exercising mseccfg (e.g. OpenSBI with Smepmp) if
+Joel wants one. Nothing pushed, nothing committed by the
+worker; left ready to push.
