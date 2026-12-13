@@ -5,8 +5,10 @@
 //! [`crate::ir`]; if every instruction lowers, this module
 //! translates the IR to x86-64 machine code, caches it, and
 //! runs it. Anything the IR refuses (loads, stores, CSR, FP,
-//! vector, AMO, B-extension ops, traps) never reaches the
-//! code generator — the interpreter runs that block instead.
+//! vector, AMO, traps) never reaches the code generator —
+//! the interpreter runs that block instead. The compiled
+//! set is RV64IM core plus every implemented B/Zicond
+//! integer op; MULHSU still falls back.
 //!
 //! What this is not: a full JIT. There is no Cranelift/LLVM,
 //! no register allocation beyond the guest registers living
@@ -66,15 +68,20 @@
 //!   native code checks its retired-instruction budget at
 //!   every instruction label. Only instructions in a block
 //!   the JIT actually lowers are checked: a block containing
-//!   a load/store/AMO/CSR/FP/vector/B/trap instruction falls
-//!   back whole-block to the identical interpreter path, so
-//!   those instructions cannot diverge between engines and
-//!   are not differentially checked. FPRs and CSRs are not
-//!   compared because lowered RV64IM ALU/control code cannot
-//!   write them. Diff mode therefore catches JIT lowering /
-//!   code-generation bugs, but not bugs shared with the
-//!   interpreter or bugs in fallback execution. It runs at
-//!   interpreter speed or slower.
+//!   a load/store/AMO/CSR/FP/vector/trap instruction (or
+//!   MULHSU) falls back whole-block to the identical
+//!   interpreter path, so those instructions cannot diverge
+//!   between engines and are not differentially checked.
+//!   FPRs and CSRs are not compared because lowered integer
+//!   ALU/control code cannot write them. Diff mode therefore
+//!   catches JIT lowering/code-generation bugs, but not bugs
+//!   shared with the interpreter or bugs in fallback
+//!   execution. It runs at interpreter speed or slower.
+//! * No host-feature detection exists, so code generation
+//!   uses only baseline x86-64 instructions. In particular
+//!   CLZ/CTZ are BSR/BSF with an explicit zero case (not
+//!   LZCNT/TZCNT) and CPOP is a SWAR sequence (not POPCNT),
+//!   so no emitted instruction needs ABM/BMI/POPCNT.
 //! * Executable memory comes from `mmap` with
 //!   `PROT_READ|PROT_WRITE|PROT_EXEC` via a direct syscall
 //!   (no libc, no new dependency — `rv-core` stays zero
@@ -617,31 +624,58 @@ fn emit_block(ir: &IrBlock) -> Option<Vec<u8>> {
                 }
                 e.load_reg(RAX, rs1);
                 let shamt = (imm as u64) & 0x3f;
-                match funct3 {
-                    0 => e.add_imm(RAX, imm),         // ADDI
-                    1 => e.shl_imm(RAX, shamt as u8), // SLLI
-                    2 => {
+                let selector = (imm as u64) & 0x1f;
+                match (funct7, funct3) {
+                    (_, 0) => e.add_imm(RAX, imm),                        // ADDI
+                    (0x00, 1) | (0x01, 1) => e.shl_imm(RAX, shamt as u8), // SLLI
+                    (0x30, 1) => match selector {
+                        0 => e.emit_clz64(),         // CLZ
+                        1 => e.emit_ctz64(),         // CTZ
+                        2 => e.emit_popcount64(),    // CPOP
+                        4 => e.movsx_byte(RAX, RAX), // SEXT.B
+                        5 => e.movsx_half(RAX, RAX), // SEXT.H
+                        _ => return None,
+                    },
+                    (0x14, 1) | (0x15, 1) => {
+                        // BSETI
+                        e.movabs(RCX, 1u64 << shamt);
+                        e.or_reg(RAX, RCX);
+                    }
+                    (0x24, 1) | (0x25, 1) => {
+                        // BCLRI
+                        e.movabs(RCX, !(1u64 << shamt));
+                        e.and_reg(RAX, RCX);
+                    }
+                    (0x34, 1) | (0x35, 1) => {
+                        // BINVI
+                        e.movabs(RCX, 1u64 << shamt);
+                        e.xor_reg(RAX, RCX);
+                    }
+                    (_, 2) => {
                         // SLTI: signed compare against imm.
                         e.movabs(RCX, imm as u64);
                         e.cmp_reg(RAX, RCX);
                         e.setcc(0x9c, RAX); // setl
                     }
-                    3 => {
+                    (_, 3) => {
                         // SLTIU
                         e.movabs(RCX, imm as u64);
                         e.cmp_reg(RAX, RCX);
                         e.setcc(0x92, RAX); // setb
                     }
-                    4 => e.xor_imm(RAX, imm), // XORI
-                    5 => {
-                        if funct7 & 0x20 != 0 {
-                            e.sar_imm(RAX, shamt as u8); // SRAI
-                        } else {
-                            e.shr_imm(RAX, shamt as u8); // SRLI
-                        }
+                    (_, 4) => e.xor_imm(RAX, imm), // XORI
+                    (0x00, 5) | (0x01, 5) => e.shr_imm(RAX, shamt as u8), // SRLI
+                    (0x20, 5) | (0x21, 5) => e.sar_imm(RAX, shamt as u8), // SRAI
+                    (0x30, 5) | (0x31, 5) => e.ror_imm(RAX, shamt as u8), // RORI
+                    (0x24, 5) | (0x25, 5) => {
+                        // BEXTI
+                        e.shr_imm(RAX, shamt as u8);
+                        e.and_imm(RAX, 1);
                     }
-                    6 => e.or_imm(RAX, imm),  // ORI
-                    7 => e.and_imm(RAX, imm), // ANDI
+                    (0x14, 5) if selector == 7 => e.emit_orc_b(), // ORC.B
+                    (0x35, 5) if selector == 24 => e.bswap(RAX),  // REV8
+                    (_, 6) => e.or_imm(RAX, imm),                 // ORI
+                    (_, 7) => e.and_imm(RAX, imm),                // ANDI
                     _ => return None,
                 }
                 e.store_reg(RAX, rd);
@@ -658,6 +692,7 @@ fn emit_block(ir: &IrBlock) -> Option<Vec<u8>> {
                 }
                 let shamt = (imm as u64) & 0x1f;
                 let shamt6 = (imm as u64) & 0x3f;
+                let selector = (imm as u64) & 0x1f;
                 match funct3 {
                     0 => {
                         // ADDIW
@@ -666,21 +701,33 @@ fn emit_block(ir: &IrBlock) -> Option<Vec<u8>> {
                         e.movsxd(RAX, RAX);
                     }
                     1 => {
+                        e.load_reg32(RAX, rs1);
                         if funct7 == 0x04 || funct7 == 0x05 {
                             // SLLI.UW: zero-extended 32-bit rs1,
                             // 64-bit shift, no sign-extension.
-                            e.load_reg32(RAX, rs1);
                             e.shl_imm(RAX, shamt6 as u8);
+                        } else if funct7 == 0x30 {
+                            // CLZW/CTZW/CPOPW: 32-bit count,
+                            // sign-extended (counts fit in i32,
+                            // so this only fixes the upper bits).
+                            match selector {
+                                0 => e.emit_clz32(),
+                                1 => e.emit_ctz32(),
+                                2 => e.emit_popcount64(),
+                                _ => return None,
+                            }
+                            e.movsxd(RAX, RAX);
                         } else {
                             // SLLIW
-                            e.load_reg32(RAX, rs1);
                             e.shl_imm32(RAX, shamt as u8);
                             e.movsxd(RAX, RAX);
                         }
                     }
                     5 => {
                         e.load_reg32(RAX, rs1);
-                        if funct7 & 0x20 != 0 {
+                        if funct7 == 0x30 {
+                            e.ror_imm32(RAX, shamt as u8); // RORIW
+                        } else if funct7 & 0x20 != 0 {
                             e.sar_imm32(RAX, shamt as u8); // SRAIW
                         } else {
                             e.shr_imm32(RAX, shamt as u8); // SRLIW
@@ -729,6 +776,98 @@ fn emit_block(ir: &IrBlock) -> Option<Vec<u8>> {
                         e.and_imm(RCX, 63);
                         e.sar_cl(RAX); // SRA
                     }
+                    (0x20, 4) => {
+                        e.xor_reg(RAX, RCX);
+                        e.not_reg(RAX); // XNOR
+                    }
+                    (0x20, 6) => {
+                        e.not_reg(RCX);
+                        e.or_reg(RAX, RCX); // ORN
+                    }
+                    (0x20, 7) => {
+                        e.not_reg(RCX);
+                        e.and_reg(RAX, RCX); // ANDN
+                    }
+                    (0x10, 2) => {
+                        e.shl_imm(RAX, 1);
+                        e.add_reg(RAX, RCX); // SH1ADD
+                    }
+                    (0x10, 4) => {
+                        e.shl_imm(RAX, 2);
+                        e.add_reg(RAX, RCX); // SH2ADD
+                    }
+                    (0x10, 6) => {
+                        e.shl_imm(RAX, 3);
+                        e.add_reg(RAX, RCX); // SH3ADD
+                    }
+                    (0x05, 4) => {
+                        // MIN: pick rs2 when rs1 > rs2 (signed).
+                        e.cmp_reg(RAX, RCX);
+                        e.cmovcc(0x4f, RAX, RCX); // cmovg
+                    }
+                    (0x05, 5) => {
+                        // MINU: pick rs2 when rs1 > rs2 (unsigned).
+                        e.cmp_reg(RAX, RCX);
+                        e.cmovcc(0x47, RAX, RCX); // cmova
+                    }
+                    (0x05, 6) => {
+                        // MAX: pick rs2 when rs1 < rs2 (signed).
+                        e.cmp_reg(RAX, RCX);
+                        e.cmovcc(0x4c, RAX, RCX); // cmovl
+                    }
+                    (0x05, 7) => {
+                        // MAXU: pick rs2 when rs1 < rs2 (unsigned).
+                        e.cmp_reg(RAX, RCX);
+                        e.cmovcc(0x42, RAX, RCX); // cmovb
+                    }
+                    (0x07, 5) => {
+                        // CZERO.EQZ: 0 when rs2 == 0, else rs1.
+                        e.movabs(R8, 0);
+                        e.test_reg(RCX);
+                        e.cmovcc(0x44, RAX, R8); // cmove
+                    }
+                    (0x07, 7) => {
+                        // CZERO.NEZ: 0 when rs2 != 0, else rs1.
+                        e.movabs(R8, 0);
+                        e.test_reg(RCX);
+                        e.cmovcc(0x45, RAX, R8); // cmovne
+                    }
+                    (0x14, 1) => {
+                        // BSET
+                        e.and_imm(RCX, 63);
+                        e.movabs(R8, 1);
+                        e.shl_cl(R8);
+                        e.or_reg(RAX, R8);
+                    }
+                    (0x24, 1) => {
+                        // BCLR
+                        e.and_imm(RCX, 63);
+                        e.movabs(R8, 1);
+                        e.shl_cl(R8);
+                        e.not_reg(R8);
+                        e.and_reg(RAX, R8);
+                    }
+                    (0x24, 5) => {
+                        // BEXT
+                        e.and_imm(RCX, 63);
+                        e.shr_cl(RAX);
+                        e.and_imm(RAX, 1);
+                    }
+                    (0x34, 1) => {
+                        // BINV
+                        e.and_imm(RCX, 63);
+                        e.movabs(R8, 1);
+                        e.shl_cl(R8);
+                        e.xor_reg(RAX, R8);
+                    }
+                    (0x30, 1) => {
+                        e.and_imm(RCX, 63);
+                        e.rol_cl(RAX); // ROL
+                    }
+                    (0x30, 5) => {
+                        e.and_imm(RCX, 63);
+                        e.ror_cl(RAX); // ROR
+                    }
                     (0x01, 0) => e.imul_reg(RAX, RCX), // MUL
                     (0x01, 1) => {
                         // MULH: signed x signed, high 64.
@@ -758,8 +897,14 @@ fn emit_block(ir: &IrBlock) -> Option<Vec<u8>> {
                 if rd == 0 {
                     continue;
                 }
+                // ADD.UW / SH*.UW read the full 64-bit rs2;
+                // every other OpW form reads 32-bit operands.
                 e.load_reg32(RAX, rs1);
-                e.load_reg32(RCX, rs2);
+                if matches!((funct7, funct3), (0x04, 0) | (0x10, 2 | 4 | 6)) {
+                    e.load_reg(RCX, rs2);
+                } else {
+                    e.load_reg32(RCX, rs2);
+                }
                 match (funct7, funct3) {
                     (0x00, 0) => {
                         e.add_reg32(RAX, RCX); // ADDW
@@ -810,6 +955,33 @@ fn emit_block(ir: &IrBlock) -> Option<Vec<u8>> {
                     }
                     (0x01, 7) => {
                         e.emit_div32(&mut labels, false, true)?; // REMUW
+                        e.movsxd(RAX, RAX);
+                    }
+                    // B: ADD.UW / SH*.UW add the zero-extended
+                    // 32-bit rs1 (shifted) to full 64-bit rs2;
+                    // no sign-extension of the sum.
+                    (0x04, 0) => e.add_reg(RAX, RCX),    // ADD.UW
+                    (0x04, 4) => e.movzx_half(RAX, RAX), // ZEXT.H
+                    (0x10, 2) => {
+                        e.shl_imm(RAX, 1);
+                        e.add_reg(RAX, RCX); // SH1ADD.UW
+                    }
+                    (0x10, 4) => {
+                        e.shl_imm(RAX, 2);
+                        e.add_reg(RAX, RCX); // SH2ADD.UW
+                    }
+                    (0x10, 6) => {
+                        e.shl_imm(RAX, 3);
+                        e.add_reg(RAX, RCX); // SH3ADD.UW
+                    }
+                    (0x30, 1) => {
+                        e.and_imm32(RCX, 31);
+                        e.rol_cl32(RAX); // ROLW
+                        e.movsxd(RAX, RAX);
+                    }
+                    (0x30, 5) => {
+                        e.and_imm32(RCX, 31);
+                        e.ror_cl32(RAX); // RORW
                         e.movsxd(RAX, RAX);
                     }
                     _ => return None,
@@ -1261,6 +1433,211 @@ impl Emitter {
         self.modrm(3, dst, src);
     }
 
+    /// not dst (64-bit): F7 /2.
+    fn not_reg(&mut self, dst: u8) {
+        self.rex(true, 0, dst);
+        self.byte(0xf7);
+        self.modrm(3, 2, dst);
+    }
+
+    /// cmovcc dst, src (64-bit): 0F 4x /r. `cc` is the
+    /// second opcode byte (0x44 cmove, 0x45 cmovne, 0x42
+    /// cmovb, 0x47 cmova, 0x4c cmovl, 0x4f cmovg). CMOV is
+    /// part of the x86-64 baseline.
+    fn cmovcc(&mut self, cc: u8, dst: u8, src: u8) {
+        self.rex(true, dst, src);
+        self.bytes(&[0x0f, cc]);
+        self.modrm(3, dst, src);
+    }
+
+    /// bswap dst (64-bit): REX.W 0F C8+rd.
+    fn bswap(&mut self, dst: u8) {
+        self.rex(true, 0, dst);
+        self.bytes(&[0x0f, 0xc8 + (dst & 7)]);
+    }
+
+    fn ror_imm(&mut self, dst: u8, imm: u8) {
+        self.shift_imm(1, dst, imm);
+    }
+    fn rol_cl(&mut self, dst: u8) {
+        self.shift_cl(0, dst);
+    }
+    fn ror_cl(&mut self, dst: u8) {
+        self.shift_cl(1, dst);
+    }
+    fn ror_imm32(&mut self, dst: u8, imm: u8) {
+        self.shift_imm32(1, dst, imm);
+    }
+    fn rol_cl32(&mut self, dst: u8) {
+        self.shift_cl32(0, dst);
+    }
+    fn ror_cl32(&mut self, dst: u8) {
+        self.shift_cl32(1, dst);
+    }
+
+    /// movsx dst64, src8: REX.W 0F BE /r.
+    fn movsx_byte(&mut self, dst: u8, src: u8) {
+        self.rex(true, dst, src);
+        self.bytes(&[0x0f, 0xbe]);
+        self.modrm(3, dst, src);
+    }
+
+    /// movsx dst64, src16: REX.W 0F BF /r.
+    fn movsx_half(&mut self, dst: u8, src: u8) {
+        self.rex(true, dst, src);
+        self.bytes(&[0x0f, 0xbf]);
+        self.modrm(3, dst, src);
+    }
+
+    /// movzx dst32, src16 (zero-extends into 64 bits):
+    /// 0F B7 /r.
+    fn movzx_half(&mut self, dst: u8, src: u8) {
+        self.rex(false, dst, src);
+        self.bytes(&[0x0f, 0xb7]);
+        self.modrm(3, dst, src);
+    }
+
+    /// imul dst, src, imm32: 69 /r id.
+    fn imul_imm(&mut self, dst: u8, src: u8, imm: i32) {
+        self.rex(true, dst, src);
+        self.byte(0x69);
+        self.modrm(3, dst, src);
+        self.u32(imm as u32);
+    }
+
+    // CLZ/CTZ/CPOP without ABM/BMI/POPCNT: this JIT does no
+    // host-feature detection, so it must never emit LZCNT
+    // (decodes as BSR without ABM, wrong for zero), TZCNT
+    // (decodes as BSF without BMI1 — actually identical
+    // except the zero case, but still not baseline), or
+    // POPCNT (needs the POPCNT feature). BSR/BSF themselves
+    // are x86-64 baseline; only their zero-input result is
+    // undefined, so zero is branched around explicitly.
+    // CPOP is a SWAR sequence over baseline ALU ops.
+
+    /// CLZ: rax = leading zeros of rax (64 for zero).
+    fn emit_clz64(&mut self) {
+        let nonzero = self.new_label();
+        let done = self.new_label();
+        self.test_reg(RAX);
+        self.jcc(0x85, nonzero); // jne
+        self.movabs(RAX, 64);
+        self.jmp(done);
+        self.bind(nonzero);
+        // bsr rax, rax: REX.W 0F BD /r.
+        self.rex(true, RAX, RAX);
+        self.bytes(&[0x0f, 0xbd]);
+        self.modrm(3, RAX, RAX);
+        self.xor_imm(RAX, 63);
+        self.bind(done);
+    }
+
+    /// CTZ: rax = trailing zeros of rax (64 for zero).
+    fn emit_ctz64(&mut self) {
+        let nonzero = self.new_label();
+        let done = self.new_label();
+        self.test_reg(RAX);
+        self.jcc(0x85, nonzero); // jne
+        self.movabs(RAX, 64);
+        self.jmp(done);
+        self.bind(nonzero);
+        // bsf rax, rax: REX.W 0F BC /r.
+        self.rex(true, RAX, RAX);
+        self.bytes(&[0x0f, 0xbc]);
+        self.modrm(3, RAX, RAX);
+        self.bind(done);
+    }
+
+    /// CLZW: eax = leading zeros of eax (32 for zero).
+    /// Caller sign-extends.
+    fn emit_clz32(&mut self) {
+        let nonzero = self.new_label();
+        let done = self.new_label();
+        self.test_reg32(RAX);
+        self.jcc(0x85, nonzero); // jne
+        self.movabs(RAX, 32);
+        self.jmp(done);
+        self.bind(nonzero);
+        // bsr eax, eax: 0F BD /r (zero-extends into rax).
+        self.rex(false, RAX, RAX);
+        self.bytes(&[0x0f, 0xbd]);
+        self.modrm(3, RAX, RAX);
+        self.xor_imm(RAX, 31);
+        self.bind(done);
+    }
+
+    /// CTZW: eax = trailing zeros of eax (32 for zero).
+    /// Caller sign-extends.
+    fn emit_ctz32(&mut self) {
+        let nonzero = self.new_label();
+        let done = self.new_label();
+        self.test_reg32(RAX);
+        self.jcc(0x85, nonzero); // jne
+        self.movabs(RAX, 32);
+        self.jmp(done);
+        self.bind(nonzero);
+        // bsf eax, eax: 0F BC /r.
+        self.rex(false, RAX, RAX);
+        self.bytes(&[0x0f, 0xbc]);
+        self.modrm(3, RAX, RAX);
+        self.bind(done);
+    }
+
+    /// CPOP: rax = population count of rax (SWAR).
+    /// Clobbers rcx and r8. For CPOPW the caller loads the
+    /// zero-extended 32-bit operand first, so the count is
+    /// the 32-bit count.
+    fn emit_popcount64(&mut self) {
+        // x -= (x >> 1) & 0x5555...
+        self.mov_reg(RCX, RAX);
+        self.shr_imm(RCX, 1);
+        self.movabs(R8, 0x5555_5555_5555_5555);
+        self.and_reg(RCX, R8);
+        self.sub_reg(RAX, RCX);
+        // x = (x & 0x3333...) + ((x >> 2) & 0x3333...)
+        self.mov_reg(RCX, RAX);
+        self.shr_imm(RCX, 2);
+        self.movabs(R8, 0x3333_3333_3333_3333);
+        self.and_reg(RAX, R8);
+        self.and_reg(RCX, R8);
+        self.add_reg(RAX, RCX);
+        // x = (x + (x >> 4)) & 0x0f0f...
+        self.mov_reg(RCX, RAX);
+        self.shr_imm(RCX, 4);
+        self.add_reg(RAX, RCX);
+        self.movabs(R8, 0x0f0f_0f0f_0f0f_0f0f);
+        self.and_reg(RAX, R8);
+        // x += x >> 8; x += x >> 16; x += x >> 32; x &= 0x7f
+        for shift in [8u8, 16, 32] {
+            self.mov_reg(RCX, RAX);
+            self.shr_imm(RCX, shift);
+            self.add_reg(RAX, RCX);
+        }
+        self.and_imm(RAX, 0x7f);
+    }
+
+    /// ORC.B: each byte of rax becomes 0x00 or 0xff.
+    /// Clobbers rcx and r8.
+    fn emit_orc_b(&mut self) {
+        // t = (((x & 0x7f7f...) + 0x7f7f...) | x) & 0x8080...
+        // leaves 0x80 in exactly the nonzero bytes.
+        self.mov_reg(RCX, RAX);
+        self.movabs(R8, 0x7f7f_7f7f_7f7f_7f7f);
+        self.and_reg(RAX, R8);
+        self.add_reg(RAX, R8);
+        self.or_reg(RAX, RCX);
+        self.movabs(R8, 0x8080_8080_8080_8080);
+        self.and_reg(RAX, R8);
+        // (t >> 7) has a 1 at each nonzero byte's bit 0;
+        // multiplying by 0xff fills each such byte. The
+        // shifted copies cannot carry into a neighbouring
+        // byte's field beyond its own 0xff.
+        self.mov_reg(RCX, RAX);
+        self.shr_imm(RCX, 7);
+        self.imul_imm(RCX, RCX, 0xff);
+        self.mov_reg(RAX, RCX);
+    }
+
     /// 64-bit DIV/REM with the RISC-V edge cases handled in
     /// native code (native idiv faults on /0 and on
     /// INT64_MIN / -1). On entry rax = dividend, rcx =
@@ -1419,6 +1796,14 @@ mod tests {
             len: if word & 0x3 != 0x3 { 2 } else { 4 },
             cached: false,
         }
+    }
+
+    fn enc_r(funct7: u32, rs2: u32, rs1: u32, funct3: u32, rd: u32, opcode: u32) -> u32 {
+        (funct7 << 25) | (rs2 << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | opcode
+    }
+
+    fn enc_i(imm: u32, rs1: u32, funct3: u32, rd: u32, opcode: u32) -> u32 {
+        ((imm & 0xfff) << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | opcode
     }
 
     // The native tests below only run where the backend
@@ -1594,6 +1979,290 @@ mod tests {
         assert_eq!(state.regs[16], u64::MAX); // divuw /0 -> 0xFFFFFFFF, sign-extended
         assert_eq!(state.regs[17], (-7i64) as u64); // remw /0 -> dividend
         assert_eq!(state.regs[18], 0xffff_ffff_8000_0000); // remuw /0 -> dividend
+    }
+
+    #[test]
+    #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+    fn jit_b_zicond_ops_match_spec() {
+        // Every B/Zicond op the decoder accepts, run natively
+        // one instruction at a time (x10 = a, x11 = b,
+        // x12 = result) against the spec formula computed
+        // here. run_block returning Some is itself part of
+        // the assertion: a silent fallback would panic.
+        let mut cache = JitCache::new();
+        let mut run_one = |word: u32, a: u64, b: u64| -> u64 {
+            let mut regs = [0u64; 32];
+            regs[10] = a;
+            regs[11] = b;
+            let mut state = JitState::new(regs, 0x1000);
+            let mut decoded = [dec(0); BLOCK_INSTRS];
+            decoded[0] = dec(word);
+            let info = BlockInfo {
+                len: 1,
+                ends_control: false,
+                ends_terminator: false,
+                fault: None,
+            };
+            let exit = cache
+                .run_block(&mut state, &decoded, &info, 0x1000, 128)
+                .unwrap_or_else(|| panic!("word {word:#010x} did not compile"));
+            assert!(exit.completed);
+            assert_eq!(exit.retired, 1);
+            state.regs[12]
+        };
+        let a_values: [u64; 12] = [
+            0,
+            1,
+            0x80,
+            0x8000,
+            0x0123_4567_89ab_cdef,
+            0x0102_0304_0506_0708,
+            0x0000_0000_ffff_ffff,
+            0xffff_ffff_0000_0000,
+            0x7fff_ffff_ffff_ffff,
+            0x8000_0000_0000_0000,
+            0xffff_ffff_ffff_ffff,
+            0x8000_0001_7fff_ff80,
+        ];
+        let b_values: [u64; 10] = [0, 1, 7, 31, 32, 63, 64, 65, 127, 0xffff_ffff_ffff_ffff];
+        let sext32 = |v: u32| v as i32 as i64 as u64;
+
+        // --- OP-IMM B forms ---
+        for &a in &a_values {
+            for shamt in [0u32, 1, 31, 32, 63] {
+                let mask = 1u64 << shamt;
+                assert_eq!(
+                    run_one(enc_i(0x280 | shamt, 10, 1, 12, 0x13), a, 0),
+                    a | mask,
+                    "bseti {a:#x} {shamt}"
+                );
+                assert_eq!(
+                    run_one(enc_i(0x480 | shamt, 10, 1, 12, 0x13), a, 0),
+                    a & !mask,
+                    "bclri {a:#x} {shamt}"
+                );
+                assert_eq!(
+                    run_one(enc_i(0x680 | shamt, 10, 1, 12, 0x13), a, 0),
+                    a ^ mask,
+                    "binvi {a:#x} {shamt}"
+                );
+                assert_eq!(
+                    run_one(enc_i(0x480 | shamt, 10, 5, 12, 0x13), a, 0),
+                    (a >> shamt) & 1,
+                    "bexti {a:#x} {shamt}"
+                );
+                assert_eq!(
+                    run_one(enc_i(0x600 | shamt, 10, 5, 12, 0x13), a, 0),
+                    a.rotate_right(shamt),
+                    "rori {a:#x} {shamt}"
+                );
+            }
+            assert_eq!(
+                run_one(enc_i(0x600, 10, 1, 12, 0x13), a, 0),
+                a.leading_zeros() as u64,
+                "clz {a:#x}"
+            );
+            assert_eq!(
+                run_one(enc_i(0x601, 10, 1, 12, 0x13), a, 0),
+                a.trailing_zeros() as u64,
+                "ctz {a:#x}"
+            );
+            assert_eq!(
+                run_one(enc_i(0x602, 10, 1, 12, 0x13), a, 0),
+                a.count_ones() as u64,
+                "cpop {a:#x}"
+            );
+            assert_eq!(
+                run_one(enc_i(0x604, 10, 1, 12, 0x13), a, 0),
+                a as u8 as i8 as i64 as u64,
+                "sext.b {a:#x}"
+            );
+            assert_eq!(
+                run_one(enc_i(0x605, 10, 1, 12, 0x13), a, 0),
+                a as u16 as i16 as i64 as u64,
+                "sext.h {a:#x}"
+            );
+            let mut orc = 0u64;
+            for i in 0..8 {
+                if (a >> (i * 8)) & 0xff != 0 {
+                    orc |= 0xffu64 << (i * 8);
+                }
+            }
+            assert_eq!(
+                run_one(enc_i(0x287, 10, 5, 12, 0x13), a, 0),
+                orc,
+                "orc.b {a:#x}"
+            );
+            assert_eq!(
+                run_one(enc_i(0x6b8, 10, 5, 12, 0x13), a, 0),
+                a.swap_bytes(),
+                "rev8 {a:#x}"
+            );
+            // OP-IMM-32 counts/rotate: upper bits of rs1 ignored.
+            let w = a as u32;
+            assert_eq!(
+                run_one(enc_i(0x600, 10, 1, 12, 0x1b), a, 0),
+                sext32(w.leading_zeros()),
+                "clzw {a:#x}"
+            );
+            assert_eq!(
+                run_one(enc_i(0x601, 10, 1, 12, 0x1b), a, 0),
+                sext32(w.trailing_zeros()),
+                "ctzw {a:#x}"
+            );
+            assert_eq!(
+                run_one(enc_i(0x602, 10, 1, 12, 0x1b), a, 0),
+                sext32(w.count_ones()),
+                "cpopw {a:#x}"
+            );
+            for shamt in [0u32, 1, 31] {
+                assert_eq!(
+                    run_one(enc_i(0x600 | shamt, 10, 5, 12, 0x1b), a, 0),
+                    sext32(w.rotate_right(shamt)),
+                    "roriw {a:#x} {shamt}"
+                );
+            }
+        }
+
+        // --- OP B/Zicond forms ---
+        for &a in &a_values {
+            for &b in &b_values {
+                let sh = (b & 63) as u32;
+                assert_eq!(
+                    run_one(enc_r(0x10, 11, 10, 2, 12, 0x33), a, b),
+                    (a << 1).wrapping_add(b),
+                    "sh1add {a:#x} {b:#x}"
+                );
+                assert_eq!(
+                    run_one(enc_r(0x10, 11, 10, 4, 12, 0x33), a, b),
+                    (a << 2).wrapping_add(b),
+                    "sh2add {a:#x} {b:#x}"
+                );
+                assert_eq!(
+                    run_one(enc_r(0x10, 11, 10, 6, 12, 0x33), a, b),
+                    (a << 3).wrapping_add(b),
+                    "sh3add {a:#x} {b:#x}"
+                );
+                assert_eq!(
+                    run_one(enc_r(0x05, 11, 10, 4, 12, 0x33), a, b),
+                    if (a as i64) < (b as i64) { a } else { b },
+                    "min {a:#x} {b:#x}"
+                );
+                assert_eq!(
+                    run_one(enc_r(0x05, 11, 10, 5, 12, 0x33), a, b),
+                    if a < b { a } else { b },
+                    "minu {a:#x} {b:#x}"
+                );
+                assert_eq!(
+                    run_one(enc_r(0x05, 11, 10, 6, 12, 0x33), a, b),
+                    if (a as i64) > (b as i64) { a } else { b },
+                    "max {a:#x} {b:#x}"
+                );
+                assert_eq!(
+                    run_one(enc_r(0x05, 11, 10, 7, 12, 0x33), a, b),
+                    if a > b { a } else { b },
+                    "maxu {a:#x} {b:#x}"
+                );
+                assert_eq!(
+                    run_one(enc_r(0x07, 11, 10, 5, 12, 0x33), a, b),
+                    if b == 0 { 0 } else { a },
+                    "czero.eqz {a:#x} {b:#x}"
+                );
+                assert_eq!(
+                    run_one(enc_r(0x07, 11, 10, 7, 12, 0x33), a, b),
+                    if b != 0 { 0 } else { a },
+                    "czero.nez {a:#x} {b:#x}"
+                );
+                assert_eq!(
+                    run_one(enc_r(0x14, 11, 10, 1, 12, 0x33), a, b),
+                    a | (1u64 << sh),
+                    "bset {a:#x} {b:#x}"
+                );
+                assert_eq!(
+                    run_one(enc_r(0x24, 11, 10, 1, 12, 0x33), a, b),
+                    a & !(1u64 << sh),
+                    "bclr {a:#x} {b:#x}"
+                );
+                assert_eq!(
+                    run_one(enc_r(0x24, 11, 10, 5, 12, 0x33), a, b),
+                    (a >> sh) & 1,
+                    "bext {a:#x} {b:#x}"
+                );
+                assert_eq!(
+                    run_one(enc_r(0x34, 11, 10, 1, 12, 0x33), a, b),
+                    a ^ (1u64 << sh),
+                    "binv {a:#x} {b:#x}"
+                );
+                assert_eq!(
+                    run_one(enc_r(0x30, 11, 10, 1, 12, 0x33), a, b),
+                    a.rotate_left(sh),
+                    "rol {a:#x} {b:#x}"
+                );
+                assert_eq!(
+                    run_one(enc_r(0x30, 11, 10, 5, 12, 0x33), a, b),
+                    a.rotate_right(sh),
+                    "ror {a:#x} {b:#x}"
+                );
+                assert_eq!(
+                    run_one(enc_r(0x20, 11, 10, 4, 12, 0x33), a, b),
+                    !(a ^ b),
+                    "xnor {a:#x} {b:#x}"
+                );
+                assert_eq!(
+                    run_one(enc_r(0x20, 11, 10, 6, 12, 0x33), a, b),
+                    a | !b,
+                    "orn {a:#x} {b:#x}"
+                );
+                assert_eq!(
+                    run_one(enc_r(0x20, 11, 10, 7, 12, 0x33), a, b),
+                    a & !b,
+                    "andn {a:#x} {b:#x}"
+                );
+            }
+        }
+
+        // --- OP-32 B forms ---
+        for &a in &a_values {
+            assert_eq!(
+                run_one(enc_r(0x04, 0, 10, 4, 12, 0x3b), a, 0),
+                a & 0xffff,
+                "zext.h {a:#x}"
+            );
+            for &b in &b_values {
+                let uw = a as u32 as u64;
+                assert_eq!(
+                    run_one(enc_r(0x04, 11, 10, 0, 12, 0x3b), a, b),
+                    uw.wrapping_add(b),
+                    "add.uw {a:#x} {b:#x}"
+                );
+                assert_eq!(
+                    run_one(enc_r(0x10, 11, 10, 2, 12, 0x3b), a, b),
+                    (uw << 1).wrapping_add(b),
+                    "sh1add.uw {a:#x} {b:#x}"
+                );
+                assert_eq!(
+                    run_one(enc_r(0x10, 11, 10, 4, 12, 0x3b), a, b),
+                    (uw << 2).wrapping_add(b),
+                    "sh2add.uw {a:#x} {b:#x}"
+                );
+                assert_eq!(
+                    run_one(enc_r(0x10, 11, 10, 6, 12, 0x3b), a, b),
+                    (uw << 3).wrapping_add(b),
+                    "sh3add.uw {a:#x} {b:#x}"
+                );
+                let sh = (b & 31) as u32;
+                assert_eq!(
+                    run_one(enc_r(0x30, 11, 10, 1, 12, 0x3b), a, b),
+                    sext32((a as u32).rotate_left(sh)),
+                    "rolw {a:#x} {b:#x}"
+                );
+                assert_eq!(
+                    run_one(enc_r(0x30, 11, 10, 5, 12, 0x3b), a, b),
+                    sext32((a as u32).rotate_right(sh)),
+                    "rorw {a:#x} {b:#x}"
+                );
+            }
+        }
     }
 
     #[test]

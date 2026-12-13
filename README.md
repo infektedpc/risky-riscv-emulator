@@ -172,10 +172,14 @@ range when the run ends — the RISCOF/ACT signature dump.
   `--jit` (system mode only) runs pure-integer blocks as
   native x86-64 code, Linux x86-64 only, behind the `jit`
   Cargo feature (on by default in rv-core). The IR is
-  lowered from the Stage 6 decoded blocks; only RV64IM
-  core ops are compiled (loads, stores, AMOs, CSRs,
-  fences, FP, vector, B/Zicond and traps fall back to the
-  interpreter, whole-block). Compiled blocks are validated
+  lowered from the Stage 6 decoded blocks; RV64IM core
+  plus every implemented B/Zicond integer op is compiled
+  (loads, stores, AMOs, CSRs, fences, FP, vector, traps
+  and MULHSU fall back to the interpreter, whole-block).
+  Code generation uses only baseline x86-64 instructions
+  (no host-feature detection): CLZ/CTZ are BSR/BSF with an
+  explicit zero case and CPOP is SWAR, so nothing needs
+  ABM/BMI/POPCNT. Compiled blocks are validated
   against the raw instruction words on every use, so a code
   write, FENCE.I, satp change or snapshot restore can never
   run stale native code; execution is budget-capped exactly
@@ -183,11 +187,10 @@ range when the run ends — the RISCOF/ACT signature dump.
   loop (FlatMemory, release): interpreter 53.6M instr/s ->
   JIT 294.3M instr/s (5.49x; an earlier run measured 45.8M
   -> 236.1M, 5.15x — run-to-run variance on this box).
-  The riscv-tests suite passes identically under the JIT
-  and the interpreter (208 passed / 28 failed / 1 error,
-  same failure list — the failures are unimplemented
-  Zbc/Zbkb/Zbkx/Zknh/full-Zfh plus pre-existing
-  breakpoint/napot/dirty issues, not JIT regressions).
+  The riscv-tests suite currently runs 210 passed / 27
+  failed / 0 errors; the 27 are exactly the known
+  unimplemented set (Zbc/Zbkb/Zbkx/Zknh/full-Zfh plus
+  Sdtrig).
   `--stats` prints JIT counters (`jit_compiled`,
   `jit_hits`, `jit_blocks_run`, `jit_instrs_run`,
   `jit_fallbacks`). Tracing and single-stepping never use
@@ -198,11 +201,12 @@ range when the run ends — the RISCOF/ACT signature dump.
   instruction is checked in lockstep against the
   interpreter executing the same instruction from the same
   state, comparing exit PC and all 32 GPRs (lowered
-  RV64IM ALU/control cannot write FPRs/CSRs, so those are
+  integer ALU/control cannot write FPRs/CSRs, so those are
   not compared). Granularity is per instruction. Only
   JIT-lowered instructions are checked: a block containing
-  a load/store/AMO/CSR/FP/vector/B/trap op falls back
-  whole-block to the interpreter in both engines, cannot
+  a load/store/AMO/CSR/FP/vector/trap op (or MULHSU) falls
+  back whole-block to the interpreter in both engines,
+  cannot
   diverge, and is unchecked. Diff mode therefore catches
   JIT bugs — including a JIT-built bad pointer — but not
   bugs shared with the interpreter or in fallback ops. It
@@ -321,7 +325,8 @@ range when the run ends — the RISCOF/ACT signature dump.
   the DTB yet (see Spec versions), no real MSI delivery
   (no IMSIC/APLIC — PCI interrupts go via the PLIC). The
   JIT (Stage 9) is integer-only so far: FP, vector, AMO,
-  CSR, B/Zicond and traps still run on the interpreter.
+  CSR, traps and MULHSU still run on the interpreter
+  (RV64IM + B/Zicond integer ops compile).
 
 ## Spec versions
 

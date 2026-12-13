@@ -15,7 +15,8 @@
 //! vs QEMU" label; QEMU diff is deferred). It shows the
 //! since-load count of native instructions checked, or the
 //! last divergence report. Coverage is honest: only
-//! JIT-lowered RV64IM ALU/control instructions are checked;
+//! JIT-lowered integer (RV64IM + B/Zicond) instructions
+//! are checked;
 //! fallback blocks run the identical interpreter path and
 //! are unchecked, and bugs shared with the interpreter are
 //! not caught. The pane has no controls — the mockup's

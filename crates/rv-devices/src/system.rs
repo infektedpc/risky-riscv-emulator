@@ -256,9 +256,10 @@ fn is_flat_image(data: &[u8]) -> bool {
 ///
 /// `JitDiff` runs the JIT with per-instruction lockstep
 /// checking against the interpreter (see `rv_core::jit`):
-/// only JIT-lowered RV64IM ALU/control instructions are
-/// checked, fallback blocks run the identical interpreter
-/// path unchecked, and speed is interpreter speed or
+/// only JIT-lowered integer (RV64IM + B/Zicond)
+/// instructions are checked, fallback blocks run the
+/// identical interpreter path unchecked, and speed is
+/// interpreter speed or
 /// slower. On a host without the native backend both JIT
 /// variants execute on the interpreter; frontends must say
 /// so rather than claim native execution.

@@ -90,9 +90,10 @@ options:
   --jit-diff           system mode: JIT + diff — run the JIT with
                          per-instruction lockstep checking against
                          the interpreter (exit pc + all GPRs).
-                         Only JIT-lowered RV64IM ALU/control
-                         instructions are checked; fallback blocks
-                         run the identical interpreter path and
+                         Only JIT-lowered integer (RV64IM +
+                         B/Zicond) instructions are checked;
+                         fallback blocks run the identical
+                         interpreter path and
                          are unchecked. Runs at interpreter speed
                          or slower. First divergence stops the
                          guest, prints a report, and exits 70.

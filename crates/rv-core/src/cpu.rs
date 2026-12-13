@@ -663,7 +663,7 @@ impl<B: MemoryBus> Cpu<B> {
                             // Shadow-execute the same decoded
                             // instruction through the
                             // interpreter from the identical
-                            // pre-state. Lowered RV64IM
+                            // pre-state. Lowered integer
                             // ALU/control ops have no memory,
                             // CSR, FP, or vector effects, so
                             // pc + GPRs are the complete
@@ -12241,6 +12241,104 @@ mod tests {
                 "checked={}",
                 cpu.jit_diff_checked
             );
+        } else {
+            assert_eq!(cpu.jit_diff_checked, 0);
+        }
+    }
+
+    #[test]
+    fn jit_diff_checks_b_zicond_ops() {
+        // Stage 2 coverage evidence: a straight-line program
+        // touching every B/Zicond family must be checked
+        // instruction-for-instruction in diff mode — checked
+        // == instret proves none of these silently fell back
+        // to the unchecked interpreter path. (The exhaustive
+        // per-op semantics live in jit.rs tests; here the
+        // interpreter shadow is the oracle. Jal separators
+        // keep any fetched block from containing the final
+        // ebreak, which would fall back whole-block.)
+        let code = [
+            enc_u(0x12345, 10, 0x37),      // lui x10, 0x12345
+            enc_i(0x678, 10, 0, 10, 0x13), // addi x10, x10, 0x678
+            enc_i(32, 10, 1, 10, 0x13),    // slli x10, x10, 32
+            enc_i(-1, 0, 0, 11, 0x13),     // addi x11, x0, -1
+            enc_i(63, 0, 0, 12, 0x13),     // addi x12, x0, 63
+            enc_i(0, 0, 0, 13, 0x13),      // addi x13, x0, 0
+            // OP-IMM B forms (x10 is the operand).
+            enc_i(0x600, 10, 1, 15, 0x13), // clz x15, x10
+            enc_i(0x601, 10, 1, 16, 0x13), // ctz x16, x10
+            enc_i(0x602, 10, 1, 17, 0x13), // cpop x17, x10
+            enc_i(0x604, 10, 1, 18, 0x13), // sext.b x18, x10
+            enc_i(0x605, 10, 1, 19, 0x13), // sext.h x19, x10
+            enc_i(0x2bc, 10, 1, 20, 0x13), // bseti x20, x10, 60
+            enc_i(0x4bc, 11, 1, 21, 0x13), // bclri x21, x11, 60
+            enc_i(0x6bc, 10, 1, 22, 0x13), // binvi x22, x10, 60
+            enc_i(0x4bc, 11, 5, 23, 0x13), // bexti x23, x11, 60
+            enc_i(0x63f, 10, 5, 24, 0x13), // rori x24, x10, 63
+            enc_i(0x287, 10, 5, 25, 0x13), // orc.b x25, x10
+            enc_i(0x6b8, 10, 5, 26, 0x13), // rev8 x26, x10
+            // OP-IMM-32 B forms.
+            enc_i(0x600, 10, 1, 27, 0x1b), // clzw x27, x10
+            enc_i(0x601, 10, 1, 28, 0x1b), // ctzw x28, x10
+            enc_i(0x602, 11, 1, 29, 0x1b), // cpopw x29, x11
+            enc_i(0x61f, 11, 5, 30, 0x1b), // roriw x30, x11, 31
+            enc_j(8, 0),                   // jal x0, +8 (block break)
+            enc_i(999, 0, 0, 13, 0x13),    // unreachable filler
+            // OP B/Zicond forms.
+            enc_r(0x10, 11, 10, 2, 15, 0x33), // sh1add x15, x10, x11
+            enc_r(0x10, 11, 10, 4, 16, 0x33), // sh2add x16, x10, x11
+            enc_r(0x10, 11, 10, 6, 17, 0x33), // sh3add x17, x10, x11
+            enc_r(0x05, 11, 10, 4, 18, 0x33), // min x18, x10, x11
+            enc_r(0x05, 11, 10, 5, 19, 0x33), // minu x19, x10, x11
+            enc_r(0x05, 11, 10, 6, 20, 0x33), // max x20, x10, x11
+            enc_r(0x05, 11, 10, 7, 21, 0x33), // maxu x21, x10, x11
+            enc_r(0x07, 13, 10, 5, 22, 0x33), // czero.eqz x22, x10, x13
+            enc_r(0x07, 12, 10, 7, 23, 0x33), // czero.nez x23, x10, x12
+            enc_r(0x14, 12, 10, 1, 24, 0x33), // bset x24, x10, x12
+            enc_r(0x24, 12, 11, 1, 25, 0x33), // bclr x25, x11, x12
+            enc_r(0x24, 12, 11, 5, 26, 0x33), // bext x26, x11, x12
+            enc_r(0x34, 12, 10, 1, 27, 0x33), // binv x27, x10, x12
+            enc_r(0x30, 12, 10, 1, 28, 0x33), // rol x28, x10, x12
+            enc_r(0x30, 12, 10, 5, 29, 0x33), // ror x29, x10, x12
+            enc_r(0x20, 11, 10, 4, 30, 0x33), // xnor x30, x10, x11
+            enc_r(0x20, 11, 10, 6, 31, 0x33), // orn x31, x10, x11
+            enc_r(0x20, 11, 10, 7, 15, 0x33), // andn x15, x10, x11
+            enc_j(8, 0),                      // jal x0, +8 (block break)
+            enc_i(999, 0, 0, 13, 0x13),       // unreachable filler
+            // OP-32 B forms.
+            enc_r(0x04, 11, 10, 0, 16, 0x3b), // add.uw x16, x10, x11
+            enc_r(0x04, 0, 10, 4, 17, 0x3b),  // zext.h x17, x10
+            enc_r(0x10, 11, 10, 2, 18, 0x3b), // sh1add.uw x18, x10, x11
+            enc_r(0x10, 11, 10, 4, 19, 0x3b), // sh2add.uw x19, x10, x11
+            enc_r(0x10, 11, 10, 6, 20, 0x3b), // sh3add.uw x20, x10, x11
+            enc_r(0x30, 12, 11, 1, 21, 0x3b), // rolw x21, x11, x12
+            enc_r(0x30, 12, 11, 5, 22, 0x3b), // rorw x22, x11, x12
+            enc_j(8, 0),                      // jal x0, +8 (block break)
+            enc_i(999, 0, 0, 13, 0x13),       // unreachable filler
+            0x0010_0073,                      // ebreak (stop here)
+        ];
+        let mut cpu = cpu_with(&code);
+        cpu.block_enabled = true;
+        cpu.jit_enabled = true;
+        cpu.jit_diff_enabled = true;
+        let mut steps = 0;
+        loop {
+            match cpu.step() {
+                StepOutcome::Ran => {}
+                StepOutcome::Ebreak => break,
+                other => panic!("unexpected step outcome {other:?}"),
+            }
+            steps += 1;
+            assert!(steps < 200, "diff B run did not terminate");
+        }
+        assert!(cpu.jit_diff_divergence.is_none());
+        // 54 words, 3 unreachable fillers, ebreak included.
+        assert_eq!(cpu.instret, 51);
+        if crate::jit::jit_backend_available() {
+            // Every instruction except the final ebreak was
+            // native and checked; nothing fell back.
+            assert_eq!(cpu.jit_diff_checked, cpu.instret - 1);
+            assert_eq!(cpu.jit_diff_checked, 50);
         } else {
             assert_eq!(cpu.jit_diff_checked, 0);
         }

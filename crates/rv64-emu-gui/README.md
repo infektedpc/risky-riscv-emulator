@@ -92,7 +92,8 @@ self-contained modules with their own state and message types.
   instruction against the interpreter (exit PC + all GPRs,
   per instruction) and stops on the first disagreement with
   a report; it runs at interpreter speed or slower, and only
-  JIT-lowered RV64IM ALU/control instructions are checked —
+  JIT-lowered integer (RV64IM + B/Zicond) instructions are
+  checked —
   fallback blocks run the identical interpreter path and are
   unchecked, so bugs shared with the interpreter are not
   caught. Armed breakpoints/watchpoints/run-until or a GDB

@@ -20,25 +20,23 @@
 //! control transfer).
 //!
 //! Eligibility is conservative on purpose. The JIT compiles
-//! only pure integer register operations (RV64IM core, plus
-//! `LUI`/`AUIPC` and the block-final control transfer):
+//! only pure integer register operations (RV64IM core, the
+//! implemented B/Zicond integer ops, plus `LUI`/`AUIPC` and
+//! the block-final control transfer):
 //!
 //! * `Lui`, `Auipc`
 //! * `OpImm` / `OpImmW` — ADDI/SLLI/SLTI/SLTIU/XORI/SRLI/SRAI/
-//!   ORI/ANDI and their W forms, plus SLLI.UW. B-extension
-//!   immediates (CLZ/CTZ/CPOP, BSETI/BCLRI/BINVI, BEXTI,
-//!   ORC.B, REV8, RORI/RORIW) are NOT lowered: they have no
-//!   cheap exact native form on every x86-64 host (LZCNT, for
-//!   example, decodes as BSR on CPUs without ABM, with
-//!   different semantics for a zero input), so they stay with
-//!   the interpreter.
+//!   ORI/ANDI and their W forms, plus every B immediate form
+//!   the decoder accepts: SLLI.UW, CLZ/CTZ/CPOP and W forms,
+//!   SEXT.B/SEXT.H, BSETI/BCLRI/BINVI/BEXTI, ORC.B, REV8,
+//!   and RORI/RORIW.
 //! * `Op` / `OpW` — ADD/SUB/SLL/SLT/SLTU/XOR/SRL/SRA/AND/OR
-//!   and MUL/MULH/MULHU/DIV/DIVU/REM/REMU (and the W forms).
+//!   and MUL/MULH/MULHU/DIV/DIVU/REM/REMU (and the W forms),
+//!   plus every B/Zicond register op the decoder accepts:
+//!   SH*ADD, MIN/MAX(U), CZERO.EQZ/NEZ, BSET/BCLR/BEXT/BINV,
+//!   ROL/ROR(W), ANDN/ORN/XNOR, ADD.UW, SH*.UW, and ZEXT.H.
 //!   MULHSU is NOT lowered: signed-rs1 x unsigned-rs2 has no
-//!   single native instruction. All B/Zicond register ops
-//!   (SH*ADD, MIN/MAX, CZERO, BSET/BCLR/BEXT/BINV, ROL/ROR,
-//!   ANDN/ORN/XNOR, ADD.UW, SH*.UW, ROLW/RORW, ZEXT.H) are
-//!   NOT lowered.
+//!   single native instruction.
 //! * `Jal`, `Jalr`, `Branch` — only as the block's last
 //!   instruction (the block builder guarantees that).
 //!
@@ -171,12 +169,26 @@ fn lower_one(instr: &Instruction, is_last: bool) -> Option<IrOp> {
             rs1,
             imm,
         } => {
-            // Shifts: funct7 0x00/0x01 are SLLI/SRLI (the low
-            // bit is shamt[5] on RV64), 0x20/0x21 are SRAI.
-            // Anything else in funct7 for funct3 1/5 is a
-            // B-extension op — not lowered.
+            // Mirror decode.rs exactly. On RV64 funct7 bit 0
+            // is shamt[5] for shift/bit immediates, so the
+            // high-shamt B forms have funct7 values one above
+            // their low-shamt counterparts. The unary B ops
+            // select on imm[4:0].
+            let selector = (imm as u64) & 0x1f;
             let ok = match funct3 {
-                1 | 5 => matches!(funct7, 0x00 | 0x01 | 0x20 | 0x21),
+                1 => {
+                    matches!(
+                        funct7,
+                        0x00 | 0x01 | 0x14 | 0x15 | 0x24 | 0x25 | 0x34 | 0x35
+                    ) || (funct7 == 0x30 && matches!(selector, 0 | 1 | 2 | 4 | 5))
+                }
+                5 => {
+                    matches!(
+                        funct7,
+                        0x00 | 0x01 | 0x20 | 0x21 | 0x30 | 0x31 | 0x24 | 0x25
+                    ) || (funct7 == 0x14 && selector == 7)
+                        || (funct7 == 0x35 && selector == 24)
+                }
                 _ => true,
             };
             if ok {
@@ -200,12 +212,17 @@ fn lower_one(instr: &Instruction, is_last: bool) -> Option<IrOp> {
         } => {
             // funct3 0 (ADDIW) takes any funct7 (it is the
             // immediate, not an encoding field). Shifts take
-            // 0x00 (SLLIW/SRLIW), 0x04/0x05 (SLLI.UW),
-            // 0x20 (SRAIW, bit 5 is shamt[5]).
+            // 0x00 (SLLIW/SRLIW), 0x04/0x05 (SLLI.UW), 0x20
+            // (SRAIW), 0x30 (RORIW), and the unary W counts
+            // select on imm[4:0] under funct7 0x30.
+            let selector = (imm as u64) & 0x1f;
             let ok = match funct3 {
                 0 => true,
-                1 => matches!(funct7, 0x00 | 0x04 | 0x05),
-                5 => matches!(funct7, 0x00 | 0x20),
+                1 => {
+                    matches!(funct7, 0x00 | 0x04 | 0x05)
+                        || (funct7 == 0x30 && matches!(selector, 0..=2))
+                }
+                5 => matches!(funct7, 0x00 | 0x20 | 0x30),
                 _ => false,
             };
             if ok {
@@ -227,15 +244,18 @@ fn lower_one(instr: &Instruction, is_last: bool) -> Option<IrOp> {
             rs1,
             rs2,
         } => {
-            // Core RV64IM only: 0x00 (ADD/SLL/...), 0x20
-            // (SUB/SRA/XNOR... — only SUB/SRA are core; the
-            // B ops sharing 0x20 are funct3 4/6/7, which the
-            // code generator refuses), 0x01 (M, except
-            // MULHSU funct3 2).
-            let ok = match funct7 {
-                0x00 => true,
-                0x20 => matches!(funct3, 0 | 5),
-                0x01 => funct3 != 2,
+            // Core RV64IM (0x01 is M, except MULHSU funct3 2)
+            // plus exactly the B/Zicond combinations decode.rs
+            // accepts.
+            let ok = match (funct7, funct3) {
+                (0x00, _) => true,
+                (0x20, 0 | 4 | 5 | 6 | 7) => true,
+                (0x01, funct3) => funct3 != 2,
+                (0x10, 2 | 4 | 6) => true, // SH*ADD
+                (0x05, 4..=7) => true,     // MIN/MAX(U)
+                (0x07, 5 | 7) => true,     // CZERO.EQZ/NEZ
+                (0x14, 1) | (0x24, 1 | 5) | (0x34, 1) => true,
+                (0x30, 1 | 5) => true, // ROL/ROR
                 _ => false,
             };
             if ok {
@@ -257,13 +277,16 @@ fn lower_one(instr: &Instruction, is_last: bool) -> Option<IrOp> {
             rs1,
             rs2,
         } => {
-            // Core only: 0x00, 0x20 (SUBW/SRAW), 0x01 (MULW/
-            // DIVW/DIVUW/REMW/REMUW). B W-ops (0x04 ADD.UW,
-            // 0x10 SH*.UW, 0x30 ROLW/RORW) are not lowered.
-            let ok = match funct7 {
-                0x00 => true,
-                0x20 => matches!(funct3, 0 | 5),
-                0x01 => true,
+            // Core plus exactly the B combinations decode.rs
+            // accepts. (ZEXT.H's rs2 == 0 rule is enforced by
+            // the decoder before lowering.)
+            let ok = match (funct7, funct3) {
+                (0x00, 0 | 1 | 5) => true,
+                (0x20, 0 | 5) => true,
+                (0x01, 0 | 4 | 5 | 6 | 7) => true,
+                (0x04, 0 | 4) => true, // ADD.UW / ZEXT.H
+                (0x10, 2 | 4 | 6) => true,
+                (0x30, 1 | 5) => true,
                 _ => false,
             };
             if ok {
@@ -397,15 +420,31 @@ mod tests {
     }
 
     #[test]
-    fn lower_rejects_b_ops_and_mulhsu() {
-        // SH1ADD (funct7 0x10, funct3 2) and MULHSU (0x01, 2).
-        let words = [0x2011_02b3u32, 0x0221_42b3u32];
-        let mut decoded = [dec(0); BLOCK_INSTRS];
-        for (i, w) in words.iter().enumerate() {
-            decoded[i] = dec(*w);
+    fn lower_accepts_b_ops_and_rejects_mulhsu() {
+        // One representative from each B/Zicond encoding
+        // family. The exhaustive native/diff tests prove the
+        // semantics; this pins IR eligibility.
+        let words = [
+            0x2011_22b3u32,  // sh1add x5, x2, x1
+            0x2bc1_1293u32,  // bseti x5, x2, 60
+            0x6001_1293u32,  // clz x5, x2
+            0x6001_129b_u32, // clzw x5, x2 (OP-IMM-32)
+            0x2871_5293u32,  // orc.b x5, x2
+            0x6b81_5293u32,  // rev8 x5, x2
+            0x0e21_52b3u32,  // czero.eqz x5, x2, x2
+            0x0841_02bb_u32, // add.uw x5, x2, x4
+            0x0221_22b3u32,  // mulhsu x5, x2, x2 (still rejected)
+        ];
+        for (i, word) in words.iter().enumerate() {
+            let mut decoded = [dec(0); BLOCK_INSTRS];
+            decoded[0] = dec(*word);
+            let lowered = lower_block(&decoded, &block_info(1, false), 0x1000);
+            if i + 1 == words.len() {
+                assert!(lowered.is_none(), "MULHSU must still fall back");
+            } else {
+                assert!(lowered.is_some(), "word {word:#010x} should lower");
+            }
         }
-        assert!(lower_block(&decoded, &block_info(1, false), 0x1000).is_none());
-        assert!(lower_block(&decoded, &block_info(2, false), 0x1000).is_none());
     }
 
     #[test]

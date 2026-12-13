@@ -4561,3 +4561,72 @@ after pull (page tables under the firmware grant), and a
 guest exercising mseccfg (e.g. OpenSBI with Smepmp) if
 Joel wants one. Nothing pushed, nothing committed by the
 worker; left ready to push.
+
+## JIT B-op coverage (2026-12-12)
+
+Stage 2 of Erin's chosen order (PMP/Smepmp, then JIT B-op
+coverage, then ACT4). The JIT previously compiled RV64IM
+core only; every B/Zicond op fell back whole-block to the
+interpreter and was therefore also unchecked by JIT + diff.
+
+**What landed**
+
+- IR eligibility (`ir.rs`) now mirrors the decoder exactly
+  for B/Zicond: OP-IMM BSETI/BCLRI/BINVI/BEXTI, RORI,
+  CLZ/CTZ/CPOP, SEXT.B/SEXT.H, ORC.B, REV8; OP-IMM-32
+  CLZW/CTZW/CPOPW, RORIW (SLLI.UW already compiled); OP
+  SH1/2/3ADD, MIN/MINU/MAX/MAXU, CZERO.EQZ/NEZ,
+  BSET/BCLR/BEXT/BINV, ROL/ROR, ANDN/ORN/XNOR; OP-32
+  ADD.UW, ZEXT.H, SH1/2/3ADD.UW, ROLW/RORW. That is every
+  B/Zicond integer op the interpreter implements; nothing
+  in the set still falls back. MULHSU still falls back
+  (not B; no single native form), as do loads/stores/AMO/
+  CSR/FP/vector/traps.
+- Code generation (`jit.rs`) uses only baseline x86-64 —
+  the JIT does no host-feature detection, so no emitted
+  instruction may need ABM/BMI/POPCNT. CLZ/CTZ are BSR/BSF
+  with an explicit zero branch (LZCNT/TZCNT would decode
+  as BSR/BSF on hosts without ABM/BMI1, with the wrong
+  zero result); CPOP/CPOPW are SWAR sequences; ORC.B is a
+  multiply trick; MIN/MAX/CZERO are CMOV; rotates and bit
+  ops use baseline ROL/ROR/shift forms. W forms keep the
+  sign-extension rules (ADD.UW/SH*.UW add full 64-bit rs2
+  with no truncation).
+- Coverage descriptions updated everywhere they were
+  stale: README (JIT, JIT + diff, gaps), CLI `--jit-diff`
+  help, `ExecutionEngine` docs, GUI Performance pane docs
+  and GUI README. No ISA/DTB/versions changes — B was
+  already advertised; this is engine coverage only.
+
+**Tests**
+
+- New `jit_b_zicond_ops_match_spec` (jit.rs): every op
+  above run natively one instruction at a time against
+  the spec formula, over edge operands (zero, sign
+  extremes, shift amounts 0/1/31/32/63/64/65/127/-1,
+  bit 63, W forms with dirty upper bits, CLZ/CTZ/CPOP of
+  zero). `run_block` returning `Some` is asserted, so a
+  silent fallback would fail the test.
+- New `jit_diff_checks_b_zicond_ops` (cpu.rs): a 47-op
+  B/Zicond program (plus setup and jal block separators)
+  in JIT + diff mode checks 50 of 51 retired instructions
+  — everything except the final ebreak — proving the ops
+  are compiled and differentially checked, not falling
+  back. IR eligibility test updated
+  (`lower_accepts_b_ops_and_rejects_mulhsu`).
+- Verification (sandbox): `cargo test -p rv-core --lib`
+  294 passed / 0 failed (was 292/0); `cargo test
+  -p rv-devices --lib` 177/2 (known hello.elf false
+  positives); `cargo test -p rv64-emu-gui` 170/0.
+  `cargo fmt --check` clean; clippy on touched crates
+  shows only the pre-existing warnings in untouched code.
+  Real riscv-tests suite re-run: 210 passed / 27 failed /
+  0 errors maintained (27 = known unimplemented set).
+  Extra evidence: the 42 rv64uzba/uzbb/uzbs/uzicond suite
+  tests also pass under `--jit-diff` directly.
+
+Known limits / owed: MULHSU still interpreter-only;
+on-box proof owed (real guest in JIT / JIT + diff after
+pull, checked count growing through B-heavy code).
+Nothing pushed, nothing committed by the worker; left
+ready to push.
