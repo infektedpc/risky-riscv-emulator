@@ -58,9 +58,15 @@
 //! never move — only which window renders them). Tear off by
 //! dragging a tab down out of the tab bar, double-clicking
 //! it, or its ↗ pop-out button; dock back with the detached
-//! window's "⇥ Dock back" button, double-clicking its header
-//! strip, or closing the window (close = dock, a pane is
-//! never lost). Dragging a detached window back onto the tab
+//! window's "⇥ Dock back" button, double-clicking its title
+//! bar, or closing the window (close = dock, a pane is
+//! never lost). Detached windows are client-decorated: the
+//! pane's tab label, machine, Dock back button and window
+//! controls sit in the title bar row itself, not in a strip
+//! below a server-drawn title bar (Erin, 2026-12-16). The
+//! main window's title bar row carries the window title
+//! heading, the five tabs, and the mode pill + window
+//! controls. Dragging a detached window back onto the tab
 //! bar is not possible on Wayland — the compositor owns
 //! window moves and gives the app neither global pointer
 //! positions nor window positions — so docking is the button
@@ -244,7 +250,8 @@ pub enum Message {
     /// button, double-click, or drag down out of the tab bar).
     DetachPane(PaneId),
     /// Dock a detached pane back into the tab bar (Dock back
-    /// button or double-click on the detached header strip).
+    /// button, double-click on the detached title bar, or
+    /// its close button).
     DockPane(PaneId),
     /// A press on a title-bar tab: select it and arm the
     /// drag-to-detach tracking.
@@ -258,6 +265,15 @@ pub enum Message {
     /// A window closed. Closing a detached pane window docks
     /// the pane back — a pane is never lost.
     PaneWindowClosed(window::Id),
+    /// Detached pane window title-bar controls. The window is
+    /// client-decorated, so its `header_bar()` row IS the
+    /// title bar (Erin's spec, 2026-12-16): dragging the row
+    /// moves the window, the maximise/minimise buttons act on
+    /// that pane's window only, and close docks the pane back
+    /// (`DockPane`) like the Dock back button.
+    PaneWindowDrag(PaneId),
+    PaneWindowToggleMaximize(PaneId),
+    PaneWindowMinimize(PaneId),
 }
 
 /// How far down (logical px from the press) a tab drag must
@@ -2362,26 +2378,37 @@ impl App {
         None
     }
 
-    /// Keep the header-bar title in sync: `risky — <machine>
-    /// (<state>)`, as the mockup draws it.
-    fn sync_header_title(&mut self) {
-        let title = format!(
+    /// The window title text: `risky — <machine> (<state>)`,
+    /// as the mockup draws it. One source for the WM title
+    /// (`sync_header_title`) and the heading rendered in the
+    /// title bar row itself (`header_start`).
+    fn header_title_text(&self) -> String {
+        format!(
             "risky — {} ({})",
             self.active_config().name,
             self.active_state().label()
-        );
+        )
+    }
+
+    /// Keep the header-bar title in sync with
+    /// `header_title_text`.
+    fn sync_header_title(&mut self) {
+        let title = self.header_title_text();
         if title != self.header_title {
             self.header_title = title.clone();
             self.set_header_title(title);
         }
     }
 
-    /// Settings for a detached pane window: a real
-    /// server-decorated window (KWin draws the frame on
-    /// Plasma/Wayland, so it moves, resizes and closes like
-    /// QEMU's GTK display window), resizable. Sizes follow
-    /// the mockup's floating windows; the Display keeps its
-    /// 1024×768 guest-frame size from before stage 2.
+    /// Settings for a detached pane window: client-decorated
+    /// (`decorations: false`, Erin's spec 2026-12-16) so the
+    /// `widget::header_bar()` row in `detached_view` IS the
+    /// title bar — the pane's tab label, machine, Dock back
+    /// button and window controls sit in the title bar row
+    /// itself, not in a strip below a server-drawn (KWin)
+    /// title bar. Resizable; sizes follow the mockup's
+    /// floating windows; the Display keeps its 1024×768
+    /// guest-frame size from before stage 2.
     /// `exit_on_close_request` stays true (the default):
     /// closing it closes only that window, never the app —
     /// and the close docks the pane back.
@@ -2394,6 +2421,7 @@ impl App {
         window::Settings {
             size: cosmic::iced::Size::new(size.0, size.1),
             min_size: Some(cosmic::iced::Size::new(min_size.0, min_size.1)),
+            decorations: false,
             ..Default::default()
         }
     }
@@ -2535,8 +2563,9 @@ impl App {
 
 /// Background style for detached pane windows: the mockup's
 /// dark shell color, so they match the main window. Square,
-/// borderless: detached windows are server-decorated, so a
-/// rounded container would leave transparent slivers in the
+/// borderless: detached windows are client-decorated with
+/// their own `header_bar()` title bar, and a rounded
+/// container would leave transparent slivers in the
 /// corners. (The old shell used the theme window
 /// background; with the custom Risky theme the palette color
 /// is the match.)
@@ -2787,8 +2816,23 @@ impl Application for App {
         Task::batch(vec![task, titles])
     }
 
+    /// Window title in the title bar row itself, left of the
+    /// tabs (Erin's spec, 2026-12-16: tabs in the very top
+    /// title bar, same row as the window title and close
+    /// button). libcosmic's header bar renders its centre
+    /// title only when the centre region is empty — with the
+    /// tab strip in `header_center` the title text never
+    /// appeared in the row at all — so the title is drawn
+    /// here as a heading, like RustyIDE's title bar.
+    fn header_start(&self) -> Vec<Element<'_, Self::Message>> {
+        vec![widget::text::heading(self.header_title_text()).into()]
+    }
+
     /// Title-bar tabs: the docked title panes, each
-    /// detachable (drag down, double-click, or ↗).
+    /// detachable (drag down, double-click, or ↗), in the
+    /// title bar row between the window title
+    /// (`header_start`) and the mode pill + window controls
+    /// (`header_end`).
     fn header_center(&self) -> Vec<Element<'_, Self::Message>> {
         vec![self.title_tab_strip()]
     }
@@ -3029,8 +3073,8 @@ impl Application for App {
     /// main one; the only such windows this app opens are
     /// detached panes, so anything else gets a plain label
     /// instead of the default panic. The pane renders the
-    /// same view as its tab, under a header strip with the
-    /// Dock back button (mockup float-head).
+    /// same view as its tab, under its own title bar row
+    /// (tab label, machine, Dock back, window controls).
     fn view_window(&self, id: window::Id) -> Element<'_, Self::Message> {
         match self.pane_for_window(id) {
             Some(pane) => widget::container(self.detached_view(pane))
@@ -3510,6 +3554,22 @@ impl App {
                 self.set_window_title(self.pane_window_title(pane), id)
             }
             Message::PaneWindowClosed(id) => self.pane_window_closed(id),
+            // Title-bar controls of a detached pane window act
+            // on that window only; a stale message for a pane
+            // that already docked is a no-op, never a main
+            // window action.
+            Message::PaneWindowDrag(pane) => match self.window_for(pane) {
+                Some(id) => window::drag(id),
+                None => Task::none(),
+            },
+            Message::PaneWindowToggleMaximize(pane) => match self.window_for(pane) {
+                Some(id) => window::toggle_maximize(id),
+                None => Task::none(),
+            },
+            Message::PaneWindowMinimize(pane) => match self.window_for(pane) {
+                Some(id) => window::minimize(id, true),
+                None => Task::none(),
+            },
             Message::DialogNameChanged(name) => {
                 match &mut self.dialog {
                     Some(DialogState::NewMachine(wizard)) => {
@@ -4402,34 +4462,39 @@ impl App {
         }
     }
 
-    /// A detached pane window's contents: header strip
-    /// (pane label, machine, ⇥ Dock back — the mockup's
-    /// float-head; double-clicking the strip also docks)
-    /// over the pane itself. Closing the window docks too.
+    /// A detached pane window's contents: its title bar over
+    /// the pane itself. The window is client-decorated
+    /// (`pane_window_settings`), so this `header_bar()` row
+    /// IS the title bar (Erin's spec, 2026-12-16): the
+    /// pane's tab label and machine at the start, ⇥ Dock
+    /// back at the end, and the window controls the header
+    /// bar appends (minimise / maximise / close) in the same
+    /// row — no strip below a server-drawn title bar.
+    /// Dragging the row moves the window; double-clicking it
+    /// docks back, as the old header strip did; close docks
+    /// too, so a pane is never lost. The WM/taskbar title
+    /// stays `risky — <machine> · <pane>`
+    /// (`pane_window_title`).
     fn detached_view(&self, pane: PaneId) -> Element<'_, Message> {
-        let head = widget::mouse_area(
-            widget::container(
-                widget::row(vec![
-                    widget::text(pane.label()).size(14).into(),
-                    widget::text(format!("risky — {}", self.active_config().name))
-                        .size(12)
-                        .font(cosmic::iced::Font::MONOSPACE)
-                        .class(theme::text_color(theme::APP_MUTED))
-                        .into(),
-                    widget::space::horizontal().into(),
-                    widget::button::text("⇥ Dock back")
-                        .class(theme::dock_class())
-                        .on_press(Message::DockPane(pane))
-                        .into(),
-                ])
-                .spacing(10)
-                .align_y(cosmic::iced::Alignment::Center),
+        let head = widget::header_bar()
+            .focused(true)
+            .start(widget::text(pane.label()).size(14))
+            .start(
+                widget::text(format!("risky — {}", self.active_config().name))
+                    .size(12)
+                    .font(cosmic::iced::Font::MONOSPACE)
+                    .class(theme::text_color(theme::APP_MUTED)),
             )
-            .class(theme::flat(theme::TITLEBAR))
-            .padding([6, 12])
-            .width(Length::Fill),
-        )
-        .on_double_press(Message::DockPane(pane));
+            .end(
+                widget::button::text("⇥ Dock back")
+                    .class(theme::dock_class())
+                    .on_press(Message::DockPane(pane)),
+            )
+            .on_close(Message::DockPane(pane))
+            .on_drag(Message::PaneWindowDrag(pane))
+            .on_maximize(Message::PaneWindowToggleMaximize(pane))
+            .on_minimize(Message::PaneWindowMinimize(pane))
+            .on_double_click(Message::DockPane(pane));
         widget::column(vec![
             head.into(),
             widget::container(self.pane_view(pane))
@@ -5701,6 +5766,94 @@ mod tests {
         let _ = app.update(Message::PaneWindowClosed(id));
         assert_eq!(app.view, PaneId::Debug);
         assert!(app.pane_windows.is_empty());
+    }
+
+    /// Erin's settled spec (2026-12-16): the five detachable
+    /// tabs live in the very top title bar row, same row as
+    /// the window title and close button; Hardware,
+    /// Snapshots and Performance stay in the main-area strip.
+    /// libcosmic suppresses its centre title when the centre
+    /// region holds the tab strip, so the title must ride in
+    /// `header_start` or it never appears in the row.
+    #[test]
+    fn title_bar_row_carries_title_tabs_and_pill() {
+        let app = test_app();
+        // Title heading at the start of the row, tabs in the
+        // centre, mode pill at the end (window controls are
+        // appended by libcosmic after header_end).
+        assert_eq!(app.header_start().len(), 1);
+        assert_eq!(app.header_title_text(), "risky — machine-1 (powered off)");
+        assert_eq!(app.header_center().len(), 1);
+        assert_eq!(app.header_end().len(), 1);
+        // All five title panes docked at startup, Display
+        // attached, in mockup order; the main strip is the
+        // other three and never detaches.
+        assert_eq!(
+            app.homes.docked_title_tabs(),
+            vec![
+                PaneId::Console,
+                PaneId::Display,
+                PaneId::Serial,
+                PaneId::Log,
+                PaneId::Debug,
+            ]
+        );
+        assert!(app.pane_windows.is_empty());
+        let main: Vec<PaneId> = panes::MAIN_TABS.iter().map(|tab| tab.id).collect();
+        assert_eq!(
+            main,
+            vec![PaneId::Hardware, PaneId::Snapshots, PaneId::Performance]
+        );
+        assert!(main.iter().all(|pane| !pane.detachable()));
+    }
+
+    /// Detached windows are client-decorated so their
+    /// `header_bar()` row IS the title bar (tab label,
+    /// machine, Dock back, window controls in the row
+    /// itself — no strip below a server-drawn title bar).
+    /// Title-bar control messages act on that pane's window
+    /// only and are no-ops once it has docked.
+    #[test]
+    fn detached_windows_are_client_decorated_with_title_bar_controls() {
+        for pane in [
+            PaneId::Console,
+            PaneId::Display,
+            PaneId::Serial,
+            PaneId::Log,
+            PaneId::Debug,
+        ] {
+            let settings = App::pane_window_settings(pane);
+            assert!(!settings.decorations, "{pane:?} must be client-decorated");
+        }
+        let mut app = test_app();
+        let _ = app.update(Message::DetachPane(PaneId::Serial));
+        let id = app.window_for(PaneId::Serial).expect("serial window");
+        // The detached view (title bar + pane) builds headless.
+        let _ = app.view_window(id);
+        // Drag / maximise / minimise target the detached
+        // window; the pane stays detached and live.
+        for message in [
+            Message::PaneWindowDrag(PaneId::Serial),
+            Message::PaneWindowToggleMaximize(PaneId::Serial),
+            Message::PaneWindowMinimize(PaneId::Serial),
+        ] {
+            let _ = app.update(message);
+            assert!(app.homes.is_detached(PaneId::Serial));
+            assert_eq!(app.window_for(PaneId::Serial), Some(id));
+        }
+        // After docking, stale title-bar messages are no-ops
+        // and cannot touch the main window or re-detach.
+        let _ = app.update(Message::DockPane(PaneId::Serial));
+        for message in [
+            Message::PaneWindowDrag(PaneId::Serial),
+            Message::PaneWindowToggleMaximize(PaneId::Serial),
+            Message::PaneWindowMinimize(PaneId::Serial),
+        ] {
+            let _ = app.update(message);
+        }
+        assert!(!app.homes.is_detached(PaneId::Serial));
+        assert!(app.pane_windows.is_empty());
+        assert_eq!(app.view, PaneId::Serial);
     }
 
     #[test]

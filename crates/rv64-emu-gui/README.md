@@ -15,14 +15,19 @@ possible"). The window is a machine manager:
   powered off / finished), **+ New machine**. One machine instance
   runs at a time; switching is refused while a guest is loaded
   (Stop first) — a guest is never silently killed to switch.
-- **Title-bar tabs:** Display, Serial / UART, Emulator Log, Debug —
-  each detachable into its own window (drag the tab down out of
-  the tab bar, double-click it, or its ↗ button) and dockable
-  back (⇥ Dock back button, double-click the detached header, or
-  close the window — close docks, a pane is never lost). State
+- **Title-bar tabs:** Console, Display, Serial / UART, Emulator
+  Log, Debug — in the very top title bar row, same row as the
+  window title (`risky — <machine> (<state>)`, left) and the
+  mode pill + window controls (right). Each detachable into its
+  own window (drag the tab down out of the tab bar, double-click
+  it, or its ↗ button) and dockable back (⇥ Dock back button,
+  double-click the detached title bar, or close the window —
+  close docks, a pane is never lost). Detached windows are
+  client-decorated: the pane's tab label, machine, Dock back
+  button and window controls sit in their title bar row itself,
+  not in a strip below a server-drawn title bar. State
   survives both ways; a detached pane stays live and follows the
-  active machine. (Console joins in stage 7, when virtio-console
-  exists in the core; tabs are data-driven.) Dragging a detached
+  active machine. (Tabs are data-driven.) Dragging a detached
   window back onto the tab bar is not possible on Wayland (the
   compositor owns window moves; no global pointer or window
   positions reach the app), so docking is button/double-click/

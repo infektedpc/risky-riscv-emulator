@@ -4712,3 +4712,40 @@ of stores (`MemoryBus::probe_store`).
 Baselines: rv-core 297/0, rv-devices lib 177/2 (known
 hello.elf false positives), gui 170/0, riscv-tests
 210/27/0, fmt clean.
+
+## GUI tab placement: title bar row (2026-12-16, Erin's on-box report)
+
+Erin reported from Joel's box (photo) that the pop-out tabs
+were not up in the title bar area: they sat in a strip below
+the title area, with Serial detached in a separate window.
+Audit against her settled spec found two deviations:
+
+- Detached pane windows were server-decorated (KWin drew the
+  title bar) with the pane label / machine / ⇥ Dock back in a
+  separate in-content strip below it. Now client-decorated
+  (`decorations: false`): the `widget::header_bar()` row IS
+  the title bar — tab label + machine at the start, Dock back
+  at the end, minimise / maximise / close appended by the
+  header bar in the same row. Dragging the row moves the
+  window; double-click still docks back and close still
+  docks, so every dock route is preserved.
+- Main window: the five tabs were in `header_center`, but
+  libcosmic's header bar renders its centre title only when
+  the centre region is empty, so the window title text never
+  appeared in the row at all (empty start, tabs centre, mode
+  pill + controls end). The title now rides in
+  `header_start` as a heading — title, tabs, pill and window
+  controls in the one title bar row, as the mockup draws it.
+
+Hardware / Snapshots / Performance unchanged in the
+main-area strip, never detachable; startup unchanged (main
+window only, Display attached); tab order, labels, colours
+and detach/dock behaviour unchanged.
+
+Tests: gui 170/0 → 172/0 (two new placement tests: title
+bar row carries title + five docked tabs + pill with the
+main strip separate; detached windows client-decorated with
+title-bar controls that no-op after docking). rv-core and
+rv-devices untouched. fmt clean. Wayland presentation still
+needs Erin's on-box check after pull: one window at launch,
+five tabs in the title bar row, pop Serial out and back.
