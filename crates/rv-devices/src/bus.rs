@@ -1293,10 +1293,11 @@ impl SharedBus {
     }
 
     /// The virtio-gpu scanout (slot 1) when one is active: (width,
-    /// height, XRGB8888 pixels). `None` when no scanout is set up
-    /// yet (the GUI falls back to the memory-mapped framebuffer).
-    /// Taken between chunks, never on the hot path.
-    pub fn gpu_scanout_snapshot(&self) -> Option<(u32, u32, Vec<u8>)> {
+    /// height, XRGB8888 pixels, guest-has-presented). `None` when
+    /// no scanout is set up yet (the GUI falls back to the
+    /// memory-mapped framebuffer). Taken between chunks, never
+    /// on the hot path.
+    pub fn gpu_scanout_snapshot(&self) -> Option<(u32, u32, Vec<u8>, bool)> {
         self.with_devices(|d| {
             let gpu = d.virtio[1].gpu.as_ref()?;
             if gpu.has_scanout && !gpu.scanout_pixels.is_empty() {
@@ -1304,6 +1305,7 @@ impl SharedBus {
                     gpu.scanout_width,
                     gpu.scanout_height,
                     gpu.scanout_pixels.clone(),
+                    gpu.presented,
                 ))
             } else {
                 None

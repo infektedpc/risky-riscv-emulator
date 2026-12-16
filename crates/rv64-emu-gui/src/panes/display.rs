@@ -21,7 +21,7 @@ use cosmic::iced::{keyboard, Length, Point};
 use cosmic::widget;
 use cosmic::Element;
 
-use crate::emu_thread::{EmuMode, Frame};
+use crate::emu_thread::{EmuMode, Frame, FrameSource};
 use crate::theme;
 
 #[derive(Debug, Clone)]
@@ -69,8 +69,9 @@ pub fn encode_ppm(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
 
 #[derive(Debug, Default)]
 pub struct DisplayPane {
-    /// (width, height, image handle, raw RGBA for screenshots).
-    frame: Option<(u32, u32, ImageHandle, Vec<u8>)>,
+    /// (width, height, image handle, raw RGBA for screenshots,
+    /// source for the honest header label).
+    frame: Option<(u32, u32, ImageHandle, Vec<u8>, FrameSource)>,
     pressed: bool,
     last_point: Option<Point>,
     keyboard_armed: bool,
@@ -86,9 +87,38 @@ impl DisplayPane {
             width,
             height,
             rgba,
+            source,
         } = frame;
+        // An unchanged frame keeps its handle: minting a fresh
+        // one per arrival re-uploads the texture and flashes
+        // the panel background between uploads (Erin,
+        // 2026-12-16, undrawn guest flashing black/grey).
+        if let Some((w, h, _, held, held_source)) = &self.frame {
+            if *w == width && *h == height && *held == rgba && *held_source == source {
+                return;
+            }
+        }
         let handle = ImageHandle::from_rgba(width, height, rgba.clone());
-        self.frame = Some((width, height, handle, rgba));
+        self.frame = Some((width, height, handle, rgba, source));
+    }
+
+    /// Header label: what is actually being shown. A
+    /// framebuffer-fallback frame is not a gpu scanout, and a
+    /// scanout the guest never presented to says so instead
+    /// of passing a silent black off as a drawn screen.
+    pub fn status_label(&self) -> String {
+        match &self.frame {
+            Some((w, h, _, _, FrameSource::GpuScanout { presented: true })) => {
+                format!("virtio-gpu · {w}×{h} · scanout live")
+            }
+            Some((w, h, _, _, FrameSource::GpuScanout { presented: false })) => {
+                format!("virtio-gpu · {w}×{h} · scanout live · waiting for guest frame")
+            }
+            Some((w, h, _, _, FrameSource::Framebuffer)) => {
+                format!("framebuffer · {w}×{h} · no gpu scanout")
+            }
+            None => "virtio-gpu · no scanout".to_string(),
+        }
     }
 
     /// Drop the frame and any in-progress press (Stop, load,
@@ -102,10 +132,6 @@ impl DisplayPane {
     #[cfg(test)]
     pub fn has_frame(&self) -> bool {
         self.frame.is_some()
-    }
-
-    pub fn resolution(&self) -> Option<(u32, u32)> {
-        self.frame.as_ref().map(|(w, h, _, _)| (*w, *h))
     }
 
     pub fn keyboard_armed(&self) -> bool {
@@ -180,7 +206,7 @@ impl DisplayPane {
                 Some(Action::InputEvents(events))
             }
             Message::Screenshot => match &self.frame {
-                Some((w, h, _, rgba)) => Some(Action::SaveScreenshot(encode_ppm(*w, *h, rgba))),
+                Some((w, h, _, rgba, _)) => Some(Action::SaveScreenshot(encode_ppm(*w, *h, rgba))),
                 None => Some(Action::ScreenshotUnavailable),
             },
             Message::ToggleFullscreen => Some(Action::ToggleFullscreen),
@@ -226,13 +252,10 @@ impl DisplayPane {
     pub fn view(&self, loaded_mode: Option<EmuMode>, fullscreen: bool) -> Element<'_, Message> {
         let head = widget::row(vec![
             widget::text("Display").size(15).into(),
-            widget::text(match self.resolution() {
-                Some((w, h)) => format!("virtio-gpu · {w}×{h} · scanout live"),
-                None => "virtio-gpu · no scanout".to_string(),
-            })
-            .size(12)
-            .class(theme::text_color(theme::APP_MUTED))
-            .into(),
+            widget::text(self.status_label())
+                .size(12)
+                .class(theme::text_color(theme::APP_MUTED))
+                .into(),
             widget::space::horizontal().into(),
             widget::button::text("Screenshot")
                 .on_press(Message::Screenshot)
@@ -258,7 +281,7 @@ impl DisplayPane {
         .spacing(8)
         .align_y(cosmic::iced::Alignment::Center);
         let content: Element<'_, Message> = match &self.frame {
-            Some((_, _, handle, _)) => widget::mouse_area(
+            Some((_, _, handle, _, _)) => widget::mouse_area(
                 widget::image(handle.clone())
                     .width(Length::Fill)
                     .height(Length::Fill)
@@ -341,6 +364,7 @@ mod tests {
             width: 2,
             height: 1,
             rgba: vec![255, 0, 0, 255, 0, 255, 0, 128],
+            source: FrameSource::GpuScanout { presented: true },
         });
         match pane.update(Message::Screenshot) {
             Some(Action::SaveScreenshot(bytes)) => {
@@ -352,6 +376,61 @@ mod tests {
             pane.update(Message::ToggleFullscreen),
             Some(Action::ToggleFullscreen)
         ));
+    }
+
+    #[test]
+    fn identical_frame_keeps_the_same_image_handle() {
+        // Erin, 2026-12-16: Display flashing black/grey with an
+        // undrawn guest. The emu thread re-sent the identical
+        // black frame every 200 ms and each set_frame minted a
+        // fresh image handle, so the renderer kept re-uploading
+        // the texture and showing the panel background between
+        // uploads. An unchanged frame must keep its handle.
+        let mut pane = DisplayPane::new();
+        let frame = Frame {
+            width: 2,
+            height: 1,
+            rgba: vec![0; 8],
+            source: FrameSource::GpuScanout { presented: false },
+        };
+        pane.set_frame(frame.clone());
+        let first = format!("{:?}", pane.frame.as_ref().unwrap().2);
+        pane.set_frame(frame);
+        let second = format!("{:?}", pane.frame.as_ref().unwrap().2);
+        assert_eq!(first, second, "unchanged frame must not replace the handle");
+        // A changed frame still replaces it.
+        pane.set_frame(Frame {
+            width: 2,
+            height: 1,
+            rgba: vec![255, 0, 0, 255, 0, 0, 0, 255],
+            source: FrameSource::GpuScanout { presented: true },
+        });
+        let third = format!("{:?}", pane.frame.as_ref().unwrap().2);
+        assert_ne!(second, third, "changed frame must replace the handle");
+    }
+
+    #[test]
+    fn status_label_says_what_is_actually_shown() {
+        let mut pane = DisplayPane::new();
+        assert_eq!(pane.status_label(), "virtio-gpu · no scanout");
+        let black = |source| Frame {
+            width: 1024,
+            height: 768,
+            rgba: vec![0; 16],
+            source,
+        };
+        pane.set_frame(black(FrameSource::GpuScanout { presented: false }));
+        assert_eq!(
+            pane.status_label(),
+            "virtio-gpu · 1024×768 · scanout live · waiting for guest frame"
+        );
+        pane.set_frame(black(FrameSource::GpuScanout { presented: true }));
+        assert_eq!(pane.status_label(), "virtio-gpu · 1024×768 · scanout live");
+        pane.set_frame(black(FrameSource::Framebuffer));
+        assert_eq!(
+            pane.status_label(),
+            "framebuffer · 1024×768 · no gpu scanout"
+        );
     }
 
     #[test]

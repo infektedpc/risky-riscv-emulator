@@ -309,6 +309,9 @@ pub fn restore_virtio_slot(slot: &mut crate::virtio::VirtioMmio, saved: &VirtioS
         g.scanout_height = s.scanout_height;
         g.scanout_pixels = s.scanout_pixels.clone();
         g.has_scanout = s.has_scanout;
+        // Not in the snapshot format: a restored live scanout
+        // counts as presented (its pixels came with it).
+        g.presented = s.has_scanout;
     }
     if let (Some(inp), Some(s)) = (&mut slot.input, &saved.input) {
         inp.select = s.select;

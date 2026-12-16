@@ -164,13 +164,27 @@ impl StatusSnapshot {
     }
 }
 
+/// Where a display frame came from. The pane labels it
+/// honestly: a framebuffer-fallback frame is not a gpu
+/// scanout, and a scanout the guest never presented to is
+/// not a guest-drawn black screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameSource {
+    /// Virtio-gpu scanout. `presented` is false until the
+    /// guest's first transfer/flush.
+    GpuScanout { presented: bool },
+    /// Memory-mapped framebuffer fallback (no gpu scanout).
+    Framebuffer,
+}
+
 /// One guest display frame: RGBA pixels, row-major.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Frame {
     pub width: u32,
     pub height: u32,
     /// `width * height * 4` RGBA bytes.
     pub rgba: Vec<u8>,
+    pub source: FrameSource,
 }
 
 /// Commands from the UI thread to the emulator thread.
@@ -735,8 +749,13 @@ impl Loaded {
         };
         let bus = e.cpu.bus.inner();
         // Virtio-gpu scanout (slot 1) wins when active.
-        if let Some((w, h, pixels)) = bus.gpu_scanout_snapshot() {
-            return Some(xrgb_to_rgba(w, h, &pixels));
+        if let Some((w, h, pixels, presented)) = bus.gpu_scanout_snapshot() {
+            return Some(xrgb_to_rgba(
+                w,
+                h,
+                &pixels,
+                FrameSource::GpuScanout { presented },
+            ));
         }
         let (w, h, pixels) = bus.framebuffer_snapshot();
         // The pixel buffer is preallocated even when the display
@@ -744,7 +763,7 @@ impl Loaded {
         // the framebuffer on.
         let enabled = bus.with_devices(|d| d.fb.enabled);
         if enabled && !pixels.is_empty() {
-            return Some(xrgb_to_rgba(w, h, &pixels));
+            return Some(xrgb_to_rgba(w, h, &pixels, FrameSource::Framebuffer));
         }
         None
     }
@@ -770,7 +789,7 @@ fn device_state(emu: &mut SystemEmulator) -> DeviceState {
 
 /// Convert an XRGB8888 buffer (`[B, G, R, X]` per pixel, little
 /// endian) to RGBA (`[R, G, B, 255]`). Short buffers are zero-padded.
-fn xrgb_to_rgba(width: u32, height: u32, xrgb: &[u8]) -> Frame {
+fn xrgb_to_rgba(width: u32, height: u32, xrgb: &[u8], source: FrameSource) -> Frame {
     let n = (width as usize) * (height as usize);
     let mut rgba = vec![0u8; n * 4];
     for i in 0..n {
@@ -788,6 +807,7 @@ fn xrgb_to_rgba(width: u32, height: u32, xrgb: &[u8]) -> Frame {
         width,
         height,
         rgba,
+        source,
     }
 }
 
@@ -831,6 +851,12 @@ struct ThreadState {
     out_cursor: usize,
     err_cursor: usize,
     last_frame: Instant,
+    /// Last frame sent to the pane. The periodic path
+    /// suppresses an identical re-send: each arrival minted
+    /// a fresh image handle in the pane, and re-uploading an
+    /// unchanged 1024x768 texture at 5 Hz flashed the panel
+    /// background between uploads (Erin, 2026-12-16).
+    last_sent_frame: Option<Frame>,
     /// Stage 4 armed debug stops (the pane owns the lists;
     /// these are the thread's copies, replaced wholesale by
     /// `Command::DebugArm`).
@@ -858,6 +884,7 @@ impl ThreadState {
             out_cursor: 0,
             err_cursor: 0,
             last_frame: Instant::now() - Duration::from_secs(1),
+            last_sent_frame: None,
             breakpoints: Vec::new(),
             watchpoints: Vec::new(),
             run_until: None,
@@ -973,7 +1000,11 @@ impl ThreadState {
     }
 
     /// Emit a frame if one is available and either forced or the
-    /// throttle (200 ms) has elapsed.
+    /// throttle (200 ms) has elapsed. The periodic path
+    /// suppresses a frame identical to the last one sent (an
+    /// undrawn guest's black screen must not re-upload its
+    /// texture at 5 Hz); a forced frame always goes out, so a
+    /// pane cleared by load/stop refills.
     fn maybe_frame(&mut self, tx: &Sender<Event>, force: bool) {
         if !force && self.last_frame.elapsed() < Duration::from_millis(200) {
             return;
@@ -981,6 +1012,10 @@ impl ThreadState {
         if let Some(e) = &mut self.loaded {
             if let Some(frame) = e.frame() {
                 self.last_frame = Instant::now();
+                if !force && self.last_sent_frame.as_ref() == Some(&frame) {
+                    return;
+                }
+                self.last_sent_frame = Some(frame.clone());
                 let _ = tx.send(Event::Frame(frame));
             }
         }
@@ -2792,6 +2827,41 @@ mod tests {
     }
 
     #[test]
+    fn unchanged_frame_is_not_resent_every_200ms() {
+        // Erin, 2026-12-16: Display flashing black/grey while
+        // RustV's compositor never drew. maybe_frame re-sent
+        // the identical black frame at 5 Hz; each arrival
+        // minted a fresh image handle in the pane and the
+        // renderer flashed the panel background between
+        // texture uploads. The periodic path must suppress
+        // unchanged frames; a forced frame (load/reset/
+        // RequestFrame) still goes out so a cleared pane
+        // refills.
+        let (tx, rx) = mpsc::channel::<Event>();
+        let mut state = ThreadState::new(Arc::new(AtomicBool::new(false)));
+        state.loaded = Some(Loaded::System(SystemEmulator::with_harts(
+            128 * 1024 * 1024,
+            1,
+        )));
+        let count_frames = |rx: &Receiver<Event>| {
+            let mut n = 0;
+            while let Ok(ev) = rx.try_recv() {
+                if matches!(ev, Event::Frame(_)) {
+                    n += 1;
+                }
+            }
+            n
+        };
+        state.maybe_frame(&tx, false);
+        assert_eq!(count_frames(&rx), 1, "first frame goes out");
+        state.last_frame = Instant::now() - Duration::from_secs(1);
+        state.maybe_frame(&tx, false);
+        assert_eq!(count_frames(&rx), 0, "identical frame is suppressed");
+        state.maybe_frame(&tx, true);
+        assert_eq!(count_frames(&rx), 1, "forced frame still goes out");
+    }
+
+    #[test]
     fn guest_gpu_scanout_reaches_display_pane_screenshot() {
         // Headless end-to-end Display proof (Erin, 2026-12-12:
         // never seen it work): drive the virtio-gpu through
@@ -2904,6 +2974,11 @@ mod tests {
         let frame = loaded.frame().expect("scanout frame must exist");
         assert_eq!((frame.width, frame.height), (2, 1));
         assert_eq!(frame.rgba, vec![255, 0, 0, 255, 0, 0, 255, 255]);
+        assert_eq!(
+            frame.source,
+            FrameSource::GpuScanout { presented: true },
+            "transfer+flush means the guest presented"
+        );
         // And the Display pane's screenshot of that frame.
         let mut pane = DisplayPane::new();
         pane.set_frame(frame);
@@ -2918,7 +2993,7 @@ mod tests {
     #[test]
     fn xrgb_to_rgba_converts_channels() {
         // One pixel: B=0x11, G=0x22, R=0x33, X=0x44 -> R=0x33, G=0x22, B=0x11, A=255.
-        let frame = xrgb_to_rgba(1, 1, &[0x11, 0x22, 0x33, 0x44]);
+        let frame = xrgb_to_rgba(1, 1, &[0x11, 0x22, 0x33, 0x44], FrameSource::Framebuffer);
         assert_eq!(frame.rgba, vec![0x33, 0x22, 0x11, 255]);
     }
 

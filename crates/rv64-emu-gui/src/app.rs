@@ -5414,6 +5414,7 @@ mod tests {
             width: 2,
             height: 2,
             rgba: vec![0; 16],
+            source: crate::emu_thread::FrameSource::Framebuffer,
         });
         app.speed_text = "0".to_string();
         app.stop();

@@ -4749,3 +4749,47 @@ title-bar controls that no-op after docking). rv-core and
 rv-devices untouched. fmt clean. Wayland presentation still
 needs Erin's on-box check after pull: one window at launch,
 five tabs in the title bar row, pop Serial out and back.
+
+## Display flashing black/grey with an undrawn guest (2026-12-16)
+
+Erin, on-box: RustV in the GUI, Display header "virtio-gpu
+1024x768 scanout live", picture black flashing black/grey.
+RustV's compositor/hello/terminal/sh had failed to spawn
+(embedded ELFs missing), so the guest likely never drew —
+but the flashing was host-side. The emu thread re-sent the
+identical black frame every 200 ms and `DisplayPane::set_frame`
+minted a fresh iced image handle per arrival, so the
+renderer re-uploaded the 1024x768 texture at 5 Hz and
+showed the panel background between uploads: black frame /
+dark-grey background, flashing. It would flash the same way
+over a static drawn desktop.
+
+Fixes, both layers: `maybe_frame`'s periodic path suppresses
+a frame identical to the last one sent (forced frames —
+load/reset/RequestFrame — still go out so a cleared pane
+refills), and `set_frame` keeps the existing handle for an
+unchanged frame. Regression tests failed before / pass
+after at both layers (handle id Unique(0) -> Unique(1) per
+identical frame; identical frame re-sent on the periodic
+path).
+
+Honest label, same stage: the header claimed "scanout live"
+for any frame, including the never-touched framebuffer
+fallback (enabled by default, all zeros). Frames now carry
+their source; the device tracks `presented` (first
+TRANSFER_TO_HOST_2D / RESOURCE_FLUSH; not serialized,
+restore derives it from has_scanout). Header now reads
+"scanout live · waiting for guest frame" when the guest
+enabled scanout but never presented, "framebuffer · no gpu
+scanout" for the fallback, and plain "scanout live" only
+once the guest has presented. No layout change.
+
+Tests: gui 172/0 -> 175/0, rv-devices lib 177/2 -> 178/2
+(known hello.elf false positives), rv-core 297/0. fmt
+clean, clippy unchanged (pre-existing warnings only).
+On-box check owed: RustV boot — Display steady (no flash),
+header says waiting-for-guest-frame if the compositor still
+fails to spawn; Screenshot PPM all black in that case. A
+guest that draws shows its frame steady; a PPM with a
+picture while the screen flashes would point back at
+Wayland presentation.

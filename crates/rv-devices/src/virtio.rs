@@ -885,6 +885,13 @@ pub struct VirtioGpuState {
     /// The frame a display view draws: XRGB8888.
     pub scanout_pixels: Vec<u8>,
     pub has_scanout: bool,
+    /// The guest has presented content at least once
+    /// (TRANSFER_TO_HOST_2D or RESOURCE_FLUSH). Distinguishes
+    /// "scanout enabled, guest never drew" (a compositor that
+    /// failed to start) from a guest presenting black. Not
+    /// serialized in snapshots; restore derives it from
+    /// `has_scanout`.
+    pub presented: bool,
 }
 
 impl VirtioGpuState {
@@ -2802,6 +2809,7 @@ fn handle_gpu_cmd(
                 let rh = u32::from_le_bytes(b[12..16].try_into().unwrap());
                 gpu_refresh_resource(gpu, ram, rid);
                 gpu_present_rect(gpu, rid, rx, ry, rw, rh);
+                gpu.presented = true;
                 return gpu_resp(ram, resp, req, VIRTIO_GPU_RESP_OK_NODATA);
             }
             gpu_resp(ram, resp, req, VIRTIO_GPU_RESP_ERR_UNSPEC)
@@ -2822,6 +2830,7 @@ fn handle_gpu_cmd(
                 let rid = u32::from_le_bytes(b[16..20].try_into().unwrap());
                 gpu_refresh_resource(gpu, ram, rid);
                 gpu_present_rect(gpu, rid, rx, ry, rw, rh);
+                gpu.presented = true;
             }
             gpu_resp(ram, resp, req, VIRTIO_GPU_RESP_OK_NODATA)
         }
@@ -3799,6 +3808,27 @@ mod tests {
             &h.mmio.gpu.as_ref().unwrap().scanout_pixels[..8],
             &[200, 201, 202, 0, 203, 204, 205, 0],
             "flush-only redraw must reach the scanout"
+        );
+    }
+
+    #[test]
+    fn gpu_presented_distinguishes_undrawn_scanout() {
+        // Erin, 2026-12-16: RustV scanout live but compositor
+        // never drew — the Display must be able to say
+        // "waiting for guest frame" instead of showing a
+        // silent black. SET_SCANOUT alone is not presenting;
+        // the first transfer/flush is.
+        let mut h = QueueHarness::new(VirtioDeviceKind::Gpu);
+        gpu_create(&mut h, 1, 2, 1);
+        gpu_attach(&mut h, 1, BUF + 0x2000, &[0; 8]);
+        gpu_set_scanout(&mut h, 1, 2, 1);
+        let gpu = h.mmio.gpu.as_ref().unwrap();
+        assert!(gpu.has_scanout);
+        assert!(!gpu.presented, "scanout alone is not a presented frame");
+        gpu_flush(&mut h, 1, 2, 1);
+        assert!(
+            h.mmio.gpu.as_ref().unwrap().presented,
+            "flush is the guest presenting (even black)"
         );
     }
 
