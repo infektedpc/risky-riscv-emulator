@@ -244,7 +244,13 @@ impl IsaProfile {
     }
 }
 
-const FULL_EXTENSIONS: [&str; 34] = [
+const FULL_EXTENSIONS: [&str; 40] = [
+    "i",
+    "m",
+    "a",
+    "f",
+    "d",
+    "c",
     "h",
     "v",
     "zvl128b",
@@ -281,7 +287,13 @@ const FULL_EXTENSIONS: [&str; 34] = [
     "smepmp",
 ];
 
-const NO_VB_EXTENSIONS: [&str; 29] = [
+const NO_VB_EXTENSIONS: [&str; 35] = [
+    "i",
+    "m",
+    "a",
+    "f",
+    "d",
+    "c",
     "h",
     "zicbom",
     "zicbop",
@@ -313,7 +325,13 @@ const NO_VB_EXTENSIONS: [&str; 29] = [
     "smepmp",
 ];
 
-const QEMU_VIRT_EXTENSIONS: [&str; 9] = [
+const QEMU_VIRT_EXTENSIONS: [&str; 15] = [
+    "i",
+    "m",
+    "a",
+    "f",
+    "d",
+    "c",
     "zicsr",
     "zifencei",
     "zicntr",
@@ -377,6 +395,13 @@ pub fn build_dtb_profile(
         b.prop_str("device_type", "cpu");
         b.prop_str("compatible", "riscv");
         b.prop_str("riscv,isa", profile.isa_string());
+        // Modern kernels prefer riscv,isa-extensions +
+        // riscv,isa-base over parsing riscv,isa; without the
+        // base singles in the list (and isa-base), Linux 7.4
+        // printed "base ISA extensions h" — its bitmap had no
+        // i/m/a/f/d/c. QEMU virt advertises both properties
+        // with the base singles listed first.
+        b.prop_str("riscv,isa-base", "rv64i");
         b.prop_str_list("riscv,isa-extensions", profile.extensions());
         if profile.cbo_block_sizes() {
             b.prop_u32("riscv,cbom-block-size", &[64]);
@@ -685,12 +710,9 @@ mod tests {
                 "{ext} must not be advertised"
             );
         }
-        // No "h" extension string: H is not implemented.
-        // "v" is implemented (Stage 3) and advertised once —
-        // counted with its neighbour, since it is the first
-        // entry in the list (see above).
-        assert_eq!(count(&dtb, b"v\0zvl128b\0"), 1);
-        assert_eq!(count(&dtb, b"\0h\0"), 0);
+        // "h"/"v" are implemented and advertised once each,
+        // after the base singles i/m/a/f/d/c.
+        assert_eq!(count(&dtb, b"i\0m\0a\0f\0d\0c\0h\0v\0zvl128b\0"), 1);
         // virtio-net (slot 3), virtio-rng (slot 4), virtio-snd
         // (slot 5) and virtio-console (slot 6) nodes; no
         // slot 7 exists.
@@ -750,6 +772,13 @@ mod tests {
             );
         }
         assert_eq!(count(&qemu, b"riscv,cboz-block-size\0"), 0);
+        // Every profile lists the base singles and isa-base, so
+        // the kernel's base-extension bitmap is complete.
+        for dtb in [&full, &no_vb, &qemu] {
+            assert_eq!(count(dtb, b"riscv,isa-base\0"), 1);
+            assert_eq!(count(dtb, b"rv64i\0"), 1);
+            assert_eq!(count(dtb, b"i\0m\0a\0f\0d\0c\0"), 1);
+        }
         assert_eq!(count(&qemu, b"sv48\0"), 1);
         assert_eq!(IsaProfile::parse("no-vb"), Some(IsaProfile::NoVb));
         assert_eq!(IsaProfile::parse("bogus"), None);
