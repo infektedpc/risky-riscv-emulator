@@ -222,6 +222,23 @@ range when the run ends — the RISCOF/ACT signature dump.
   as Interpreter / JIT / JIT + diff, with the Performance
   differential card showing the checked count and last
   divergence.
+- Hosts (three-host programme, stage 1, 2026-12-17): the
+  interpreter is portable Rust and builds for x86-64, arm64
+  (`aarch64-unknown-linux-gnu`) and riscv64
+  (`riscv64gc-unknown-linux-gnu`) Linux hosts — the
+  zero-dependency core crates are `cargo check`-proven for
+  all three, and CI (`.github/workflows/hosts.yml`) keeps
+  them that way. The JIT backend is x86-64-only today; on
+  arm64/riscv64 hosts it cfg-gates out, the interpreter
+  runs, and the GUI Engine dropdown / CLI say so honestly
+  (`--jit-diff` refuses rather than running unchecked).
+  Roadmap, in order: arm64 JIT backend next, riscv64 JIT
+  backend after (risky emulating RISC-V natively on RISC-V
+  hardware), each proven with JIT + diff lockstep against
+  the interpreter before it is trusted. The libcosmic GUI
+  type-checks for arm64/riscv64 (check-only, host pkg-config
+  answers); linking/running it there needs a target Wayland
+  sysroot and real-hardware proof, both still owed.
 - Snapshots / checkpoints (Stage 2): full CPU + RAM + device
   state to a versioned file (`--snapshot-at` /
   `--snapshot-save` / `--snapshot-load`); the TLB and decode

@@ -4793,3 +4793,77 @@ fails to spawn; Screenshot PPM all black in that case. A
 guest that draws shows its frame steady; a PPM with a
 picture while the screen flashes would point back at
 Wayland presentation.
+
+## Three-host programme, stage 1: portability audit + build proof (2026-12-17)
+
+Erin: risky should be built entirely for riscv64, arm64 and
+x86-64, JIT backends added over time. Sequence: (1) this
+audit/proof, (2) arm64 JIT backend, (3) riscv64 JIT backend.
+
+Audit findings — already portable, no code changes needed:
+
+- Core crates (rv-core, rv-devices, rv-linux-user, rv-cli)
+  are zero-dependency. The only arch-specific code in the
+  tree is the JIT in rv-core/src/jit.rs, already cfg-gated
+  `all(feature = "jit", target_os = "linux",
+  target_arch = "x86_64")` with interpreter fallback stubs
+  (mmap_exec/munmap/emit_block) elsewhere. Exec memory is
+  raw mmap/munmap syscalls via inline asm, x86-64 only,
+  inside that gate.
+- Honesty already wired: `jit_backend_available()` feeds
+  the GUI Engine dropdown (EngineNote::NoNativeBackend —
+  JIT/JIT + diff selections run the interpreter and say
+  so) and the CLI (`--jit-diff` refuses on hosts with no
+  backend rather than running unchecked). No dead JIT
+  option on arm64/riscv64.
+- Endianness: explicit little-endian conversions
+  throughout (guest order), no native-endian assumptions;
+  all three hosts are little-endian regardless.
+  Pointer-width: all three hosts are 64-bit; `usize` casts
+  are register indices and small counts.
+- Linux-only surface (/proc reads in GUI perf/host_ram,
+  rv-linux-user syscalls, libc sysconf in GUI perf) is
+  fine — all three targets are Linux. GUI deps are
+  libcosmic (Wayland/wgpu) + serde/serde_json/libc.
+
+Build proof (sandbox, rustc 1.100.1; targets added via
+rustup):
+
+- `cargo check -p rv-core -p rv-devices -p rv-linux-user
+  -p rv-cli --all-targets` clean for
+  aarch64-unknown-linux-gnu and riscv64gc-unknown-linux-gnu
+  (2 pre-existing rv-devices test warnings, same as x86-64).
+- GUI: plain cross-check fails in smithay-client-toolkit's
+  build script (pkg-config has no cross sysroot) — a
+  sysroot problem, not risky code. With
+  PKG_CONFIG_ALLOW_CROSS=1 (host wayland .pc files answer;
+  check-only, nothing links) `cargo check -p rv64-emu-gui`
+  passes for both arm64 and riscv64: the GUI Rust code
+  type-checks on all three hosts. Linking/running the GUI
+  on arm64/riscv64 needs a target Wayland sysroot and
+  real-hardware proof — owed, not claimed.
+- No qemu-user in the sandbox, so no cross-run proof yet;
+  stage 2/3 backends need diff-mode runs on real hardware
+  (or qemu-user where available) before being trusted.
+
+CI: `.github/workflows/hosts.yml` added — core crates
+checked for all three targets on push/PR, rv-core tested
+on x86-64 (devices/CLI suites carry the 4 known hello.elf
+false positives and are not gated yet; GUI cross-check
+needs a sysroot job). NOTE: snapshot pushes from the
+sandbox cannot land workflow files (GitHub App lacks the
+workflows permission) — this file must be pushed from
+Joel's box or via the web UI to take effect.
+
+Roadmap: interpreter everywhere today, JIT x86-64 today;
+arm64 JIT backend next (AArch64 codegen behind the same
+IR + diff harness; exec memory via mmap syscalls, icache
+flush required — AArch64 is not cache-coherent for JIT
+code), riscv64 JIT backend after (same, fence.i). Each
+backend is proven with JIT + diff lockstep (checked
+counts, B-op program, riscv-tests under --jit-diff) on
+its host before the Engine dropdown offers it there.
+
+Baselines unchanged (docs/CI only): rv-core 297/0,
+rv-devices lib 178/2 (known hello.elf), gui 175/0,
+fmt clean. riscv-tests not re-run (no core code touched).
