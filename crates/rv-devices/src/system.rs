@@ -1033,6 +1033,9 @@ pub struct SystemEmulator {
     /// PLIC costs no device-mutex lock per round. Starts at
     /// `u64::MAX` so the first pump always recomputes.
     last_plic_gen: u64,
+    /// ISA profile advertised in the DTB (see
+    /// [`crate::dtb::IsaProfile`]). Default Full.
+    isa_profile: crate::dtb::IsaProfile,
 }
 
 impl SystemEmulator {
@@ -1068,6 +1071,7 @@ impl SystemEmulator {
             tohost_addr: None,
             disk_path: None,
             last_plic_gen: u64::MAX,
+            isa_profile: crate::dtb::IsaProfile::Full,
         }
     }
 
@@ -1323,6 +1327,12 @@ impl SystemEmulator {
     /// Set the virtio-net backend (slot 3), before the guest
     /// runs (`--net-backend`). A snapshot restore overrides
     /// this with the snapshot's backend.
+    /// Set the ISA profile advertised in the DTB built for a
+    /// Linux boot. Must be set before `load_linux_kernel`.
+    pub fn set_isa_profile(&mut self, profile: crate::dtb::IsaProfile) {
+        self.isa_profile = profile;
+    }
+
     pub fn set_net_backend(&mut self, backend: crate::virtio::NetBackend) {
         self.shared.bus.set_net_backend(backend);
     }
@@ -1404,8 +1414,13 @@ impl SystemEmulator {
             }
             initrd_range = Some((start, start + initrd.len() as u64));
         }
-        let dtb =
-            crate::dtb::build_dtb_multi(self.ram_size, bootargs, initrd_range, self.hart_count());
+        let dtb = crate::dtb::build_dtb_profile(
+            self.ram_size,
+            bootargs,
+            initrd_range,
+            self.hart_count(),
+            self.isa_profile,
+        );
         if !self.shared.bus.write_ram(dtb_addr, &dtb) {
             return Err(LoadError::SegmentOutOfRam);
         }

@@ -190,6 +190,141 @@ pub fn build_dtb(ram_size: u64, bootargs: &str, initrd: Option<(u64, u64)>) -> V
     build_dtb_multi(ram_size, bootargs, initrd, 1)
 }
 
+/// Which ISA the DTB advertises to the guest. The implementation
+/// does not change — only what the kernel is told, so it picks
+/// different code paths (alternatives patching, vector memcpy,
+/// cbo.zero page clearing). This exists to discriminate the
+/// Linux early-boot panic: risky advertises far more than QEMU
+/// virt (V, B, H, Zicbo*, Sstc, Svpbmt, Supm, ...), and each
+/// profile removes a layer of that delta.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum IsaProfile {
+    /// Everything risky implements (the default).
+    #[default]
+    Full,
+    /// Hide V and B (zba/zbb/zbs): kernel uses scalar
+    /// memcpy/memset/string code.
+    NoVb,
+    /// Approximate QEMU virt's default CPU: no V/B/H, no
+    /// Zicbo*/Zicond/Zacas/Zabha/Zawrs/Zfa/Zcb/Zimop/Zcmop,
+    /// no Sstc/Svpbmt/Supm/Ssnpm/Svinval/Svnapot/Svade,
+    /// no Smepmp. Keeps zicsr/zifencei/zicntr/zihpm/ssccptr/
+    /// sstvecd/sscounterenw/sv48.
+    QemuVirt,
+}
+
+impl IsaProfile {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "full" => Some(Self::Full),
+            "no-vb" => Some(Self::NoVb),
+            "qemu-virt" => Some(Self::QemuVirt),
+            _ => None,
+        }
+    }
+
+    fn isa_string(self) -> &'static str {
+        match self {
+            Self::Full => "rv64imafdcvh",
+            Self::NoVb => "rv64imafdch",
+            Self::QemuVirt => "rv64imafdc",
+        }
+    }
+
+    fn extensions(self) -> &'static [&'static str] {
+        match self {
+            Self::Full => &FULL_EXTENSIONS,
+            Self::NoVb => &NO_VB_EXTENSIONS,
+            Self::QemuVirt => &QEMU_VIRT_EXTENSIONS,
+        }
+    }
+
+    fn cbo_block_sizes(self) -> bool {
+        matches!(self, Self::Full | Self::NoVb)
+    }
+}
+
+const FULL_EXTENSIONS: [&str; 34] = [
+    "h",
+    "v",
+    "zvl128b",
+    "zba",
+    "zbb",
+    "zbs",
+    "zicbom",
+    "zicbop",
+    "zicboz",
+    "zicond",
+    "zicsr",
+    "zifencei",
+    "zicntr",
+    "zfhmin",
+    "zfa",
+    "zcb",
+    "zimop",
+    "zcmop",
+    "zawrs",
+    "zacas",
+    "zabha",
+    "sstc",
+    "ssccptr",
+    "sstvecd",
+    "sscounterenw",
+    "zihpm",
+    "sv48",
+    "svade",
+    "svinval",
+    "svnapot",
+    "svpbmt",
+    "supm",
+    "ssnpm",
+    "smepmp",
+];
+
+const NO_VB_EXTENSIONS: [&str; 29] = [
+    "h",
+    "zicbom",
+    "zicbop",
+    "zicboz",
+    "zicond",
+    "zicsr",
+    "zifencei",
+    "zicntr",
+    "zfhmin",
+    "zfa",
+    "zcb",
+    "zimop",
+    "zcmop",
+    "zawrs",
+    "zacas",
+    "zabha",
+    "sstc",
+    "ssccptr",
+    "sstvecd",
+    "sscounterenw",
+    "zihpm",
+    "sv48",
+    "svade",
+    "svinval",
+    "svnapot",
+    "svpbmt",
+    "supm",
+    "ssnpm",
+    "smepmp",
+];
+
+const QEMU_VIRT_EXTENSIONS: [&str; 9] = [
+    "zicsr",
+    "zifencei",
+    "zicntr",
+    "ssccptr",
+    "sstvecd",
+    "sscounterenw",
+    "zihpm",
+    "sv48",
+    "zfhmin",
+];
+
 /// Build a DTB for `harts` harts: the `cpus` node lists one
 /// `cpu@i` per hart (each with its own interrupt-controller child,
 /// phandle `1 + i`), and the CLINT/PLIC `interrupts-extended`
@@ -201,6 +336,16 @@ pub fn build_dtb_multi(
     bootargs: &str,
     initrd: Option<(u64, u64)>,
     harts: usize,
+) -> Vec<u8> {
+    build_dtb_profile(ram_size, bootargs, initrd, harts, IsaProfile::Full)
+}
+
+pub fn build_dtb_profile(
+    ram_size: u64,
+    bootargs: &str,
+    initrd: Option<(u64, u64)>,
+    harts: usize,
+    profile: IsaProfile,
 ) -> Vec<u8> {
     let harts = harts.max(1);
     let mut b = DtbBuilder::new();
@@ -231,49 +376,13 @@ pub fn build_dtb_multi(
         b.begin_node(&format!("cpu@{hart}"));
         b.prop_str("device_type", "cpu");
         b.prop_str("compatible", "riscv");
-        b.prop_str("riscv,isa", "rv64imafdcvh");
-        b.prop_str_list(
-            "riscv,isa-extensions",
-            &[
-                "h",
-                "v",
-                "zvl128b",
-                "zba",
-                "zbb",
-                "zbs",
-                "zicbom",
-                "zicbop",
-                "zicboz",
-                "zicond",
-                "zicsr",
-                "zifencei",
-                "zicntr",
-                "zfhmin",
-                "zfa",
-                "zcb",
-                "zimop",
-                "zcmop",
-                "zawrs",
-                "zacas",
-                "zabha",
-                "sstc",
-                "ssccptr",
-                "sstvecd",
-                "sscounterenw",
-                "zihpm",
-                "sv48",
-                "svade",
-                "svinval",
-                "svnapot",
-                "svpbmt",
-                "supm",
-                "ssnpm",
-                "smepmp",
-            ],
-        );
-        b.prop_u32("riscv,cbom-block-size", &[64]);
-        b.prop_u32("riscv,cboz-block-size", &[64]);
-        b.prop_u32("riscv,cbop-block-size", &[64]);
+        b.prop_str("riscv,isa", profile.isa_string());
+        b.prop_str_list("riscv,isa-extensions", profile.extensions());
+        if profile.cbo_block_sizes() {
+            b.prop_u32("riscv,cbom-block-size", &[64]);
+            b.prop_u32("riscv,cboz-block-size", &[64]);
+            b.prop_u32("riscv,cbop-block-size", &[64]);
+        }
         b.prop_str("mmu-type", "riscv,sv39");
         b.prop_u32("reg", &[hart as u32]);
         b.prop_str("status", "okay");
@@ -609,5 +718,40 @@ mod tests {
             dtb,
             build_dtb_multi(128 * 1024 * 1024, "console=ttyS0", None, 1)
         );
+    }
+
+    #[test]
+    fn dtb_isa_profiles_hide_extensions() {
+        let ram = 128 * 1024 * 1024;
+        let full = build_dtb_profile(ram, "console=ttyS0", None, 1, IsaProfile::Full);
+        assert_eq!(full, build_dtb(ram, "console=ttyS0", None));
+        let no_vb = build_dtb_profile(ram, "console=ttyS0", None, 1, IsaProfile::NoVb);
+        assert_eq!(count(&no_vb, b"rv64imafdch\0"), 1);
+        for ext in ["zvl128b", "zba", "zbb", "zbs"] {
+            assert_eq!(
+                count(&no_vb, format!("{ext}\0").as_bytes()),
+                0,
+                "{ext} hidden"
+            );
+        }
+        // V/B gone, the rest stays.
+        assert_eq!(count(&no_vb, b"zicboz\0"), 1);
+        assert_eq!(count(&no_vb, b"sstc\0"), 1);
+        let qemu = build_dtb_profile(ram, "console=ttyS0", None, 1, IsaProfile::QemuVirt);
+        assert_eq!(count(&qemu, b"rv64imafdc\0"), 1);
+        for ext in [
+            "zvl128b", "zba", "zicboz", "zicond", "sstc", "svpbmt", "supm", "smepmp", "zacas",
+            "svinval",
+        ] {
+            assert_eq!(
+                count(&qemu, format!("{ext}\0").as_bytes()),
+                0,
+                "{ext} hidden"
+            );
+        }
+        assert_eq!(count(&qemu, b"riscv,cboz-block-size\0"), 0);
+        assert_eq!(count(&qemu, b"sv48\0"), 1);
+        assert_eq!(IsaProfile::parse("no-vb"), Some(IsaProfile::NoVb));
+        assert_eq!(IsaProfile::parse("bogus"), None);
     }
 }

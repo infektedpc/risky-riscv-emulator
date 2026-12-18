@@ -131,6 +131,52 @@ impl VectorState {
         }
     }
 
+    /// Element `i` at byte offset `off` in the register file
+    /// (segment fields are EMUL registers apart, which may be
+    /// a fraction of a register).
+    pub fn elem_at(&self, off: usize, sew_bytes: u64, i: u64) -> u64 {
+        let off = off + (i * sew_bytes) as usize;
+        let mut v = 0u64;
+        for b in 0..sew_bytes as usize {
+            v |= (self.regs[off + b] as u64) << (b * 8);
+        }
+        v
+    }
+
+    pub fn set_elem_at(&mut self, off: usize, sew_bytes: u64, i: u64, value: u64) {
+        let off = off + (i * sew_bytes) as usize;
+        for b in 0..sew_bytes as usize {
+            self.regs[off + b] = ((value >> (b * 8)) & 0xff) as u8;
+        }
+    }
+
+    pub fn fill_tail_ones_at(&mut self, off: usize, sew_bytes: u64, from: u64) {
+        if !self.ta() {
+            return;
+        }
+        let vlmax = self.vlmax();
+        for i in from..vlmax {
+            let off = off + (i * sew_bytes) as usize;
+            for b in 0..sew_bytes as usize {
+                self.regs[off + b] = 0xff;
+            }
+        }
+    }
+
+    pub fn fill_masked_off_ones_at(&mut self, off: usize, sew_bytes: u64, vm: bool) {
+        if vm || !self.ma() {
+            return;
+        }
+        for i in 0..self.vl {
+            if !self.mask_bit(i) {
+                let off = off + (i * sew_bytes) as usize;
+                for b in 0..sew_bytes as usize {
+                    self.regs[off + b] = 0xff;
+                }
+            }
+        }
+    }
+
     /// Mask bit `i` (from v0).
     pub fn mask_bit(&self, i: u64) -> bool {
         let byte = self.regs[(i / 8) as usize];

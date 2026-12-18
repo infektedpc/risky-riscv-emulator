@@ -2295,7 +2295,7 @@ impl<B: MemoryBus> Cpu<B> {
                 imm,
             } => {
                 self.check_vs(raw)?;
-                let vl = self.execute_vset(kind, rs1, rs2, imm, raw)?;
+                let vl = self.execute_vset(kind, rd, rs1, rs2, imm, raw)?;
                 self.set_reg(rd, vl);
                 self.csrs.set_vs_dirty();
                 Ok(ExecResult::Next(next))
@@ -4382,13 +4382,19 @@ impl<B: MemoryBus> Cpu<B> {
     /// (avl is the 5-bit uimm in `rs1`), 2 = vsetvl (avl in
     /// x[rs1], vtype in x[rs2]).
     ///
-    /// An illegal vtype (vill) sets vl = 0 and vtype = vill; an
-    /// avl of 0 requests VLMAX. `vstart` is cleared in both
-    /// cases. The caller writes the returned vl to `rd` and
-    /// marks VS dirty.
+    /// An illegal vtype (vill) sets vl = 0 and vtype = vill.
+    /// AVL semantics (RVV 6.2): `rs1 = x0, rd != x0` requests
+    /// VLMAX; `rs1 = x0, rd = x0` keeps vl unchanged (SEW/LMUL
+    /// reconfiguration); otherwise vl = min(AVL, VLMAX),
+    /// including AVL = 0 giving vl = 0. Collapsing AVL = 0 to
+    /// VLMAX made a vector memcpy entered with n = 0 copy a
+    /// full group past both buffers. `vstart` is cleared. The
+    /// caller writes the returned vl to `rd` and marks VS
+    /// dirty.
     fn execute_vset(
         &mut self,
         kind: u32,
+        rd: usize,
         rs1: usize,
         rs2: usize,
         imm: i64,
@@ -4412,7 +4418,18 @@ impl<B: MemoryBus> Cpu<B> {
         self.vec.vtype = vtype_new;
         self.vec.vstart = 0;
         let vlmax = self.vec.vlmax();
-        let vl = if avl == 0 { vlmax } else { avl.min(vlmax) };
+        let vl = if kind != 1 && rs1 == 0 {
+            if rd == 0 {
+                // Keep-vl reconfiguration. Cap at the new VLMAX
+                // so a software error cannot drive element
+                // accesses past the register group.
+                self.vec.vl.min(vlmax)
+            } else {
+                vlmax
+            }
+        } else {
+            avl.min(vlmax)
+        };
         self.vec.vl = vl;
         Ok(vl)
     }
@@ -4476,6 +4493,35 @@ impl<B: MemoryBus> Cpu<B> {
         Ok(())
     }
 
+    /// Byte stride between segment fields in the register
+    /// file: fields are EMUL registers apart, where
+    /// EMUL = LMUL * EEW / SEW (EEW = data element width).
+    /// Also validates segment alignment/fit. Returns None for
+    /// a reserved encoding.
+    fn segment_field_stride(&self, vd: usize, fields: usize, data_eew_bits: u64) -> Option<usize> {
+        let (sew_bits, n, d) = parse_vtype(self.vec.vtype)?;
+        // EMUL = n/d * data_eew/sew; stride bytes = EMUL * 16.
+        let num = 16 * n * data_eew_bits;
+        let den = d * sew_bits;
+        if !num.is_multiple_of(den) {
+            return None;
+        }
+        let stride = (num / den) as usize;
+        if fields > 1 {
+            // vd must align to fields*EMUL registers (when EMUL
+            // is a whole number of registers) and the group
+            // must fit in the register file.
+            let group_regs = (fields * stride).div_ceil(16);
+            if stride >= 16 && !vd.is_multiple_of(fields * (stride / 16)) {
+                return None;
+            }
+            if vd + group_regs > 32 {
+                return None;
+            }
+        }
+        Some(stride)
+    }
+
     /// Execute a vector load: unit-stride, strided, indexed
     /// (ordered/unordered), segmented, whole-register, mask, and
     /// fault-only-first forms.
@@ -4492,21 +4538,19 @@ impl<B: MemoryBus> Cpu<B> {
         raw: u32,
     ) -> Result<(), Trap> {
         let sew = self.v_sew(raw)?;
-        let _ = sew;
         let eew_bytes = (eew / 8) as u64;
         let fields = (nf + 1) as usize;
         let vl = self.vec.vl;
         let vstart = self.vec.vstart;
-        if fields > 1 {
-            // A segment group must be aligned to the field count
-            // and fit in the register file.
-            if !vd.is_multiple_of(fields) || vd + fields > 32 {
-                return Err(self.illegal(raw));
-            }
-        }
-        if vd + fields > 32 {
-            return Err(self.illegal(raw));
-        }
+        let data_eew_bits = if mop == 1 || mop == 3 {
+            sew
+        } else {
+            eew as u64
+        };
+        let fstride = match self.segment_field_stride(vd, fields, data_eew_bits) {
+            Some(v) => v,
+            None => return Err(self.illegal(raw)),
+        };
         let base = self.reg(rs1);
         match mop {
             0 => {
@@ -4514,7 +4558,9 @@ impl<B: MemoryBus> Cpu<B> {
                 // 0 normal, 8 whole-register, 11 mask, 16
                 // fault-only-first.
                 match vs2 {
-                    0 => self.vload_unit(eew_bytes, fields, vm, vd, base, vstart, vl, raw, false),
+                    0 => self.vload_unit(
+                        eew_bytes, fields, fstride, vm, vd, base, vstart, vl, raw, false,
+                    ),
                     8 => self.vload_whole(eew_bytes, fields, vd, base, raw),
                     11 => {
                         if eew != 8 || vd != 0 {
@@ -4522,19 +4568,35 @@ impl<B: MemoryBus> Cpu<B> {
                         }
                         self.vload_mask(vd, base, vstart, vl, raw)
                     }
-                    16 => self.vload_unit(eew_bytes, fields, vm, vd, base, vstart, vl, raw, true),
+                    16 => self.vload_unit(
+                        eew_bytes, fields, fstride, vm, vd, base, vstart, vl, raw, true,
+                    ),
                     _ => Err(self.illegal(raw)),
                 }
             }
             2 => {
                 // Strided: stride is the signed byte stride in x[vs2].
                 let stride = self.reg(vs2) as i64;
-                self.vload_strided(eew_bytes, fields, vm, vd, base, stride, vstart, vl, raw)
+                self.vload_strided(
+                    eew_bytes, fields, fstride, vm, vd, base, stride, vstart, vl, raw,
+                )
             }
             1 | 3 => {
                 // Indexed (1 unordered, 3 ordered): the index
                 // vector is vs2, with elements of EEW width.
-                self.vload_indexed(eew_bytes, fields, vm, vd, base, vs2, vstart, vl, raw)
+                self.vload_indexed(
+                    sew / 8,
+                    eew_bytes,
+                    fields,
+                    fstride,
+                    vm,
+                    vd,
+                    base,
+                    vs2,
+                    vstart,
+                    vl,
+                    raw,
+                )
             }
             _ => Err(self.illegal(raw)),
         }
@@ -4548,6 +4610,7 @@ impl<B: MemoryBus> Cpu<B> {
         &mut self,
         eew_bytes: u64,
         fields: usize,
+        fstride: usize,
         vm: bool,
         vd: usize,
         base: u64,
@@ -4564,7 +4627,7 @@ impl<B: MemoryBus> Cpu<B> {
                 let addr =
                     base.wrapping_add(((i as usize * fields + f) as u64).wrapping_mul(eew_bytes));
                 match self.v_mem_read(addr, eew_bytes) {
-                    Ok(v) => self.vec.set_elem(vd + f, eew_bytes, i, v),
+                    Ok(v) => self.vec.set_elem_at(vd * 16 + f * fstride, eew_bytes, i, v),
                     Err(trap) => {
                         if fault_only_first && i > 0 {
                             self.vec.vl = i;
@@ -4578,8 +4641,10 @@ impl<B: MemoryBus> Cpu<B> {
             }
         }
         for f in 0..fields {
-            self.vec.fill_tail_ones(vd + f, eew_bytes, vl);
-            self.vec.fill_masked_off_ones(vd + f, eew_bytes, vm);
+            self.vec
+                .fill_tail_ones_at(vd * 16 + f * fstride, eew_bytes, vl);
+            self.vec
+                .fill_masked_off_ones_at(vd * 16 + f * fstride, eew_bytes, vm);
         }
         self.vec.vstart = 0;
         let _ = raw;
@@ -4637,6 +4702,7 @@ impl<B: MemoryBus> Cpu<B> {
         &mut self,
         eew_bytes: u64,
         fields: usize,
+        fstride: usize,
         vm: bool,
         vd: usize,
         base: u64,
@@ -4653,7 +4719,7 @@ impl<B: MemoryBus> Cpu<B> {
             for f in 0..fields {
                 let addr = seg.wrapping_add((f as u64) * eew_bytes);
                 match self.v_mem_read(addr, eew_bytes) {
-                    Ok(v) => self.vec.set_elem(vd + f, eew_bytes, i, v),
+                    Ok(v) => self.vec.set_elem_at(vd * 16 + f * fstride, eew_bytes, i, v),
                     Err(trap) => {
                         self.vec.vstart = i;
                         return Err(trap);
@@ -4662,20 +4728,26 @@ impl<B: MemoryBus> Cpu<B> {
             }
         }
         for f in 0..fields {
-            self.vec.fill_tail_ones(vd + f, eew_bytes, vl);
-            self.vec.fill_masked_off_ones(vd + f, eew_bytes, vm);
+            self.vec
+                .fill_tail_ones_at(vd * 16 + f * fstride, eew_bytes, vl);
+            self.vec
+                .fill_masked_off_ones_at(vd * 16 + f * fstride, eew_bytes, vm);
         }
         self.vec.vstart = 0;
         Ok(())
     }
 
     /// Indexed load: element `i` of the index vector (EEW-wide
-    /// elements in `vs2`) is the byte offset of segment `i`.
+    /// elements in `vs2`) is the byte offset of segment `i`;
+    /// data elements are SEW-wide (RVV: encoded EEW is the
+    /// index width, data width comes from vtype SEW).
     #[allow(clippy::too_many_arguments)]
     fn vload_indexed(
         &mut self,
-        eew_bytes: u64,
+        data_bytes: u64,
+        index_bytes: u64,
         fields: usize,
+        fstride: usize,
         vm: bool,
         vd: usize,
         base: u64,
@@ -4688,12 +4760,14 @@ impl<B: MemoryBus> Cpu<B> {
             if !self.v_active(vm, i) {
                 continue;
             }
-            let idx = self.vec.elem(vs2, eew_bytes, i) as i64;
+            let idx = self.vec.elem(vs2, index_bytes, i) as i64;
             let seg = (base as i64).wrapping_add(idx) as u64;
             for f in 0..fields {
-                let addr = seg.wrapping_add((f as u64) * eew_bytes);
-                match self.v_mem_read(addr, eew_bytes) {
-                    Ok(v) => self.vec.set_elem(vd + f, eew_bytes, i, v),
+                let addr = seg.wrapping_add((f as u64) * data_bytes);
+                match self.v_mem_read(addr, data_bytes) {
+                    Ok(v) => self
+                        .vec
+                        .set_elem_at(vd * 16 + f * fstride, data_bytes, i, v),
                     Err(trap) => {
                         self.vec.vstart = i;
                         return Err(trap);
@@ -4702,8 +4776,10 @@ impl<B: MemoryBus> Cpu<B> {
             }
         }
         for f in 0..fields {
-            self.vec.fill_tail_ones(vd + f, eew_bytes, vl);
-            self.vec.fill_masked_off_ones(vd + f, eew_bytes, vm);
+            self.vec
+                .fill_tail_ones_at(vd * 16 + f * fstride, data_bytes, vl);
+            self.vec
+                .fill_masked_off_ones_at(vd * 16 + f * fstride, data_bytes, vm);
         }
         self.vec.vstart = 0;
         Ok(())
@@ -4723,21 +4799,23 @@ impl<B: MemoryBus> Cpu<B> {
         raw: u32,
     ) -> Result<(), Trap> {
         let sew = self.v_sew(raw)?;
-        let _ = sew;
         let eew_bytes = (eew / 8) as u64;
         let fields = (nf + 1) as usize;
         let vl = self.vec.vl;
         let vstart = self.vec.vstart;
-        if fields > 1 && (!vd.is_multiple_of(fields) || vd + fields > 32) {
-            return Err(self.illegal(raw));
-        }
-        if vd + fields > 32 {
-            return Err(self.illegal(raw));
-        }
+        let data_eew_bits = if mop == 1 || mop == 3 {
+            sew
+        } else {
+            eew as u64
+        };
+        let fstride = match self.segment_field_stride(vd, fields, data_eew_bits) {
+            Some(v) => v,
+            None => return Err(self.illegal(raw)),
+        };
         let base = self.reg(rs1);
         match mop {
             0 => match vs2 {
-                0 => self.vstore_unit(eew_bytes, fields, vm, vd, base, vstart, vl),
+                0 => self.vstore_unit(eew_bytes, fields, fstride, vm, vd, base, vstart, vl),
                 8 => self.vstore_whole(fields, vd, base),
                 11 => {
                     if eew != 8 || vd != 0 {
@@ -4749,9 +4827,20 @@ impl<B: MemoryBus> Cpu<B> {
             },
             2 => {
                 let stride = self.reg(vs2) as i64;
-                self.vstore_strided(eew_bytes, fields, vm, vd, base, stride, vstart, vl)
+                self.vstore_strided(eew_bytes, fields, fstride, vm, vd, base, stride, vstart, vl)
             }
-            1 | 3 => self.vstore_indexed(eew_bytes, fields, vm, vd, base, vs2, vstart, vl),
+            1 | 3 => self.vstore_indexed(
+                sew / 8,
+                eew_bytes,
+                fields,
+                fstride,
+                vm,
+                vd,
+                base,
+                vs2,
+                vstart,
+                vl,
+            ),
             _ => Err(self.illegal(raw)),
         }
     }
@@ -4761,6 +4850,7 @@ impl<B: MemoryBus> Cpu<B> {
         &mut self,
         eew_bytes: u64,
         fields: usize,
+        fstride: usize,
         vm: bool,
         vd: usize,
         base: u64,
@@ -4774,7 +4864,7 @@ impl<B: MemoryBus> Cpu<B> {
             for f in 0..fields {
                 let addr =
                     base.wrapping_add(((i as usize * fields + f) as u64).wrapping_mul(eew_bytes));
-                let v = self.vec.elem(vd + f, eew_bytes, i);
+                let v = self.vec.elem_at(vd * 16 + f * fstride, eew_bytes, i);
                 if let Err(trap) = self.v_mem_write(addr, eew_bytes, v) {
                     self.vec.vstart = i;
                     return Err(trap);
@@ -4818,6 +4908,7 @@ impl<B: MemoryBus> Cpu<B> {
         &mut self,
         eew_bytes: u64,
         fields: usize,
+        fstride: usize,
         vm: bool,
         vd: usize,
         base: u64,
@@ -4832,7 +4923,7 @@ impl<B: MemoryBus> Cpu<B> {
             let seg = (base as i64).wrapping_add((i as i64).wrapping_mul(stride)) as u64;
             for f in 0..fields {
                 let addr = seg.wrapping_add((f as u64) * eew_bytes);
-                let v = self.vec.elem(vd + f, eew_bytes, i);
+                let v = self.vec.elem_at(vd * 16 + f * fstride, eew_bytes, i);
                 if let Err(trap) = self.v_mem_write(addr, eew_bytes, v) {
                     self.vec.vstart = i;
                     return Err(trap);
@@ -4846,8 +4937,10 @@ impl<B: MemoryBus> Cpu<B> {
     #[allow(clippy::too_many_arguments)]
     fn vstore_indexed(
         &mut self,
-        eew_bytes: u64,
+        data_bytes: u64,
+        index_bytes: u64,
         fields: usize,
+        fstride: usize,
         vm: bool,
         vd: usize,
         base: u64,
@@ -4859,12 +4952,12 @@ impl<B: MemoryBus> Cpu<B> {
             if !self.v_active(vm, i) {
                 continue;
             }
-            let idx = self.vec.elem(vs2, eew_bytes, i) as i64;
+            let idx = self.vec.elem(vs2, index_bytes, i) as i64;
             let seg = (base as i64).wrapping_add(idx) as u64;
             for f in 0..fields {
-                let addr = seg.wrapping_add((f as u64) * eew_bytes);
-                let v = self.vec.elem(vd + f, eew_bytes, i);
-                if let Err(trap) = self.v_mem_write(addr, eew_bytes, v) {
+                let addr = seg.wrapping_add((f as u64) * data_bytes);
+                let v = self.vec.elem_at(vd * 16 + f * fstride, data_bytes, i);
+                if let Err(trap) = self.v_mem_write(addr, data_bytes, v) {
                     self.vec.vstart = i;
                     return Err(trap);
                 }
@@ -11421,6 +11514,88 @@ mod tests {
         assert_eq!(cpu.vec.elem(4, 4, 1), 1004);
         assert_eq!(cpu.vec.elem(4, 4, 2), 1002);
         assert_eq!(cpu.vec.elem(4, 4, 3), 1000);
+    }
+
+    #[test]
+    fn vector_indexed_sew_differs_from_index_eew() {
+        // vluxei32/vsuxei32 with SEW=8: encoded EEW (32) is the
+        // index width; data elements are SEW-wide bytes. Using
+        // EEW for the data width reads/writes 4-byte elements.
+        let code = [
+            enc_u(2, 10, 0x37),                  // lui x10, 2 (0x2000)
+            enc_u(3, 11, 0x37),                  // lui x11, 3 (0x3000)
+            enc_vsetvli(5, 12, 2),               // e8/m4, avl x12=16
+            enc_vload(6, 0, 1, true, 0, 10, 4),  // vluxei32.v v0, (x10), v4
+            enc_vstore(6, 0, 1, true, 0, 11, 4), // vsuxei32.v v0, (x11), v4
+        ];
+        let mut cpu = cpu_vec(&code);
+        cpu.set_reg(12, 16);
+        for i in 0..16u64 {
+            cpu.vec.set_elem(4, 4, i, i * 8); // byte offsets
+            assert!(cpu.bus.write_u8(0x2000 + i * 8, 0x40 + i as u8).is_ok());
+            assert!(cpu.bus.write_u8(0x3000 + i * 8, 0xa5).is_ok());
+        }
+        assert_eq!(cpu.run(5), RunOutcome::Completed);
+        for i in 0..16u64 {
+            assert_eq!(cpu.vec.elem(0, 1, i), 0x40 + i);
+            assert_eq!(cpu.bus.read_u8(0x3000 + i * 8).unwrap(), 0x40 + i as u8);
+            // Neighbour byte must not be written by a wider store.
+            assert_eq!(cpu.bus.read_u8(0x3000 + i * 8 + 1).unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn vector_vset_avl_zero_and_keep_vl() {
+        // RVV 6.2 AVL semantics: x[rs1]=0 with rs1 != x0 gives
+        // vl=0 (a vector memcpy entered with n=0 must copy
+        // nothing); rs1=x0, rd!=x0 gives VLMAX; rs1=x0, rd=x0
+        // keeps vl. Collapsing AVL=0 to VLMAX corrupted memory
+        // in exactly the kernel memcpy shape.
+        let code = [
+            enc_vsetvli(5, 12, 3), // vsetvli x5, x12, e8/m8; x12=0
+            enc_vsetivli(6, 0, 0), // vsetivli x6, 0, e8/m1
+            enc_vsetvli(5, 13, 3), // vsetvli x5, x13, e8/m8; x13=5
+            enc_vsetvli(0, 0, 3),  // vsetvli x0, x0, e8/m8 (keep vl)
+            enc_vsetvli(7, 0, 3),  // vsetvli x7, x0, e8/m8 (VLMAX)
+        ];
+        let mut cpu = cpu_vec(&code);
+        cpu.set_reg(12, 0);
+        cpu.set_reg(13, 5);
+        assert_eq!(cpu.run(1), RunOutcome::Completed);
+        assert_eq!(cpu.reg(5), 0);
+        assert_eq!(cpu.vec.vl, 0);
+        assert_eq!(cpu.run(1), RunOutcome::Completed);
+        assert_eq!(cpu.reg(6), 0);
+        assert_eq!(cpu.vec.vl, 0);
+        assert_eq!(cpu.run(1), RunOutcome::Completed);
+        assert_eq!(cpu.reg(5), 5);
+        assert_eq!(cpu.run(1), RunOutcome::Completed);
+        assert_eq!(cpu.vec.vl, 5, "keep-vl reconfiguration");
+        assert_eq!(cpu.run(1), RunOutcome::Completed);
+        assert_eq!(cpu.reg(7), 128);
+        assert_eq!(cpu.vec.vl, 128);
+    }
+
+    #[test]
+    fn vector_segment_lmul2_field_stride() {
+        // vlseg2e8 at LMUL=2: fields are EMUL=2 registers
+        // apart (v8/v9 = field 0, v10/v11 = field 1), not
+        // vd+f. Writing field 1 at v9 clobbered field 0.
+        let code = [
+            enc_u(2, 10, 0x37),                 // lui x10, 2
+            enc_vsetvli(5, 12, 1),              // e8/m2, avl x12=32
+            enc_vload(0, 1, 0, true, 8, 10, 0), // vlseg2e8.v v8, (x10)
+        ];
+        let mut cpu = cpu_vec(&code);
+        cpu.set_reg(12, 32);
+        for i in 0..64u64 {
+            assert!(cpu.bus.write_u8(0x2000 + i, i as u8).is_ok());
+        }
+        assert_eq!(cpu.run(3), RunOutcome::Completed);
+        for i in 0..32u64 {
+            assert_eq!(cpu.vec.elem(8, 1, i), (2 * i), "field0[{i}]");
+            assert_eq!(cpu.vec.elem(10, 1, i), (2 * i + 1), "field1[{i}]");
+        }
     }
 
     #[test]

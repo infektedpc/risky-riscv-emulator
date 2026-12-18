@@ -124,6 +124,13 @@ options:
                          echoed back). A snapshot restore
                          overrides it with the snapshot's
                          backend.
+  --dtb-isa-profile PROFILE
+                         system mode: ISA advertised in the DTB:
+                         full (default, everything implemented),
+                         no-vb (hide V and B), or qemu-virt
+                         (approximate QEMU virt's default CPU).
+                         Only changes what the guest is told, for
+                         boot debugging; implementation unchanged.
   --sound-backend BACKEND
                          virtio-snd backend in --system /
                          --kernel runs: sink (default — guest
@@ -209,6 +216,7 @@ struct Args {
     disk: Option<String>,
     net_mac: Option<[u8; 6]>,
     net_backend: Option<rv_devices::NetBackend>,
+    dtb_isa_profile: Option<rv_devices::dtb::IsaProfile>,
     sound_backend: Option<rv_devices::SoundBackend>,
     bootargs: Option<String>,
     gdb_port: Option<u16>,
@@ -260,6 +268,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         disk: None,
         net_mac: None,
         net_backend: None,
+        dtb_isa_profile: None,
         sound_backend: None,
         bootargs: None,
         gdb_port: None,
@@ -338,6 +347,13 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                         rv_devices::NetBackend::parse(b)
                             .ok_or(format!("--net-backend: '{b}' is not gateway or loopback"))?,
                     );
+                }
+                "--dtb-isa-profile" => {
+                    i += 1;
+                    let p = argv.get(i).ok_or("--dtb-isa-profile needs a profile")?;
+                    args.dtb_isa_profile = Some(rv_devices::dtb::IsaProfile::parse(p).ok_or(
+                        format!("--dtb-isa-profile: '{p}' is not full, no-vb or qemu-virt"),
+                    )?);
                 }
                 "--sound-backend" => {
                     i += 1;
@@ -1112,6 +1128,9 @@ fn run_system(args: &Args, bytes: &[u8]) -> ExitCode {
     }
     if let Some(backend) = args.net_backend {
         emu.set_net_backend(backend);
+    }
+    if let Some(profile) = args.dtb_isa_profile {
+        emu.set_isa_profile(profile);
     }
     // virtio-snd (slot 5) is always present; this only changes
     // its backend, before the guest runs.

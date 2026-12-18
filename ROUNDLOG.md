@@ -4867,3 +4867,49 @@ its host before the Engine dropdown offers it there.
 Baselines unchanged (docs/CI only): rv-core 297/0,
 rv-devices lib 178/2 (known hello.elf), gui 175/0,
 fmt clean. riscv-tests not re-run (no core code touched).
+
+## Linux boot fix: vsetvli AVL=0 prime suspect (2026-12-17)
+
+Competitor roadmap stage 1. The Linux 7.4.0-rc6 early-boot
+panic (poisoned slab pointer 0x89abcdef89abcdef in
+kmem_cache_alloc via shmem_init; same image boots in QEMU)
+was investigated in a scratch tree; fixes ported here.
+
+Prime suspect: `vsetvli`/`vsetivli` AVL cases. AVL=0 must
+set vl=0; risky set vl=VLMAX, so a kernel vector memcpy
+with n=0 copied a full vector past the buffer — memory
+corruption of exactly the slab-poison shape seen. Keep-vl
+case (rs1=x0, rd=x0) and the VLMAX idiom (rs1=x0, rd!=x0)
+now handled per spec. Regression test
+`vector_vset_avl_zero_and_keep_vl`.
+
+Also fixed, found in the same audit:
+- Segment load/store field stride now accounts for EMUL
+  (`vector_segment_lmul2_field_stride`).
+- Indexed load/store EEW taken from the index element
+  width, not SEW (`vector_indexed_sew_differs_from_index_eew`).
+- SBI DBCN console read/write argument order per spec
+  (a0=num_bytes, a1=addr_lo, a2=addr_hi; was a0=addr,
+  a1=len) and return values (a0=error, a1=bytes). The
+  embedded GUI demo hello used the old wrong order and
+  was rebuilt from new source in
+  `crates/rv64-emu-gui/assets/hello.S` (+ hello.ld);
+  three lines and exit 0 unchanged.
+- `--dtb-isa-profile` CLI flag + DTB ISA profiles, so a
+  boot can hide V/B from the guest as a discriminator
+  (QEMU virt advertises neither) without a rebuild.
+
+README honesty: header no longer claims "Boots Linux
+7.4.0-rc6" — early init reached, panic fix landed, on-box
+boot proof owed. SBI section now lists SRST and SUSP as
+implemented (they were; the README undersold it).
+
+Proof still owed on Joel's box: pull, boot the Linux
+image; success is past shmem_init to a login prompt. If
+it still panics, discriminator order: (1) interpreter-only
+boot + earlycon log, (2) `--dtb-isa-profile` hiding V/B,
+(3) JIT+diff boot, (4) GDB reads at the known fault
+addresses.
+
+Baselines: rv-core 300/0, rv-devices lib 179/2 (known
+hello.elf false positives), gui 175/0, fmt clean.

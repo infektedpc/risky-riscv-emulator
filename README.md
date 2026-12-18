@@ -2,7 +2,10 @@
 
 A RISC-V 64 emulator entirely in Rust, for Linux. RV64GC + M/S/U
 privilege modes + Sv39 + SBI + virtio (block / GPU / input / net /
-rng / sound), UART, CLINT, PLIC. Boots Linux 7.4.0-rc6 and RustOS.
+rng / sound), UART, CLINT, PLIC. Boots RustOS; Linux 7.4.0-rc6
+reaches early init — an early-boot panic (suspected vector
+`vsetvli` AVL=0 bug, fix landed) is awaiting on-box boot proof
+before a full Linux boot is claimed.
 CLI + libcosmic GUI (Wayland only).
 
 One repo, one workspace — this replaces the old four-repo split
@@ -401,8 +404,8 @@ these labels than they say.
   construction; no caches, no speculation).
 - **SBI:** BASE `get_spec_version` reports 2.0, but only a
   subset of SBI 2.0 is implemented: BASE, TIME, DBCN, HSM,
-  IPI, RFNC, plus legacy putchar/getchar. Not implemented:
-  SRST, SUSP, PMU, NACL, STA, CPPC, and none of SBI 3.0
+  IPI, RFNC, SRST, SUSP, plus legacy putchar/getchar. Not
+  implemented: PMU, NACL, STA, CPPC, and none of SBI 3.0
   (MPXY, SSE, DBTR, FWFT). This is not SBI 2.0 compliance
   and not SBI 3.0.
 - **Profiles:** RVA22 is complete except Zkt (a hardware

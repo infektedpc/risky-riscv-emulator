@@ -121,9 +121,11 @@ pub fn handle_sbi(cpu: &mut SystemCpu) -> bool {
         SBI_DBCN => {
             match a6 {
                 0 => {
-                    // Console write: a0 = addr, a1 = len.
-                    let addr = cpu.reg(10);
-                    let len = cpu.reg(11) as usize;
+                    // Console write (SBI DBCN): a0 = num_bytes,
+                    // a1 = addr_lo, a2 = addr_hi. Returns
+                    // a0 = error, a1 = bytes written.
+                    let len = cpu.reg(10) as usize;
+                    let addr = cpu.reg(11) | (cpu.reg(12) << 32);
                     let mut out = Vec::new();
                     for i in 0..len {
                         match cpu.bus.read_u8(addr.wrapping_add(i as u64)) {
@@ -135,17 +137,18 @@ pub fn handle_sbi(cpu: &mut SystemCpu) -> bool {
                     for b in out {
                         cpu.bus.inner().uart_push_output(b);
                     }
-                    cpu.set_reg(10, n);
-                    cpu.set_reg(11, 0);
+                    cpu.set_reg(10, 0);
+                    cpu.set_reg(11, n);
                     true
                 }
                 1 => {
-                    // Console read: a0 = addr, a1 = len. Fill from
+                    // Console read: a0 = num_bytes, a1 = addr_lo,
+                    // a2 = addr_hi. Fill from
                     // input. Pop the bytes first (dropping the bus
                     // borrow), then write them — the bus borrow
                     // cannot be held across the guest-memory write.
-                    let addr = cpu.reg(10);
-                    let len = cpu.reg(11) as usize;
+                    let len = cpu.reg(10) as usize;
+                    let addr = cpu.reg(11) | (cpu.reg(12) << 32);
                     // Pop the bytes first (no bus guard is held
                     // across the guest-memory write below).
                     let input: Vec<u8> = (0..len)
@@ -159,8 +162,8 @@ pub fn handle_sbi(cpu: &mut SystemCpu) -> bool {
                             break;
                         }
                     }
-                    cpu.set_reg(10, n as u64);
-                    cpu.set_reg(11, 0);
+                    cpu.set_reg(10, 0);
+                    cpu.set_reg(11, n as u64);
                     true
                 }
                 2 => {
@@ -203,21 +206,19 @@ pub fn handle_sbi(cpu: &mut SystemCpu) -> bool {
             }
         }
         SBI_BASE => {
-            match a6 {
-                0 => {
-                    // get spec version: 2.0
-                    cpu.set_reg(10, 2);
-                    cpu.set_reg(11, 0);
-                    true
-                }
-                1 => {
-                    // get impl id: 0 = generic
-                    cpu.set_reg(10, 0);
-                    cpu.set_reg(11, 0);
-                    true
-                }
-                2 => {
-                    // probe extension: a0 = ext id
+            // SBI BASE: value-returning calls report a0 = error
+            // (0), a1 = value. Fids: 0 get_spec_version,
+            // 1 get_impl_id, 2 get_impl_version,
+            // 3 probe_extension, 4/5/6 get_mvendorid/marchid/
+            // mimpid. (Previously probe sat at fid 2 with the
+            // value in a0, so a spec-conforming guest probed
+            // every extension absent and read spec version 0.0.)
+            let value = match a6 {
+                // Spec version 2.0: major in bits 30:24.
+                0 => Some(2u64 << 24),
+                // Impl id 0 = generic; impl version 0.
+                1 | 2 => Some(0),
+                3 => {
                     let ext = cpu.reg(10);
                     let present = matches!(
                         ext,
@@ -230,23 +231,23 @@ pub fn handle_sbi(cpu: &mut SystemCpu) -> bool {
                             | SBI_SRST
                             | SBI_SUSP
                     );
-                    cpu.set_reg(10, present as u64);
-                    cpu.set_reg(11, 0);
-                    true
+                    Some(present as u64)
                 }
-                3..=5 => {
-                    // get_mvendorid / get_marchid / get_mimpid:
-                    // generic implementation, unknown (0).
+                // mvendorid / marchid / mimpid: unknown (0).
+                4..=6 => Some(0),
+                _ => None,
+            };
+            match value {
+                Some(v) => {
                     cpu.set_reg(10, 0);
-                    cpu.set_reg(11, 0);
-                    true
+                    cpu.set_reg(11, v);
                 }
-                _ => {
+                None => {
                     cpu.set_reg(10, SBI_ERR_NOT_SUPPORTED as u64);
                     cpu.set_reg(11, 0);
-                    true
                 }
             }
+            true
         }
         SBI_HSM => {
             // Hart State Management. hart_start queues a start
@@ -266,7 +267,7 @@ pub fn handle_sbi(cpu: &mut SystemCpu) -> bool {
                     let opaque = cpu.reg(12);
                     let bus = cpu.bus.inner();
                     let result = if target >= bus.hart_count() {
-                        SBI_ERR_NOT_SUPPORTED as u64
+                        SBI_ERR_INVALID_PARAM as u64
                     } else if bus.hart_state(target) != HartState::Stopped {
                         // Started or Suspended: neither can be
                         // hart_start-ed (a suspended hart wakes
@@ -297,17 +298,19 @@ pub fn handle_sbi(cpu: &mut SystemCpu) -> bool {
                     // are applied by the runner between steps).
                     let target = cpu.reg(10) as usize;
                     let bus = cpu.bus.inner();
-                    let result = if target >= bus.hart_count() {
-                        SBI_ERR_NOT_SUPPORTED as u64
+                    // a0 = error, a1 = status (spec convention).
+                    if target >= bus.hart_count() {
+                        cpu.set_reg(10, SBI_ERR_INVALID_PARAM as u64);
+                        cpu.set_reg(11, 0);
                     } else {
-                        match bus.hart_state(target) {
+                        let status = match bus.hart_state(target) {
                             HartState::Started => 0,
                             HartState::Stopped => 1,
                             HartState::Suspended => 4,
-                        }
-                    };
-                    cpu.set_reg(10, result);
-                    cpu.set_reg(11, 0);
+                        };
+                        cpu.set_reg(10, 0);
+                        cpu.set_reg(11, status);
+                    }
                     true
                 }
                 3 => {
@@ -543,12 +546,14 @@ mod tests {
         let mut cpu = test_cpu();
         let msg = b"dbcn: hello\r\n";
         assert!(cpu.bus.inner().write_ram(RAM_BASE + 0x1000, msg));
-        sbi_call(&mut cpu, SBI_DBCN, 0, RAM_BASE + 0x1000, msg.len() as u64);
+        // DBCN spec order: a0 = num_bytes, a1 = addr_lo.
+        cpu.set_reg(12, 0); // a2 = addr_hi
+        sbi_call(&mut cpu, SBI_DBCN, 0, msg.len() as u64, RAM_BASE + 0x1000);
         assert!(handle_sbi(&mut cpu));
         assert_eq!(cpu.bus.inner().uart_output(), msg);
-        assert_eq!(cpu.reg(10), msg.len() as u64); // bytes written
-        assert_eq!(cpu.reg(11), 0);
-        // Write byte.
+        assert_eq!(cpu.reg(10), 0); // error
+        assert_eq!(cpu.reg(11), msg.len() as u64); // bytes written
+                                                   // Write byte.
         sbi_call(&mut cpu, SBI_DBCN, 2, b'!' as u64, 0);
         assert!(handle_sbi(&mut cpu));
         assert_eq!(cpu.bus.inner().uart_output()[msg.len()], b'!');
@@ -559,9 +564,11 @@ mod tests {
     fn dbcn_read_fills_guest_memory_from_input() {
         let mut cpu = test_cpu();
         cpu.bus.inner().uart_push_input_str("ab");
-        sbi_call(&mut cpu, SBI_DBCN, 1, RAM_BASE + 0x2000, 4);
+        cpu.set_reg(12, 0); // a2 = addr_hi
+        sbi_call(&mut cpu, SBI_DBCN, 1, 4, RAM_BASE + 0x2000);
         assert!(handle_sbi(&mut cpu));
-        assert_eq!(cpu.reg(10), 2); // only 2 bytes waited
+        assert_eq!(cpu.reg(10), 0);
+        assert_eq!(cpu.reg(11), 2); // only 2 bytes waited
         assert_eq!(
             cpu.bus.inner().ram_snapshot(RAM_BASE + 0x2000, 1).unwrap()[0],
             b'a'
@@ -600,21 +607,29 @@ mod tests {
     #[test]
     fn base_version_impl_and_probe() {
         let mut cpu = test_cpu();
+        // Spec convention: a0 = error, a1 = value; probe is
+        // fid 3, get_impl_version fid 2, mvendorid fid 4.
         sbi_call(&mut cpu, SBI_BASE, 0, 0, 0);
         assert!(handle_sbi(&mut cpu));
-        assert_eq!(cpu.reg(10), 2); // spec version 2.0
+        assert_eq!(cpu.reg(10), 0);
+        assert_eq!(cpu.reg(11), 2 << 24); // spec version 2.0
         sbi_call(&mut cpu, SBI_BASE, 1, 0, 0);
         assert!(handle_sbi(&mut cpu));
-        assert_eq!(cpu.reg(10), 0); // impl id: generic
-        sbi_call(&mut cpu, SBI_BASE, 2, SBI_DBCN, 0);
-        assert!(handle_sbi(&mut cpu));
-        assert_eq!(cpu.reg(10), 1);
-        sbi_call(&mut cpu, SBI_BASE, 2, 0xdead, 0);
+        assert_eq!(cpu.reg(11), 0); // impl id: generic
+        sbi_call(&mut cpu, SBI_BASE, 2, 0, 0); // get_impl_version
         assert!(handle_sbi(&mut cpu));
         assert_eq!(cpu.reg(10), 0);
-        sbi_call(&mut cpu, SBI_BASE, 3, 0, 0); // get_mvendorid
+        sbi_call(&mut cpu, SBI_BASE, 3, SBI_DBCN, 0); // probe
         assert!(handle_sbi(&mut cpu));
         assert_eq!(cpu.reg(10), 0);
+        assert_eq!(cpu.reg(11), 1);
+        sbi_call(&mut cpu, SBI_BASE, 3, 0xdead, 0);
+        assert!(handle_sbi(&mut cpu));
+        assert_eq!(cpu.reg(11), 0);
+        sbi_call(&mut cpu, SBI_BASE, 4, 0, 0); // get_mvendorid
+        assert!(handle_sbi(&mut cpu));
+        assert_eq!(cpu.reg(10), 0);
+        assert_eq!(cpu.reg(11), 0);
         sbi_call(&mut cpu, SBI_BASE, 9, 0, 0); // unknown fid
         assert!(handle_sbi(&mut cpu));
         assert_eq!(cpu.reg(10), SBI_ERR_NOT_SUPPORTED as u64);
@@ -626,17 +641,18 @@ mod tests {
         sbi_call(&mut cpu, SBI_HSM, 2, 0, 0); // hart_get_status hart 0
         assert!(handle_sbi(&mut cpu));
         assert_eq!(cpu.reg(10), 0);
+        assert_eq!(cpu.reg(11), 0); // started, in a1
         sbi_call(&mut cpu, SBI_HSM, 2, 1, 0); // hart 1: no such hart
         assert!(handle_sbi(&mut cpu));
-        assert_eq!(cpu.reg(10), SBI_ERR_NOT_SUPPORTED as u64);
+        assert_eq!(cpu.reg(10), SBI_ERR_INVALID_PARAM as u64);
         // hart_start on the already-running hart 0: -5.
         sbi_call(&mut cpu, SBI_HSM, 0, 0, 0);
         assert!(handle_sbi(&mut cpu));
         assert_eq!(cpu.reg(10), SBI_ERR_ALREADY_STARTED as u64);
-        // hart_start on a non-existent hart: -2.
+        // hart_start on a non-existent hart: INVALID_PARAM.
         sbi_call(&mut cpu, SBI_HSM, 0, 1, 0);
         assert!(handle_sbi(&mut cpu));
-        assert_eq!(cpu.reg(10), SBI_ERR_NOT_SUPPORTED as u64);
+        assert_eq!(cpu.reg(10), SBI_ERR_INVALID_PARAM as u64);
         sbi_call(&mut cpu, SBI_IPI, 0, 0, 0);
         assert!(handle_sbi(&mut cpu));
         assert_eq!(cpu.reg(10), 0);
@@ -655,7 +671,8 @@ mod tests {
         // Hart 1 is stopped at boot.
         sbi_call(&mut cpu, SBI_HSM, 2, 1, 0);
         assert!(handle_sbi(&mut cpu));
-        assert_eq!(cpu.reg(10), 1); // stopped
+        assert_eq!(cpu.reg(10), 0);
+        assert_eq!(cpu.reg(11), 1); // stopped, in a1
                                     // Start it at 0x80200000 with opaque = DTB address.
         cpu.set_reg(12, 0x8700_0000); // a2 = opaque
         sbi_call(&mut cpu, SBI_HSM, 0, 1, 0x8020_0000);
@@ -674,6 +691,7 @@ mod tests {
         sbi_call(&mut cpu, SBI_HSM, 2, 1, 0);
         assert!(handle_sbi(&mut cpu));
         assert_eq!(cpu.reg(10), 0);
+        assert_eq!(cpu.reg(11), 0);
         // hart_suspend non-retentive with a resume address
         // outside RAM: INVALID_ADDRESS (suspend itself is
         // supported since GUI stage 7).
@@ -796,8 +814,9 @@ mod tests {
         assert_eq!(cpu.bus.inner().hart_state(0), HartState::Suspended);
         sbi_call(&mut cpu, SBI_HSM, 2, 0, 0);
         assert!(handle_sbi(&mut cpu));
-        assert_eq!(cpu.reg(10), 4);
-        // A suspended hart cannot be hart_start-ed.
+        assert_eq!(cpu.reg(10), 0);
+        assert_eq!(cpu.reg(11), 4); // suspended, in a1
+                                    // A suspended hart cannot be hart_start-ed.
         sbi_call(&mut cpu, SBI_HSM, 0, 0, RAM_BASE);
         assert!(handle_sbi(&mut cpu));
         assert_eq!(cpu.reg(10), SBI_ERR_ALREADY_STARTED as u64);
@@ -830,9 +849,10 @@ mod tests {
     fn probe_reports_srst_and_susp() {
         let mut cpu = test_cpu();
         for ext in [SBI_SRST, SBI_SUSP] {
-            sbi_call(&mut cpu, SBI_BASE, 2, ext, 0);
+            sbi_call(&mut cpu, SBI_BASE, 3, ext, 0); // probe fid
             assert!(handle_sbi(&mut cpu));
-            assert_eq!(cpu.reg(10), 1, "extension {ext:#x} probed present");
+            assert_eq!(cpu.reg(10), 0);
+            assert_eq!(cpu.reg(11), 1, "extension {ext:#x} probed present");
         }
     }
 
