@@ -4913,3 +4913,31 @@ addresses.
 
 Baselines: rv-core 300/0, rv-devices lib 179/2 (known
 hello.elf false positives), gui 175/0, fmt clean.
+
+## Display black under rustos — virtio-gpu attach-backing (2026-12-21)
+
+Erin: rustos runs fine in risky, Display draws nothing.
+Cause: `RESOURCE_ATTACH_BACKING` read its entries array
+from the second descriptor in the chain. Linux's
+virtio-gpu driver sends header + resource_id + nr_entries
++ entries inline in ONE readable descriptor (entries at
+offset 32); the second descriptor is the writable
+response. Risky recorded zero/garbage backing, so
+transfer/flush refreshed the scanout from nothing —
+presented, but black. The old tests masked it by
+constructing entries in a second readable descriptor,
+a shape Linux never sends.
+
+Fix: parse the readable side of the chain as one byte
+stream (inline, following-descriptor, and split-across-
+descriptors entries all work; the writable response is
+never read as data). Truncated entries now return
+ERR_UNSPEC and leave existing backing untouched.
+Regression test
+`gpu_attach_backing_linux_single_descriptor_shows_frame`
+(two inline entries, Linux chain shape) failed before
+(backing `[(4352, 0), (0, 0)]`), passes after.
+
+Baselines: rv-devices lib 180/2 (known hello.elf false
+positives), fmt clean. On-box proof owed: pull, rebuild,
+boot rustos in the GUI — Display should show the desktop.

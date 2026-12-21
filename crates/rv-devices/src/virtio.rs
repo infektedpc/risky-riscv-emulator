@@ -2762,28 +2762,68 @@ fn handle_gpu_cmd(
             gpu_resp(ram, resp, req, VIRTIO_GPU_RESP_ERR_UNSPEC)
         }
         VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING => {
-            let b = read_cmd_bytes(24, 8);
+            // Layout: 24-byte header, resource_id, nr_entries,
+            // then nr entries of (addr u64, length u32,
+            // padding u32). Linux's virtio-gpu driver sends all
+            // of it in ONE readable descriptor with the entries
+            // inline at offset 32; the next descriptor is the
+            // writable response. The old code read entries from
+            // that second descriptor, recording zero/garbage
+            // backing — rustos ran and presented, scanout black
+            // (Erin, 2026-12-21). Parse the readable side of the
+            // chain as one byte stream instead: inline entries,
+            // entries in a following readable descriptor, and
+            // entries split across descriptors all work, and
+            // the writable response is never mistaken for data.
+            let readable_stream = |skip: usize, take: usize| -> Vec<u8> {
+                // Cap the preallocation: nr_entries is guest-
+                // controlled and must not size a host allocation.
+                let mut out = Vec::with_capacity(take.min(64 * 1024));
+                let mut skipped = 0usize;
+                for (addr, len, writable) in chain {
+                    if *writable || out.len() >= take {
+                        continue;
+                    }
+                    let len = *len as usize;
+                    if skipped + len <= skip {
+                        skipped += len;
+                        continue;
+                    }
+                    let start = skip.saturating_sub(skipped);
+                    let n = (len - start).min(take - out.len());
+                    match ram.read_slice(addr + start as u64, n) {
+                        Some(bytes) => out.extend_from_slice(&bytes),
+                        None => break,
+                    }
+                    skipped += len;
+                }
+                out
+            };
+            let b = readable_stream(24, 8);
             if b.len() == 8 {
                 let rid = u32::from_le_bytes(b[0..4].try_into().unwrap());
-                let nr = u32::from_le_bytes(b[4..8].try_into().unwrap());
-                // Entries follow in the second readable descriptor:
-                // (addr u64, length u32, padding u32) * nr.
-                let mut entries = Vec::new();
-                if let Some((addr, _, _)) = chain.get(1).copied() {
-                    for i in 0..nr {
-                        let off = addr + (i as u64) * 16;
-                        if let Some(e) = ram.read_slice(off, 16) {
-                            let a = u64::from_le_bytes(e[0..8].try_into().unwrap());
-                            let l = u32::from_le_bytes(e[8..12].try_into().unwrap());
-                            entries.push((a, l));
+                let nr = u32::from_le_bytes(b[4..8].try_into().unwrap()) as usize;
+                if let Some(need) = nr.checked_mul(16) {
+                    let raw = readable_stream(32, need);
+                    if raw.len() == need {
+                        let entries = raw
+                            .chunks_exact(16)
+                            .map(|e| {
+                                (
+                                    u64::from_le_bytes(e[0..8].try_into().unwrap()),
+                                    u32::from_le_bytes(e[8..12].try_into().unwrap()),
+                                )
+                            })
+                            .collect();
+                        if let Some(res) = gpu.resources.get_mut(&rid) {
+                            res.backing = entries;
                         }
+                        return gpu_resp(ram, resp, req, VIRTIO_GPU_RESP_OK_NODATA);
                     }
                 }
-                if let Some(res) = gpu.resources.get_mut(&rid) {
-                    res.backing = entries;
-                }
-                return gpu_resp(ram, resp, req, VIRTIO_GPU_RESP_OK_NODATA);
             }
+            // Truncated entries: error, and leave any existing
+            // backing untouched rather than recording garbage.
             gpu_resp(ram, resp, req, VIRTIO_GPU_RESP_ERR_UNSPEC)
         }
         VIRTIO_GPU_CMD_RESOURCE_DETACH_BACKING => {
@@ -3808,6 +3848,51 @@ mod tests {
             &h.mmio.gpu.as_ref().unwrap().scanout_pixels[..8],
             &[200, 201, 202, 0, 203, 204, 205, 0],
             "flush-only redraw must reach the scanout"
+        );
+    }
+
+    #[test]
+    fn gpu_attach_backing_linux_single_descriptor_shows_frame() {
+        // Linux's virtio-gpu driver sends RESOURCE_ATTACH_BACKING
+        // as ONE readable descriptor: 24-byte header, resource_id,
+        // nr_entries, then the entries array inline at offset 32.
+        // The next descriptor is the writable response. Reading
+        // entries from that second descriptor (the old code)
+        // recorded zero/garbage backing, so rustos ran and
+        // presented but the scanout stayed black (Erin,
+        // 2026-12-21). Two entries, like a real multi-page
+        // framebuffer.
+        let mut h = QueueHarness::new(VirtioDeviceKind::Gpu);
+        gpu_create(&mut h, 1, 2, 1);
+        let page1 = BUF + 0x2000;
+        let page2 = BUF + 0x2400;
+        h.poke(page1, &[10, 20, 30, 0]);
+        h.poke(page2, &[40, 50, 60, 0]);
+        let mut req = gpu_hdr(VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING).to_vec();
+        req.extend_from_slice(&1u32.to_le_bytes()); // resource id
+        req.extend_from_slice(&2u32.to_le_bytes()); // nr_entries
+        for (addr, len) in [(page1, 4u32), (page2, 4u32)] {
+            req.extend_from_slice(&addr.to_le_bytes());
+            req.extend_from_slice(&len.to_le_bytes());
+            req.extend_from_slice(&0u32.to_le_bytes()); // padding
+        }
+        // gpu_cmd: desc 0 = the whole request, desc 1 = response,
+        // exactly Linux's chain shape.
+        let resp = gpu_cmd(&mut h, &req, 24);
+        process_gpu_queue(&h.ram, &mut h.mmio);
+        gpu_ok(&h, resp);
+        assert_eq!(
+            h.mmio.gpu.as_ref().unwrap().resources[&1].backing,
+            vec![(page1, 4), (page2, 4)],
+            "inline entries must be recorded, not the response buffer"
+        );
+        gpu_set_scanout(&mut h, 1, 2, 1);
+        gpu_transfer(&mut h, 1, 2, 1);
+        gpu_flush(&mut h, 1, 2, 1);
+        assert_eq!(
+            &h.mmio.gpu.as_ref().unwrap().scanout_pixels[..8],
+            &[10, 20, 30, 0, 40, 50, 60, 0],
+            "Linux-layout backing must reach the scanout, not black"
         );
     }
 
