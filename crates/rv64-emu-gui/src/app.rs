@@ -929,17 +929,19 @@ impl App {
         settings.ram_size = header.ram_size;
         settings.harts = header.harts;
         let cfg_disk = cfg.disk_path.trim().to_string();
-        let (disk, disk_path) = if record.mode == CheckpointMode::Unknown {
+        // Disk bytes are read on the emulator thread; here we
+        // only check metadata (capacity), never the image.
+        let disk_path = if record.mode == CheckpointMode::Unknown {
             // Imported file: disk metadata unknown. Prepare
             // with the configured disk (if any); the candidate
             // restore checks the real capacity and refuses
             // specifically, guest untouched.
             if cfg_disk.is_empty() {
-                (None, None)
+                None
             } else {
-                let bytes = std::fs::read(&cfg_disk)
+                std::fs::metadata(&cfg_disk)
                     .map_err(|e| format!("cannot read disk {cfg_disk}: {e}"))?;
-                (Some(bytes), Some(cfg_disk))
+                Some(cfg_disk)
             }
         } else if record.disk_capacity_sectors > 0 {
             let Some(expected) = &record.disk_path else {
@@ -961,9 +963,10 @@ impl App {
                     }
                 ));
             }
-            let bytes =
-                std::fs::read(expected).map_err(|e| format!("cannot read disk {expected}: {e}"))?;
-            let capacity = (bytes.len() / 512) as u64;
+            let len = std::fs::metadata(expected)
+                .map_err(|e| format!("cannot read disk {expected}: {e}"))?
+                .len();
+            let capacity = len / 512;
             if capacity != record.disk_capacity_sectors {
                 return Err(format!(
                     "disk {expected} is now {capacity} sectors; checkpoint '{}' was \
@@ -971,7 +974,7 @@ impl App {
                     record.name, record.disk_capacity_sectors
                 ));
             }
-            (Some(bytes), Some(expected.clone()))
+            Some(expected.clone())
         } else {
             if !cfg_disk.is_empty() {
                 return Err(format!(
@@ -980,11 +983,10 @@ impl App {
                     record.name
                 ));
             }
-            (None, None)
+            None
         };
         Ok(PreparedRestore {
             settings,
-            disk,
             disk_path,
             adopt_ram_mb: (cfg.ram_mb != ram_mb).then_some(ram_mb),
             adopt_harts: (cfg.harts as usize != header.harts).then_some(header.harts as u32),
@@ -1059,7 +1061,6 @@ impl App {
         self.note_info(msg);
         self.send(Command::RestoreCheckpoint {
             path: path.display().to_string(),
-            disk: prepared.disk,
             disk_path: prepared.disk_path,
             settings: prepared.settings,
             mode: record.mode,
@@ -1201,7 +1202,6 @@ impl App {
 /// the thread's candidate build.
 struct PreparedRestore {
     settings: crate::machine::MachineSettings,
-    disk: Option<Vec<u8>>,
     disk_path: Option<String>,
     adopt_ram_mb: Option<u64>,
     adopt_harts: Option<u32>,
@@ -1683,32 +1683,17 @@ impl App {
     /// Load the active machine's config, staged halted.
     /// `kind_override` reloads the loaded guest's kind (disk
     /// pick after a kind edit), exactly as the old shell did.
-    /// Returns true when a load command was sent; file and
-    /// settings errors note + log and send nothing.
+    /// Returns true when a load command was sent. Settings
+    /// errors note + log and send nothing; file reads happen
+    /// on the emulator thread (path commands), so a multi-GB
+    /// disk image never freezes the UI — a read failure comes
+    /// back as an error event noting `cannot read <path>: ...`.
     fn load_active(&mut self, kind_override: Option<LoadKind>) -> bool {
         if self.refuse_if_checkpoint_pending("load a program") {
             return false;
         }
         let cfg = self.active_config().clone();
         let kind = kind_override.unwrap_or(cfg.kind);
-        let read = |path: &str| -> Result<Vec<u8>, String> {
-            std::fs::read(path).map_err(|e| format!("cannot read {path}: {e}"))
-        };
-        // Disk image for system-mode guests: read once here,
-        // attached at load time by the thread — the CLI `--disk`
-        // path. Empty field = no disk. User mode has no bus.
-        let disk = match kind {
-            LoadKind::System | LoadKind::Kernel if !cfg.disk_path.trim().is_empty() => {
-                match read(cfg.disk_path.trim()) {
-                    Ok(b) => Some(b),
-                    Err(e) => {
-                        self.note_error(e);
-                        return false;
-                    }
-                }
-            }
-            _ => None,
-        };
         let settings = match cfg.settings() {
             Ok(s) => s,
             Err(e) => {
@@ -1716,71 +1701,54 @@ impl App {
                 return false;
             }
         };
+        // Disk image for system-mode guests: attached at load
+        // time by the thread — the CLI `--disk` path. Empty
+        // field = no disk. User mode has no bus.
+        let disk_path = match kind {
+            LoadKind::System | LoadKind::Kernel if !cfg.disk_path.trim().is_empty() => {
+                Some(cfg.disk_path.trim().to_string())
+            }
+            _ => None,
+        };
         match kind {
-            LoadKind::User => match read(cfg.elf_path.trim()) {
-                Ok(bytes) => {
-                    self.pending_loaded_disk_path = None;
-                    let name = cfg.elf_path.trim().to_string();
-                    self.send(Command::LoadUser {
-                        bytes,
-                        argv: vec![name],
-                    });
-                    true
-                }
-                Err(e) => {
-                    self.note_error(e);
-                    false
-                }
-            },
-            LoadKind::System => match read(cfg.elf_path.trim()) {
-                Ok(bytes) => {
-                    self.pending_loaded_disk_path =
-                        disk.as_ref().map(|_| cfg.disk_path.trim().to_string());
-                    self.send(Command::LoadSystem {
-                        bytes,
-                        disk,
-                        settings,
-                    });
-                    true
-                }
-                Err(e) => {
-                    self.note_error(e);
-                    false
-                }
-            },
+            LoadKind::User => {
+                self.pending_loaded_disk_path = None;
+                let path = cfg.elf_path.trim().to_string();
+                self.note_info(format!("Loading {path}..."));
+                self.send(Command::LoadUserPath { path });
+                true
+            }
+            LoadKind::System => {
+                self.pending_loaded_disk_path = disk_path.clone();
+                let path = cfg.elf_path.trim().to_string();
+                self.note_info(format!("Loading {path}..."));
+                self.send(Command::LoadSystemPath {
+                    path,
+                    disk_path,
+                    settings,
+                });
+                true
+            }
             LoadKind::Kernel => {
-                let kernel = match read(cfg.kernel_path.trim()) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        self.note_error(e);
-                        return false;
-                    }
-                };
-                let initrd = if cfg.initrd_path.trim().is_empty() {
+                self.pending_loaded_disk_path = disk_path.clone();
+                let kernel_path = cfg.kernel_path.trim().to_string();
+                let initrd_path = if cfg.initrd_path.trim().is_empty() {
                     None
                 } else {
-                    match read(cfg.initrd_path.trim()) {
-                        Ok(b) => Some(b),
-                        Err(e) => {
-                            self.note_error(e);
-                            return false;
-                        }
-                    }
+                    Some(cfg.initrd_path.trim().to_string())
                 };
-                self.pending_loaded_disk_path =
-                    disk.as_ref().map(|_| cfg.disk_path.trim().to_string());
-                self.send(Command::LoadKernel {
-                    kernel,
-                    initrd,
+                self.note_info(format!("Loading {kernel_path}..."));
+                self.send(Command::LoadKernelPath {
+                    kernel_path,
+                    initrd_path,
                     bootargs: cfg.bootargs.clone(),
-                    disk,
+                    disk_path,
                     settings,
                 });
                 true
             }
         }
     }
-
     /// Apply a disk path chosen in the Browse dialog: fill the
     /// config field and persist. When a system-mode program is
     /// already loaded, reload it with the disk attached: the
@@ -1809,10 +1777,13 @@ impl App {
                     Some(EmuMode::System) => LoadKind::System,
                     _ => LoadKind::Kernel,
                 };
-                self.note_info(format!(
-                    "Disk set: {path} — reloading program with the disk attached."
-                ));
-                self.load_active(Some(kind));
+                // Note after load_active: its "Loading..." note
+                // would otherwise overwrite this one.
+                if self.load_active(Some(kind)) {
+                    self.note_info(format!(
+                        "Disk set: {path} — reloading program with the disk attached."
+                    ));
+                }
             }
             _ => {
                 self.note_info(format!(
@@ -5480,7 +5451,10 @@ mod tests {
         app.apply_kernel_path("/nonexistent/vmlinux".to_string());
         assert_eq!(app.active_config().kind, LoadKind::Kernel);
         assert_eq!(app.active_config().kernel_path, "/nonexistent/vmlinux");
-        assert!(app.note.contains("cannot read"), "{}", app.note);
+        // The read happens on the emulator thread now: the
+        // note is "Loading..." first, then the error event.
+        assert!(app.note.contains("Loading"), "{}", app.note);
+        wait_for(&mut app, |a| a.note.contains("cannot read"));
     }
 
     #[test]

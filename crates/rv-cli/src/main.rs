@@ -57,6 +57,13 @@ options:
   --stats                print profiling counters to stderr when the
                          run ends (retired instructions, decodes,
                          translations requested, page-table walks)
+  --dump-on-stall N      system mode only: if aggregate instret is
+                         unchanged for N consecutive hart-steps,
+                         dump pc/time/mtime/mtimecmp/mip/mie/sie,
+                         bytes at pc and the Sv39 PTE chain to
+                         stderr and exit 1 (sequential only;
+                         rejects --parallel). Catches WFI-parked
+                         and trap-loop stalls, not busy loops.
   --env KEY=VAL          set a guest environment variable (repeatable)
   --expect-stdout FILE   differential mode: guest stdout must equal
                          the file's bytes
@@ -201,6 +208,7 @@ struct Args {
     trace: bool,
     dump_regs: bool,
     stats: bool,
+    dump_on_stall: Option<u64>,
     expect_stdout: Option<String>,
     expect_stderr: Option<String>,
     expect_exit: Option<i32>,
@@ -253,6 +261,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         trace: false,
         dump_regs: false,
         stats: false,
+        dump_on_stall: None,
         expect_stdout: None,
         expect_stderr: None,
         expect_exit: None,
@@ -294,6 +303,17 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                 "--trace" => args.trace = true,
                 "--dump-regs" => args.dump_regs = true,
                 "--stats" => args.stats = true,
+                "--dump-on-stall" => {
+                    i += 1;
+                    let n = argv.get(i).ok_or("--dump-on-stall needs a step count")?;
+                    let n = n
+                        .parse::<u64>()
+                        .map_err(|_| format!("--dump-on-stall: '{n}' is not a number"))?;
+                    if n == 0 {
+                        return Err("--dump-on-stall: count must be >= 1".to_string());
+                    }
+                    args.dump_on_stall = Some(n);
+                }
                 "--system" => args.system = true,
                 "--kernel" => args.kernel = true,
                 "--parallel" => args.parallel = true,
@@ -573,6 +593,26 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     }
     if args.sig_dump.is_some() && !args.system && !args.kernel {
         return Err("--sig-dump needs --system or --kernel".to_string());
+    }
+    if args.dump_on_stall.is_some() && !(args.system || args.kernel) {
+        return Err(
+            "--dump-on-stall is system mode only (--system/--kernel; not --snapshot-load)"
+                .to_string(),
+        );
+    }
+    if args.dump_on_stall.is_some() && args.parallel {
+        return Err("--dump-on-stall needs the sequential runner (drop --parallel)".to_string());
+    }
+    if args.dump_on_stall.is_some() && args.gdb_port.is_some() {
+        return Err(
+            "--dump-on-stall cannot be used with --gdb-port (the stub drives stepping)".to_string(),
+        );
+    }
+    if args.dump_on_stall.is_some() && (args.jit || args.jit_diff) {
+        return Err(
+            "--dump-on-stall cannot be used with --jit/--jit-diff (stepping granularity differs)"
+                .to_string(),
+        );
     }
     Ok(args)
 }
@@ -1199,6 +1239,7 @@ fn run_system(args: &Args, bytes: &[u8]) -> ExitCode {
     }
     emu.set_uart_echo(true);
     emu.set_console_echo(true);
+    emu.set_dump_on_stall(args.dump_on_stall);
     if args.parallel {
         emu.set_parallel(true);
     }
@@ -1617,6 +1658,31 @@ mod tests {
         assert!(parse(&["--kernel", "--gdb-port", "abc", "kernel"]).is_err());
         assert!(parse(&["--kernel", "--gdb-port", "70000", "kernel"]).is_err());
         assert!(parse(&["--kernel", "--gdb-port"]).is_err());
+    }
+
+    #[test]
+    fn dump_on_stall_option_parses() {
+        let args = parse(&["--kernel", "--dump-on-stall", "1000000", "kernel"]).unwrap();
+        assert_eq!(args.dump_on_stall, Some(1_000_000));
+        assert_eq!(parse(&["kernel"]).unwrap().dump_on_stall, None);
+        // System-mode only, sequential only, count >= 1.
+        assert!(parse(&["--dump-on-stall", "10", "prog"]).is_err());
+        assert!(parse(&["--kernel", "--parallel", "--dump-on-stall", "10", "k"]).is_err());
+        assert!(parse(&["--kernel", "--dump-on-stall", "0", "k"]).is_err());
+        assert!(parse(&["--kernel", "--dump-on-stall"]).is_err());
+        // Not snapshot-restore, gdb, or JIT either.
+        assert!(parse(&["--snapshot-load", "s.bin", "--dump-on-stall", "10"]).is_err());
+        assert!(parse(&[
+            "--kernel",
+            "--gdb-port",
+            "1234",
+            "--dump-on-stall",
+            "10",
+            "k"
+        ])
+        .is_err());
+        assert!(parse(&["--kernel", "--jit", "--dump-on-stall", "10", "k"]).is_err());
+        assert!(parse(&["--kernel", "--jit-diff", "--dump-on-stall", "10", "k"]).is_err());
     }
 
     #[test]

@@ -68,9 +68,10 @@ use std::time::Duration;
 
 use rv_core::{
     pmp_entries_from_csrs, Cpu, CsrFile, JitDiffDivergence, MemoryBus, PrivilegeMode, PteWalk,
-    StepOutcome, Sv39Memory, TrapKind, CSR_FCSR, CSR_MIE, CSR_MIP, CSR_MISA, CSR_MSTATUS,
-    CSR_MTVEC, CSR_SATP, MIP_MEIP, MIP_MSIP, MIP_MTIP, MIP_SEIP, MIP_SSIP, MIP_STIP, MSTATUS_MXR,
-    MSTATUS_SUM,
+    StepOutcome, Sv39Memory, TrapKind, CSR_FCSR, CSR_MCAUSE, CSR_MEPC, CSR_MIE, CSR_MIP, CSR_MISA,
+    CSR_MSTATUS, CSR_MTVAL, CSR_MTVEC, CSR_SATP, CSR_SCAUSE, CSR_SEPC, CSR_SIE, CSR_SIP,
+    CSR_SSTATUS, CSR_STVAL, MIP_MEIP, MIP_MSIP, MIP_MTIP, MIP_SEIP, MIP_SSIP, MIP_STIP,
+    MSTATUS_MXR, MSTATUS_SUM,
 };
 
 use crate::bus::{HartState, PowerRequest, SharedBus, WakeSource};
@@ -1023,6 +1024,16 @@ pub struct SystemEmulator {
     /// [`SystemOutcome::Tohost`] as soon as it becomes nonzero.
     /// `None` (the default) means no polling at all.
     tohost_addr: Option<u64>,
+    /// Diagnostic stall detector (`--dump-on-stall N`, sequential
+    /// mode only): when the aggregate `instret` over all harts has
+    /// not changed for this many consecutive hart-step checks, dump
+    /// the machine state (see [`SystemEmulator::stall_dump`]) to
+    /// stderr and end the run as `Failed`. `None` (the default)
+    /// disables it; the check costs nothing then. Set with
+    /// [`SystemEmulator::set_dump_on_stall`] — a setter, not a
+    /// `SystemRunOptions` field, so existing option literals
+    /// (CLI, GUI, tests) keep compiling.
+    dump_on_stall: Option<u64>,
     /// Path the virtio-blk disk image was loaded from, if any —
     /// recorded in snapshots so a restore can demand the same
     /// disk (see [`crate::snapshot`]).
@@ -1069,6 +1080,7 @@ impl SystemEmulator {
             engine: ExecutionEngine::Interpreter,
             snapshot_checkpoint: None,
             tohost_addr: None,
+            dump_on_stall: None,
             disk_path: None,
             last_plic_gen: u64::MAX,
             isa_profile: crate::dtb::IsaProfile::Full,
@@ -1164,6 +1176,218 @@ impl SystemEmulator {
     /// Is parallel mode enabled?
     pub fn is_parallel(&self) -> bool {
         self.parallel
+    }
+
+    /// Arm (or clear, with `None`) the diagnostic stall detector:
+    /// in sequential mode, if the aggregate `instret` over all
+    /// harts does not change for `steps` consecutive hart-steps,
+    /// the run dumps the machine state to stderr and ends as
+    /// `Failed("dump-on-stall: ...")`. This catches the frozen-
+    /// `instret` shapes — a hart parked in WFI with nothing armed
+    /// to wake it, or a trap/interrupt loop that never retires —
+    /// and the dump carries the evidence that separates them
+    /// (pc/wfi, CSR `time` vs `mtime`/`mtimecmp`, mip/mie/sie,
+    /// the bytes at pc and the Sv39 PTE chain for pc). It does
+    /// NOT catch a busy loop (e.g. a spinning `__delay`): that
+    /// retires instructions, so `instret` advances. Parallel mode
+    /// rejects the detector (see [`SystemEmulator::run`]): its
+    /// interleaving is nondeterministic, and a stall hunt wants
+    /// the deterministic runner anyway.
+    /// A setter, not a `SystemRunOptions` field, so existing
+    /// option literals (CLI, GUI, tests) keep compiling.
+    pub fn set_dump_on_stall(&mut self, steps: Option<u64>) {
+        self.dump_on_stall = steps.filter(|&n| n > 0);
+    }
+
+    /// Aggregate retired instructions over all harts.
+    fn total_instret(&self) -> u64 {
+        std::iter::once(&self.cpu)
+            .chain(self.extra_cpus.iter())
+            .map(|c| c.instret)
+            .fold(0u64, u64::wrapping_add)
+    }
+
+    /// One stall-detector check (see `set_dump_on_stall`): compare
+    /// the aggregate `instret` against `last`; a change resets
+    /// `count`, otherwise `count` grows by one hart-step check.
+    /// At the armed limit, dump to stderr and return the `Failed`
+    /// result for the caller to return. `steps` is the run's
+    /// current retired-instruction count, carried into the result.
+    /// Called after a retiring step and from the HSM-suspended
+    /// branch (a parked hart is a frozen-instret shape too);
+    /// stopped harts are not checked.
+    fn stall_check(&self, last: &mut u64, count: &mut u64, steps: u64) -> Option<SystemRunResult> {
+        let limit = self.dump_on_stall?;
+        let now = self.total_instret();
+        if now != *last {
+            *last = now;
+            *count = 0;
+            return None;
+        }
+        *count += 1;
+        if *count < limit {
+            return None;
+        }
+        eprint!("{}", self.stall_dump(*count));
+        self.dump_all_regs();
+        Some(SystemRunResult {
+            outcome: SystemOutcome::Failed(format!(
+                "dump-on-stall: aggregate instret unchanged for {count} hart-steps (dump above)"
+            )),
+            steps,
+        })
+    }
+
+    /// Format the stall dump: one block per hart (pc, privilege,
+    /// wfi, instret, cycles, CSR `time`, `mtime`/`mtimecmp`,
+    /// mip/mie/sie/sip, mstatus/sstatus, satp, trap CSRs), the
+    /// bytes at the translated pc, and the Sv39 PTE chain for pc
+    /// (walked by hand over RAM snapshots — no A/D-bit writes, no
+    /// TLB/translate-counter side effects, unlike a fetch).
+    pub fn stall_dump(&self, steps_without_instret: u64) -> String {
+        use std::fmt::Write as _;
+        let bus = &self.shared.bus;
+        let mtime = bus.mtime();
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "dump-on-stall: aggregate instret unchanged for {steps_without_instret} hart-steps; mtime={mtime} ({mtime:#x})"
+        );
+        for hart in 0..self.hart_count() {
+            let cpu = if hart == 0 {
+                &self.cpu
+            } else {
+                &self.extra_cpus[hart - 1]
+            };
+            let csr = |n: u16| cpu.csrs.read(n, cpu.cycles, cpu.instret, cpu.time_value());
+            let _ = writeln!(
+                out,
+                "hart {hart}: state={:?} pc={:#018x} priv={:?} wfi={} instret={} cycles={} time={} mtimecmp={:#x} timer_pending={} mtip_forwarded_mtimecmp={:#x}",
+                bus.hart_state(hart),
+                cpu.pc,
+                cpu.privilege,
+                cpu.wfi,
+                cpu.instret,
+                cpu.cycles,
+                cpu.time_value(),
+                bus.mtimecmp(hart),
+                bus.timer_pending(hart),
+                self.shared.mtip_forwarded_mtimecmp[hart].load(Ordering::Relaxed),
+            );
+            let _ = writeln!(
+                out,
+                "  mip={:#x} mie={:#x} sie={:#x} sip={:#x} mstatus={:#x} sstatus={:#x} satp={:#018x}",
+                csr(CSR_MIP),
+                csr(CSR_MIE),
+                csr(CSR_SIE),
+                csr(CSR_SIP),
+                csr(CSR_MSTATUS),
+                csr(CSR_SSTATUS),
+                csr(CSR_SATP),
+            );
+            let _ = writeln!(
+                out,
+                "  mepc={:#018x} mcause={:#x} mtval={:#x} sepc={:#018x} scause={:#x} stval={:#x}",
+                csr(CSR_MEPC),
+                csr(CSR_MCAUSE),
+                csr(CSR_MTVAL),
+                csr(CSR_SEPC),
+                csr(CSR_SCAUSE),
+                csr(CSR_STVAL),
+            );
+            out.push_str(&self.pc_bytes_and_pte_chain(cpu));
+        }
+        out
+    }
+
+    /// Bytes at pc (translated) plus the Sv39 PTE chain for pc,
+    /// for [`SystemEmulator::stall_dump`]. Bare mode / M-mode:
+    /// PA = VA, no chain. A broken chain stops at the level that
+    /// broke and says why, mirroring `Sv39Memory::translate`.
+    fn pc_bytes_and_pte_chain(&self, cpu: &SystemCpu) -> String {
+        use std::fmt::Write as _;
+        let bus = &self.shared.bus;
+        let va = cpu.pc;
+        let satp = cpu.csrs.raw(CSR_SATP);
+        let mut out = String::new();
+        let pa = if cpu.privilege == PrivilegeMode::Machine || (satp >> 60) & 0xf != 8 {
+            let _ = writeln!(out, "  pc translation: identity (bare/M-mode), pa={va:#x}");
+            Some(va)
+        } else if rv_core::sext(va, 39) != va {
+            let _ = writeln!(out, "  pc translation: non-canonical Sv39 va {va:#x}");
+            None
+        } else {
+            let mut pte_addr = (satp & 0x0000_00ff_ffff_ffff) * 4096;
+            let vpn = [(va >> 12) & 0x1ff, (va >> 21) & 0x1ff, (va >> 30) & 0x1ff];
+            let mut pa = None;
+            for level in (0..=2usize).rev() {
+                let addr = pte_addr + vpn[level] * 8;
+                let Some(bytes) = bus.ram_snapshot(addr, 8) else {
+                    let _ = writeln!(out, "  pte L{level} @{addr:#x}: outside RAM");
+                    break;
+                };
+                let pte = u64::from_le_bytes(bytes.try_into().unwrap());
+                let (v, r, w, x, u, a, d) = (
+                    pte & 1 != 0,
+                    pte & 2 != 0,
+                    pte & 4 != 0,
+                    pte & 8 != 0,
+                    pte & 16 != 0,
+                    pte & 64 != 0,
+                    pte & 128 != 0,
+                );
+                let _ = writeln!(
+                    out,
+                    "  pte L{level} @{addr:#x} vpn={} pte={pte:#018x} V={v} R={r} W={w} X={x} U={u} A={a} D={d}",
+                    vpn[level]
+                );
+                if !v || (!r && w) {
+                    let _ = writeln!(out, "  pc translation: invalid PTE at L{level}");
+                    break;
+                }
+                let ppn = (pte >> 10) & 0x00ff_ffff_ffff;
+                if r || x {
+                    pa = Some(match level {
+                        2 => ((ppn & !0x3ffff) << 12) | (va & 0x3fff_ffff),
+                        1 => ((ppn & !0x1ff) << 12) | (va & 0x1f_ffff),
+                        _ => (ppn << 12) | (va & 0xfff),
+                    });
+                    let _ = writeln!(
+                        out,
+                        "  pc translation: leaf L{level}, pa={:#x}",
+                        pa.unwrap()
+                    );
+                    break;
+                }
+                if level == 0 {
+                    let _ = writeln!(out, "  pc translation: non-leaf PTE at L0");
+                    break;
+                }
+                pte_addr = ppn * 4096;
+            }
+            pa
+        };
+        if let Some(pa) = pa {
+            // 4 bytes before pc through 8 after: the settling
+            // evidence for a wrong-fetch/aliasing stall is the
+            // instruction word the hart is stuck on (and its
+            // predecessor, in case pc is one instruction late).
+            for (label, addr) in [("pa-4", pa.wrapping_sub(4)), ("pa", pa)] {
+                match bus.ram_snapshot(addr, 8) {
+                    Some(b) => {
+                        let word = u32::from_le_bytes(b[..4].try_into().unwrap());
+                        let _ = writeln!(
+                            out,
+                            "  bytes {label} @{addr:#x}: {b:02x?} word={word:#010x}"
+                        );
+                    }
+                    None => {
+                        let _ = writeln!(out, "  bytes {label} @{addr:#x}: outside RAM");
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// PCs of all harts, in hart order (for `--dump-regs` and
@@ -2139,6 +2363,15 @@ impl SystemEmulator {
                 steps: 0,
             };
         }
+        if self.parallel && self.dump_on_stall.is_some() {
+            return SystemRunResult {
+                outcome: SystemOutcome::Failed(
+                    "dump-on-stall needs sequential mode: --dump-on-stall cannot be used with --parallel"
+                        .to_string(),
+                ),
+                steps: 0,
+            };
+        }
         if opts.trace && self.engine.is_diff() {
             // Tracing forces single-step interpreter execution;
             // silently running unchecked would make JIT + diff
@@ -2173,6 +2406,13 @@ impl SystemEmulator {
     /// produce the same interleaving.
     fn run_sequential(&mut self, opts: SystemRunOptions) -> SystemRunResult {
         let mut steps = 0u64;
+        // Stall detector state (see `set_dump_on_stall`): the last
+        // aggregate instret seen and how many consecutive hart-steps
+        // it has been unchanged for. Any change resets the count —
+        // including a decrease, which a hart (re)start causes by
+        // zeroing that hart's instret.
+        let mut last_instret = self.total_instret();
+        let mut steps_without_instret = 0u64;
         let harts = self.hart_count();
         // Hoisted out of the loop: cloning either `Arc` per retired
         // instruction cost ~a third of this loop's time.
@@ -2196,6 +2436,11 @@ impl SystemEmulator {
                         all_waiting = false;
                     } else {
                         steps += 1;
+                        if let Some(result) =
+                            self.stall_check(&mut last_instret, &mut steps_without_instret, steps)
+                        {
+                            return result;
+                        }
                     }
                     continue;
                 }
@@ -2246,6 +2491,13 @@ impl SystemEmulator {
                     };
                 }
                 steps += retired;
+                // Stall check before the tohost/snapshot/budget
+                // exits: a frozen-instret dump at this step wins.
+                if let Some(result) =
+                    self.stall_check(&mut last_instret, &mut steps_without_instret, steps)
+                {
+                    return result;
+                }
                 // tohost poll (only when armed — the `if let`
                 // keeps unarmed runs at zero cost): riscv-tests
                 // writes its result word then spins forever, so
@@ -3994,6 +4246,91 @@ mod tests {
             5 | (1u64 << 63),
             "the last take was not the supervisor timer interrupt"
         );
+    }
+
+    #[test]
+    fn dump_on_stall_fires_for_wfi_parked_hart() {
+        // WFI with no interrupt enabled/armed: instret freezes at
+        // 1 (the WFI itself) and pc parks on the next instruction.
+        // The detector must fire long before the step budget, and
+        // the dump must show the separating evidence: wfi=true,
+        // mtimecmp never armed, time == mtime still advancing.
+        let mut emu = SystemEmulator::with_default_ram();
+        let mut blob = vec![0u8; 8];
+        blob[0..4].copy_from_slice(&0x1050_0073u32.to_le_bytes()); // wfi
+        blob[4..8].copy_from_slice(&0x0000_006fu32.to_le_bytes()); // j .
+        assert!(emu.load_binary(&blob, RAM_BASE));
+        emu.set_dump_on_stall(Some(100));
+        let result = emu.run(SystemRunOptions {
+            max_steps: 1_000_000,
+            trace: false,
+        });
+        match &result.outcome {
+            SystemOutcome::Failed(msg) => assert!(msg.starts_with("dump-on-stall:"), "{msg}"),
+            other => panic!("expected dump-on-stall failure, got {other:?}"),
+        }
+        assert!(result.steps < 1_000, "fired at {} steps", result.steps);
+        let dump = emu.stall_dump(100);
+        assert!(dump.contains("wfi=true"), "{dump}");
+        assert!(dump.contains("mtimecmp=0xffffffffffffffff"), "{dump}");
+        assert!(dump.contains("timer_pending=false"), "{dump}");
+        // Identity translation in M-mode: bytes at pc are the `j .`.
+        assert!(dump.contains("word=0x0000006f"), "{dump}");
+    }
+
+    #[test]
+    fn dump_on_stall_ignores_busy_loop() {
+        // `j .` retires every step: instret advances, so even a
+        // tiny stall limit must not fire — the run ends on budget.
+        // (A spinning __delay is this shape; the detector is for
+        // frozen-instret stalls only.)
+        let mut emu = SystemEmulator::with_default_ram();
+        emu.shared
+            .bus
+            .write_ram(RAM_BASE, &0x0000_006fu32.to_le_bytes());
+        emu.reset_cpu(RAM_BASE);
+        emu.set_dump_on_stall(Some(10));
+        let result = emu.run(SystemRunOptions {
+            max_steps: 1_000,
+            trace: false,
+        });
+        assert_eq!(result.outcome, SystemOutcome::MaxSteps);
+        // `steps` counts retired instructions now and a block step
+        // can retire a chain, so the budget break can overshoot.
+        assert!(result.steps >= 1_000);
+    }
+
+    #[test]
+    fn stall_dump_walks_sv39_pte_chain() {
+        // Hand-built Sv39: root @0x80100000 -> L1 @0x80101000 ->
+        // leaf 2 MiB superpage mapping VA 0xffffffff80c00000.. to
+        // PA 0x80200000, so pc 0xffffffff80c02f5c (the __delay
+        // stall pc shape) lands at PA 0x80202f5c. The dump must
+        // print both PTE levels and the word at that PA.
+        let mut emu = SystemEmulator::with_default_ram();
+        let bus = emu.shared.bus.clone();
+        let pte = |pa: u64, flags: u64| ((pa >> 12) << 10) | flags;
+        // VPN[2] for 0xffffffff80c02f5c is 0x1fe (bits 30..38).
+        bus.write_ram(
+            0x8010_0000 + 0x1fe * 8,
+            &pte(0x8010_1000, 0x1).to_le_bytes(),
+        );
+        // VPN[1] is 0x006 (bits 21..29); leaf R|W|X|A|D|V.
+        bus.write_ram(
+            0x8010_1000 + 0x006 * 8,
+            &pte(0x8020_0000, 0xcf).to_le_bytes(),
+        );
+        bus.write_ram(0x8020_2f5c, &0xdead_beefu32.to_le_bytes());
+        emu.reset_cpu(0xffff_ffff_80c0_2f5c);
+        emu.cpu.privilege = PrivilegeMode::Supervisor;
+        emu.cpu
+            .csrs
+            .raw_write(CSR_SATP, (8u64 << 60) | (0x8010_0000 >> 12));
+        let dump = emu.stall_dump(42);
+        assert!(dump.contains("pte L2"), "{dump}");
+        assert!(dump.contains("pte L1"), "{dump}");
+        assert!(dump.contains("leaf L1, pa=0x80202f5c"), "{dump}");
+        assert!(dump.contains("word=0xdeadbeef"), "{dump}");
     }
 
     #[test]

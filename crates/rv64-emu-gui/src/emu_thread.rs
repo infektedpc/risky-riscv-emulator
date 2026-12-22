@@ -191,7 +191,10 @@ pub struct Frame {
 #[derive(Debug)]
 pub enum Command {
     /// Load a Linux user-mode ELF. `argv[0]` should be the program
-    /// name; `envp` entries are `KEY=VALUE`.
+    /// name; `envp` entries are `KEY=VALUE`. Bytes variants are
+    /// kept for tests / protocol symmetry; the shell sends the
+    /// path variants below.
+    #[allow(dead_code)]
     LoadUser {
         bytes: Vec<u8>,
         argv: Vec<String>,
@@ -211,11 +214,35 @@ pub enum Command {
     /// Load a Linux kernel (ELF vmlinux or flat Image), optional
     /// initrd, kernel command line. `disk` is the same boot-time
     /// virtio-blk image as in [`Command::LoadSystem`].
+    #[allow(dead_code)]
     LoadKernel {
         kernel: Vec<u8>,
         initrd: Option<Vec<u8>>,
         bootargs: String,
         disk: Option<Vec<u8>>,
+        settings: MachineSettings,
+    },
+    /// Path-based loads: the emulator thread reads the files, so
+    /// a multi-GB disk image never blocks the UI thread (the
+    /// standalone GUI's load-freeze fix, ported). Read order is
+    /// disk, then program/kernel, then initrd — the order the
+    /// shell used to read them — and the first failure replies
+    /// `Event::Error("cannot read <path>: ...")` with nothing
+    /// loaded and no load spec stored. Success feeds the same
+    /// bytes-based load spec, so Reset reloads from memory.
+    LoadUserPath {
+        path: String,
+    },
+    LoadSystemPath {
+        path: String,
+        disk_path: Option<String>,
+        settings: MachineSettings,
+    },
+    LoadKernelPath {
+        kernel_path: String,
+        initrd_path: Option<String>,
+        bootargs: String,
+        disk_path: Option<String>,
         settings: MachineSettings,
     },
     Run,
@@ -343,9 +370,10 @@ pub enum Command {
     /// corrupt file or a disk/RAM/hart mismatch leaves the
     /// current guest untouched (and resumed if it was
     /// running). Success lands paused at the restored state.
+    /// The disk image is read on this thread from `disk_path`
+    /// (never on the UI thread — load-freeze parity).
     RestoreCheckpoint {
         path: String,
-        disk: Option<Vec<u8>>,
         disk_path: Option<String>,
         settings: MachineSettings,
         mode: CheckpointMode,
@@ -1181,7 +1209,6 @@ impl ThreadState {
     fn restore_checkpoint(
         &mut self,
         path: String,
-        disk: Option<Vec<u8>>,
         disk_path: Option<String>,
         settings: MachineSettings,
         mode: CheckpointMode,
@@ -1199,6 +1226,22 @@ impl ThreadState {
             });
             return;
         }
+        // Read the disk image here, not on the UI thread.
+        let disk = match &disk_path {
+            None => None,
+            Some(p) => match std::fs::read(p) {
+                Ok(bytes) => Some(bytes),
+                Err(e) => {
+                    self.running = was_running && self.loaded.is_some();
+                    self.send_status(tx);
+                    let _ = tx.send(Event::CheckpointRestoreFailed {
+                        message: format!("cannot read disk {p}: {e}"),
+                        resumed: self.running,
+                    });
+                    return;
+                }
+            },
+        };
         match self.build_checkpoint(&path, &disk, &disk_path, &settings, mode) {
             Ok((loaded, info)) => {
                 self.loaded = Some(loaded);
@@ -1987,6 +2030,66 @@ impl ThreadState {
                 },
                 tx,
             ),
+            Command::LoadUserPath { path } => {
+                if let Some(bytes) = read_load_file(&path, tx) {
+                    self.do_load(
+                        LoadSpec::User {
+                            bytes,
+                            argv: vec![path],
+                        },
+                        tx,
+                    );
+                }
+            }
+            Command::LoadSystemPath {
+                path,
+                disk_path,
+                settings,
+            } => {
+                let disk = match read_opt_load_file(disk_path.as_deref(), tx) {
+                    Some(d) => d,
+                    None => return true,
+                };
+                if let Some(bytes) = read_load_file(&path, tx) {
+                    self.do_load(
+                        LoadSpec::System {
+                            bytes,
+                            disk,
+                            settings,
+                        },
+                        tx,
+                    );
+                }
+            }
+            Command::LoadKernelPath {
+                kernel_path,
+                initrd_path,
+                bootargs,
+                disk_path,
+                settings,
+            } => {
+                let disk = match read_opt_load_file(disk_path.as_deref(), tx) {
+                    Some(d) => d,
+                    None => return true,
+                };
+                let Some(kernel) = read_load_file(&kernel_path, tx) else {
+                    return true;
+                };
+                let initrd = match read_opt_load_file(initrd_path.as_deref(), tx) {
+                    Some(i) => i,
+                    None => return true,
+                };
+                self.do_load(
+                    LoadSpec::Kernel {
+                        kernel,
+                        initrd,
+                        bootargs,
+                        disk,
+                        settings,
+                    },
+                    tx,
+                );
+            }
             Command::Run => {
                 if self.gdb_listener.is_some() {
                     let _ = tx.send(Event::Error(
@@ -2342,11 +2445,10 @@ impl ThreadState {
             Command::SaveCheckpoint { path } => self.save_checkpoint(path, tx),
             Command::RestoreCheckpoint {
                 path,
-                disk,
                 disk_path,
                 settings,
                 mode,
-            } => self.restore_checkpoint(path, disk, disk_path, settings, mode, tx),
+            } => self.restore_checkpoint(path, disk_path, settings, mode, tx),
             Command::AttachGdb { port } => match &self.loaded {
                 Some(Loaded::System(_)) => {
                     if self.gdb_listener.is_some() {
@@ -2395,6 +2497,28 @@ impl ThreadState {
             }
         }
         true
+    }
+}
+
+/// Read one load file on the emulator thread; on failure send
+/// the same `cannot read <path>: ...` error the shell used to
+/// note synchronously and return `None`.
+fn read_load_file(path: &str, tx: &Sender<Event>) -> Option<Vec<u8>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Some(bytes),
+        Err(e) => {
+            let _ = tx.send(Event::Error(format!("cannot read {path}: {e}")));
+            None
+        }
+    }
+}
+
+/// Optional variant: outer `None` = read failed (error already
+/// sent), `Some(None)` = no file configured.
+fn read_opt_load_file(path: Option<&str>, tx: &Sender<Event>) -> Option<Option<Vec<u8>>> {
+    match path {
+        None => Some(None),
+        Some(p) => read_load_file(p, tx).map(Some),
     }
 }
 
@@ -3207,6 +3331,79 @@ mod tests {
         let _ = rx.try_recv();
     }
 
+    #[test]
+    fn path_load_reads_files_on_thread_and_reports_missing() {
+        // Load-freeze parity: the shell sends paths, the thread
+        // reads. Success attaches the disk; a missing disk or
+        // ELF reports `cannot read <path>` and loads nothing.
+        let dir =
+            std::env::temp_dir().join(format!("rv64-emu-gui-path-load-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let elf = dir.join("hello.elf");
+        let disk = dir.join("disk.img");
+        std::fs::write(&elf, demo_hello_bytes()).unwrap();
+        std::fs::write(&disk, vec![0xabu8; 2048]).unwrap();
+        let settings = MachineSettings::default();
+
+        let (tx, rx) = mpsc::channel::<Event>();
+        let mut state = ThreadState::new(Arc::new(AtomicBool::new(false)));
+        state.handle(
+            Command::LoadSystemPath {
+                path: elf.to_string_lossy().into_owned(),
+                disk_path: Some(disk.to_string_lossy().into_owned()),
+                settings: settings.clone(),
+            },
+            &tx,
+        );
+        assert!(state.loaded.is_some(), "path load must load");
+        assert_eq!(blk_state(&mut state), (4, 2048));
+        while rx.try_recv().is_ok() {}
+
+        // Missing disk: error names the disk, previous guest and
+        // load spec stay exactly as they were.
+        let missing_disk = dir.join("nope.img").to_string_lossy().into_owned();
+        state.handle(
+            Command::LoadSystemPath {
+                path: elf.to_string_lossy().into_owned(),
+                disk_path: Some(missing_disk.clone()),
+                settings: settings.clone(),
+            },
+            &tx,
+        );
+        let events: Vec<Event> = rx.try_iter().collect();
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::Error(m) if m.contains("cannot read") && m.contains(&missing_disk)
+            )),
+            "missing disk must report cannot read: {events:?}"
+        );
+        assert_eq!(blk_state(&mut state), (4, 2048));
+
+        // Missing ELF on a fresh state: nothing loaded, no spec.
+        let mut fresh = ThreadState::new(Arc::new(AtomicBool::new(false)));
+        let missing_elf = dir.join("nope.elf").to_string_lossy().into_owned();
+        fresh.handle(
+            Command::LoadSystemPath {
+                path: missing_elf.clone(),
+                disk_path: None,
+                settings,
+            },
+            &tx,
+        );
+        let events: Vec<Event> = rx.try_iter().collect();
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::Error(m) if m.contains("cannot read") && m.contains(&missing_elf)
+            )),
+            "missing ELF must report cannot read: {events:?}"
+        );
+        assert!(fresh.loaded.is_none());
+        assert!(fresh.last_load.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// RAM size of the loaded system-mode guest, if any.
     fn loaded_ram_size(state: &ThreadState) -> Option<u64> {
         match state.loaded.as_ref() {
@@ -3980,7 +4177,6 @@ mod tests {
         .unwrap();
         tx.send(Command::RestoreCheckpoint {
             path: path.display().to_string(),
-            disk: None,
             disk_path: None,
             settings: MachineSettings {
                 ram_size: 16 * 1024 * 1024,
@@ -4095,7 +4291,6 @@ mod tests {
             // restore must leave it running and untouched.
             tx.send(Command::RestoreCheckpoint {
                 path: path.display().to_string(),
-                disk: None,
                 disk_path: None,
                 settings,
                 mode: CheckpointMode::System,
@@ -4403,7 +4598,6 @@ mod tests {
         collect_until(&rx, Duration::from_secs(5), |e| matches!(e, Event::Stopped));
         tx.send(Command::RestoreCheckpoint {
             path: path.display().to_string(),
-            disk: None,
             disk_path: None,
             settings: MachineSettings {
                 ram_size: 16 * 1024 * 1024,
