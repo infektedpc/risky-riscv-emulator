@@ -57,14 +57,10 @@ impl Framebuffer {
 
     pub fn write_reg(&mut self, offset: u64, value: u32) {
         match offset {
-            0 => {
-                let w = value.clamp(1, 1920);
-                self.resize(w, self.height);
-            }
-            4 => {
-                let h = value.clamp(1, 1080);
-                self.resize(self.width, h);
-            }
+            // `resize` clamps to the supported range; no second
+            // clamp here.
+            0 => self.resize(value, self.height),
+            4 => self.resize(self.width, value),
             8 => self.stride = value,
             12 => self.format = value,
             16 => self.enabled = value & 1 != 0,

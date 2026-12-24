@@ -123,6 +123,21 @@ pub struct Desc {
 /// descriptor before publishing it in the avail ring, so a torn
 /// read cannot name a buffer the device then acts on — the avail
 /// index is the publication point).
+/// Read one little-endian config word at `offset` from a device
+/// config byte image: bytes past the end read as 0, and an offset
+/// at or past the end reads 0. The one tail every device's
+/// `read_config` (input, net, sound) shares.
+fn config_word(cfg: &[u8], offset: u64) -> u32 {
+    let off = offset as usize;
+    if off >= cfg.len() {
+        return 0;
+    }
+    let mut word = [0u8; 4];
+    let n = (cfg.len() - off).min(4);
+    word[..n].copy_from_slice(&cfg[off..off + n]);
+    u32::from_le_bytes(word)
+}
+
 fn read_desc(ram: &Ram, table: u64, idx: u16) -> Option<Desc> {
     let base = table.checked_add(idx as u64 * 16)?;
     let addr = ram.read_u64(base)?;
@@ -1026,14 +1041,7 @@ impl VirtioInputState {
         cfg.push(payload.len() as u8);
         cfg.extend_from_slice(&[0; 5]);
         cfg.extend_from_slice(&payload);
-        let off = offset as usize;
-        if off >= cfg.len() {
-            return 0;
-        }
-        let mut word = [0u8; 4];
-        let n = (cfg.len() - off).min(4);
-        word[..n].copy_from_slice(&cfg[off..off + n]);
-        u32::from_le_bytes(word)
+        config_word(&cfg, offset)
     }
 
     pub fn write_config(&mut self, offset: u64, value: u32) {
@@ -1322,14 +1330,7 @@ impl VirtioNetState {
         cfg[6..8].copy_from_slice(&VIRTIO_NET_S_LINK_UP.to_le_bytes());
         cfg[8..10].copy_from_slice(&1u16.to_le_bytes()); // one queue pair
         cfg[10..12].copy_from_slice(&VIRTIO_NET_MTU.to_le_bytes());
-        let off = offset as usize;
-        if off >= cfg.len() {
-            return 0;
-        }
-        let mut word = [0u8; 4];
-        let n = (cfg.len() - off).min(4);
-        word[..n].copy_from_slice(&cfg[off..off + n]);
-        u32::from_le_bytes(word)
+        config_word(&cfg, offset)
     }
 }
 
@@ -1781,14 +1782,7 @@ impl VirtioSndState {
         cfg[4..8].copy_from_slice(&(self.streams.len() as u32).to_le_bytes());
         cfg[8..12].copy_from_slice(&1u32.to_le_bytes()); // 1 chmap
         cfg[12..16].copy_from_slice(&0u32.to_le_bytes()); // 0 controls
-        let off = offset as usize;
-        if off >= cfg.len() {
-            return 0;
-        }
-        let mut word = [0u8; 4];
-        let n = (cfg.len() - off).min(4);
-        word[..n].copy_from_slice(&cfg[off..off + n]);
-        u32::from_le_bytes(word)
+        config_word(&cfg, offset)
     }
 
     /// Switch the backend. Leaving a WAV backend finalizes

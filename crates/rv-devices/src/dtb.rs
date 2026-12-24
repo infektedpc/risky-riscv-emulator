@@ -117,19 +117,19 @@ impl DtbBuilder {
     }
 
     pub fn prop_u32(&mut self, name: &str, values: &[u32]) {
-        let off = self.string_off(name);
-        let mut data = Vec::new();
-        for v in values {
-            data.extend_from_slice(&v.to_be_bytes());
-        }
-        self.prop(name, &data, off);
+        self.prop_cells(name, values.iter().map(|v| v.to_be_bytes()));
     }
 
     pub fn prop_u64(&mut self, name: &str, values: &[u64]) {
+        self.prop_cells(name, values.iter().map(|v| v.to_be_bytes()));
+    }
+
+    /// One big-endian cell-list property, whatever the cell width.
+    fn prop_cells<const N: usize>(&mut self, name: &str, cells: impl Iterator<Item = [u8; N]>) {
         let off = self.string_off(name);
         let mut data = Vec::new();
-        for v in values {
-            data.extend_from_slice(&v.to_be_bytes());
+        for cell in cells {
+            data.extend_from_slice(&cell);
         }
         self.prop(name, &data, off);
     }

@@ -485,6 +485,34 @@ pub struct WatchpointHit {
     pub kind: WatchpointKind,
 }
 
+/// Record a data access against the installed watchpoints: the
+/// first matching watchpoint latches a hit (later accesses in the
+/// same step do not overwrite it), only while enabled. Callers
+/// invoke this only after the access succeeded, so a faulting
+/// access never latches. The one rule both buses
+/// ([`FlatMemory`], [`Sv39Memory`]) share.
+fn note_watchpoint_access(
+    enabled: bool,
+    watchpoints: &[Watchpoint],
+    hit: &mut Option<WatchpointHit>,
+    addr: u64,
+    len: u64,
+    kind: WatchpointKind,
+) {
+    if !enabled || hit.is_some() {
+        return;
+    }
+    for wp in watchpoints {
+        if wp.matches(addr, len, kind) {
+            *hit = Some(WatchpointHit {
+                addr: wp.addr,
+                kind: wp.kind,
+            });
+            return;
+        }
+    }
+}
+
 /// Physical Memory Protection (Stage 8) with Smepmp: 16
 /// entries, as in the privileged spec §3.7 plus the Smepmp
 /// `mseccfg` enhancements (MML/MMWP/RLB).
@@ -1297,24 +1325,17 @@ impl FlatMemory {
         }
     }
 
-    /// Record a data access against the installed watchpoints:
-    /// the first matching watchpoint latches a hit (later
-    /// accesses in the same step do not overwrite it). Called
-    /// only after the access succeeded, so a faulting access
-    /// never latches.
+    /// Record a data access against the installed watchpoints
+    /// (see [`note_watchpoint_access`]).
     fn note_access(&mut self, addr: u64, len: u64, kind: WatchpointKind) {
-        if !self.watch_enabled || self.watch_hit.is_some() {
-            return;
-        }
-        for wp in &self.watchpoints {
-            if wp.matches(addr, len, kind) {
-                self.watch_hit = Some(WatchpointHit {
-                    addr: wp.addr,
-                    kind: wp.kind,
-                });
-                return;
-            }
-        }
+        note_watchpoint_access(
+            self.watch_enabled,
+            &self.watchpoints,
+            &mut self.watch_hit,
+            addr,
+            len,
+            kind,
+        );
     }
 
     pub fn base(&self) -> u64 {
@@ -1988,21 +2009,16 @@ impl<B: MemoryBus> Sv39Memory<B> {
     }
 
     /// Record a data access against the installed watchpoints
-    /// (same rule as [`FlatMemory`]: first match latches, only
-    /// after the access succeeded, and only while enabled).
+    /// (see [`note_watchpoint_access`]).
     fn note_access(&mut self, addr: u64, len: u64, kind: WatchpointKind) {
-        if !self.watch_enabled || self.watch_hit.is_some() {
-            return;
-        }
-        for wp in &self.watchpoints {
-            if wp.matches(addr, len, kind) {
-                self.watch_hit = Some(WatchpointHit {
-                    addr: wp.addr,
-                    kind: wp.kind,
-                });
-                return;
-            }
-        }
+        note_watchpoint_access(
+            self.watch_enabled,
+            &self.watchpoints,
+            &mut self.watch_hit,
+            addr,
+            len,
+            kind,
+        );
     }
 
     /// Translation-state tag for the block cache (Stage 6):

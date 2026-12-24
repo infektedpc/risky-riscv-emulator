@@ -478,7 +478,7 @@ impl<B: MemoryBus> Cpu<B> {
     /// cases (a value whose f32 rounding and f16 rounding disagree),
     /// the same class of caveat as FDIV/FSQRT in this file.
     fn fcvt_f16_from_f64(&mut self, a: f64, rtz: bool) -> u16 {
-        let f = fcvt_f32_from_f64(a, rtz);
+        let f = fcvt_f32_from_exact(a, rtz);
         self.fcvt_f16_from_f32(f, rtz)
     }
 
@@ -2928,7 +2928,7 @@ impl<B: MemoryBus> Cpu<B> {
                             }
                             F32_QNAN
                         } else {
-                            let r = fcvt_f32_from_f64(a, rtz);
+                            let r = fcvt_f32_from_exact(a, rtz);
                             // OF/UF/NX via the f32 result: reuse the
                             // f32 flag helper with the exact f64
                             // value (hi = a).
@@ -3056,10 +3056,10 @@ impl<B: MemoryBus> Cpu<B> {
                 let x = self.reg(rs1);
                 let rtz = self.rm_is_rtz(funct3);
                 let (exact, r) = match rs2 {
-                    0 => (x as i32 as f64, fcvt_f32_from_int(x as i32 as f64, rtz)),
-                    1 => (x as u32 as f64, fcvt_f32_from_int(x as u32 as f64, rtz)),
-                    2 => (x as i64 as f64, fcvt_f32_from_int(x as i64 as f64, rtz)),
-                    3 => (x as f64, fcvt_f32_from_int(x as f64, rtz)),
+                    0 => (x as i32 as f64, fcvt_f32_from_exact(x as i32 as f64, rtz)),
+                    1 => (x as u32 as f64, fcvt_f32_from_exact(x as u32 as f64, rtz)),
+                    2 => (x as i64 as f64, fcvt_f32_from_exact(x as i64 as f64, rtz)),
+                    3 => (x as f64, fcvt_f32_from_exact(x as f64, rtz)),
                     _ => return Err(self.illegal(raw)),
                 };
                 if (r as f64) != exact {
@@ -3903,9 +3903,12 @@ fn fmax_f32(a: f32, b: f32) -> f32 {
     }
 }
 
-/// Convert an exact integer (as f64) to f32: RNE by default, RTZ
-/// truncates toward zero (one ulp step when RNE rounded away from zero).
-fn fcvt_f32_from_int(exact: f64, rtz: bool) -> f32 {
+/// Convert an exact value held in f64 (an integer, or an f64 operand)
+/// to f32: RNE by default, RTZ truncates toward zero (one ulp step
+/// when RNE rounded away from zero). The one conversion both the
+/// FCVT-from-int and FCVT.S.D paths use; NaN/infinite inputs are
+/// handled by the callers.
+fn fcvt_f32_from_exact(exact: f64, rtz: bool) -> f32 {
     let r = exact as f32;
     if !rtz {
         return r;
@@ -4190,7 +4193,8 @@ fn two_prod(a: f64, b: f64) -> (f64, f64) {
     (p, e)
 }
 
-/// FMIN.D with the spec's signed-zero rule (FMIN(-0, +0) = -0) and
+/// FMIN.D (and vector vfmin, which works on f64 values) with the
+/// spec's signed-zero rule (FMIN(-0, +0) = -0) and
 /// NaN rule (a NaN operand yields the other operand; both NaN yields
 /// NaN). Signaling NaNs are handled by the caller.
 fn fmin_f64(a: f64, b: f64) -> f64 {
@@ -4213,7 +4217,7 @@ fn fmin_f64(a: f64, b: f64) -> f64 {
     }
 }
 
-/// FMAX.D with the spec's signed-zero rule (FMAX(-0, +0) = +0) and
+/// FMAX.D (and vector vfmax) with the spec's signed-zero rule (FMAX(-0, +0) = +0) and
 /// NaN rule (a NaN operand yields the other operand; both NaN yields
 /// NaN).
 fn fmax_f64(a: f64, b: f64) -> f64 {
@@ -4233,24 +4237,6 @@ fn fmax_f64(a: f64, b: f64) -> f64 {
         a
     } else {
         b
-    }
-}
-
-/// Convert an f64 to f32: RNE by default, RTZ truncates toward zero
-/// (one ulp step when RNE rounded away from zero). Mirrors
-/// [`fcvt_f32_from_int`]; NaN/infinite inputs are handled by the
-/// caller.
-fn fcvt_f32_from_f64(exact: f64, rtz: bool) -> f32 {
-    let r = exact as f32;
-    if !rtz {
-        return r;
-    }
-    if (r as f64) > exact {
-        r.next_down()
-    } else if (r as f64) < exact {
-        r.next_up()
-    } else {
-        r
     }
 }
 
@@ -6348,8 +6334,8 @@ impl<B: MemoryBus> Cpu<B> {
                     }
                     (av / bv, false)
                 }
-                0b000100 => (v_fmin(av, bv), false),
-                0b000110 => (v_fmax(av, bv), false),
+                0b000100 => (fmin_f64(av, bv), false),
+                0b000110 => (fmax_f64(av, bv), false),
                 0b001000 => {
                     // vfsgnj: sign of vs1 (b), magnitude of vs2 (a).
                     let bits = (b[i] & (1u64 << (sew - 1))) | (a[i] & !(1u64 << (sew - 1)));
@@ -6789,8 +6775,8 @@ impl<B: MemoryBus> Cpu<B> {
             acc = match funct6 {
                 0b000001 | 0b110001 => acc + e,
                 0b000011 | 0b110011 => acc + e,
-                0b000101 => v_fmin(acc, e),
-                _ => v_fmax(acc, e),
+                0b000101 => fmin_f64(acc, e),
+                _ => fmax_f64(acc, e),
             };
         }
         self.vec.set_elem(
@@ -6801,50 +6787,6 @@ impl<B: MemoryBus> Cpu<B> {
         );
         self.vec.vstart = 0;
         Ok(())
-    }
-}
-
-/// fmin with the spec's NaN and signed-zero rules (the scalar
-/// FP code has the same helpers for f32/f64; this one works on
-/// f64 values, which is what the vector FP path uses).
-fn v_fmin(a: f64, b: f64) -> f64 {
-    if a.is_nan() {
-        return b;
-    }
-    if b.is_nan() {
-        return a;
-    }
-    if a == b {
-        if a == 0.0 && (a.is_sign_negative() || b.is_sign_negative()) {
-            -0.0
-        } else {
-            a
-        }
-    } else if a < b {
-        a
-    } else {
-        b
-    }
-}
-
-/// fmax with the spec's NaN and signed-zero rules.
-fn v_fmax(a: f64, b: f64) -> f64 {
-    if a.is_nan() {
-        return b;
-    }
-    if b.is_nan() {
-        return a;
-    }
-    if a == b {
-        if a == 0.0 && (!a.is_sign_negative() || !b.is_sign_negative()) {
-            0.0
-        } else {
-            a
-        }
-    } else if a > b {
-        a
-    } else {
-        b
     }
 }
 

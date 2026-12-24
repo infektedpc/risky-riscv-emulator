@@ -382,24 +382,10 @@ impl Ram {
         true
     }
 
-    /// Copy `data` into RAM at `addr` — the non-allocating form
-    /// of `write_slice`, for the translating bus's RAM fast path.
-    /// False if any part falls outside RAM (nothing is written).
-    /// Callers that need LR/SC invalidation must do it
-    /// themselves (see `SharedBus::write_ram`).
-    pub fn copy_in(&self, addr: u64, data: &[u8]) -> bool {
-        let off = match self.offset_len(addr, data.len()) {
-            Some(o) => o,
-            None => return false,
-        };
-        for (i, b) in data.iter().enumerate() {
-            self.data[off + i].store(*b, Ordering::Relaxed);
-        }
-        true
-    }
-
     /// Copy `data` into RAM at `addr`; false if any part falls
-    /// outside RAM (nothing is written then).
+    /// outside RAM (nothing is written then). Callers that need
+    /// LR/SC invalidation must do it themselves (see
+    /// `SharedBus::write_ram`).
     pub fn write_slice(&self, addr: u64, data: &[u8]) -> bool {
         let off = match self.offset_len(addr, data.len()) {
             Some(o) => o,
@@ -2085,7 +2071,7 @@ impl MemoryBus for SharedBus {
     }
 
     fn write_ram(&mut self, addr: u64, data: &[u8]) -> bool {
-        if self.0.ram.copy_in(addr, data) {
+        if self.0.ram.write_slice(addr, data) {
             self.invalidate_for_store(addr, data.len() as u64);
             true
         } else {
