@@ -3,7 +3,7 @@ name = "rv64-emu-gui"
 version = "0.1.0"
 edition = "2021"
 description = "libcosmic GUI frontend for rv64-emu, the Rust RISC-V emulator for Linux (Wayland only)"
-license = "MIT OR Apache-2.0"
+license = "GPL-3.0-or-later"
 
 [dependencies]
 # libcosmic pinned exactly like Pluto (rev ecc5fe4), but WITHOUT the "x11"

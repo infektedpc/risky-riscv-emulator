@@ -3,7 +3,7 @@ name = "rv-cli"
 version = "0.1.0"
 edition = "2021"
 description = "Command-line runner for rv64-emu (Round 2)"
-license = "MIT OR Apache-2.0"
+license = "GPL-3.0-or-later"
 
 [dependencies]
 rv-core = { path = "../rv-core" }
