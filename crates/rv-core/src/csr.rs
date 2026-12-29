@@ -28,9 +28,17 @@
 //!   they hold whatever software writes and never increment on
 //!   their own (no event is counted), so `scountovf` (0xDA0)
 //!   reads 0 — a counter never overflows — and the LCOF
-//!   interrupt (mip bit 13) never fires. `mcountinhibit`
-//!   (0x320) is plain storage; inhibiting a non-counting
-//!   counter is a no-op. `cycle`/`time`/`instret` stay live.
+//!   interrupt (mip bit 13) never fires. `mcycle` (0xB00) /
+//!   `minstret` (0xB02) are the M-mode views of the live
+//!   `cycle`/`instret` counters: reads alias them and guest
+//!   writes move them (the write-through lives in
+//!   `Cpu::execute_csr`, which owns the counters; this file
+//!   ignores array writes to them). `mcountinhibit` (0x320)
+//!   CY (bit 0) / IR (bit 2) freeze `mcycle`/`minstret`
+//!   (enforced in `Cpu::add_cycles`/`add_instret`); TM
+//!   (bit 1) is read-only zero — `time` cannot be inhibited —
+//!   and the HPM bits are plain storage (inhibiting a
+//!   non-counting counter is a no-op).
 //! * Counter-enable gating (Zihpm / Sscounterenw, Stage 6):
 //!   `mcounteren` resets to all-ones (the platform choice here,
 //!   as in OpenSBI: S-mode may read every counter unless M
@@ -41,7 +49,25 @@
 //!   enforced in `Cpu::execute_csr`, not here — this file only
 //!   stores the enable registers.
 //! * `sstatus` is a masked view of `mstatus` (`SSTATUS_MASK`); `sie` /
-//!   `sip` are masked views of `mie` / `mip`.
+//!   `sip` are masked views of `mie` / `mip`. `mie`/`mip` are WARL:
+//!   only implemented interrupt bits stick (LCOFI reads zero —
+//!   Sscofpmf is not claimable), a guest `mip` write touches only
+//!   SSIP/SEIP (the hardware-driven bits are read-only there), and
+//!   `sip.SSIP` aliases `mip.SSIP` in both directions. `hideleg`
+//!   takes only the VS interrupt bits, and `mtvec`/`stvec`/`vstvec`
+//!   MODE legalizes a reserved value (2/3) to direct. `hedeleg`
+//!   takes only the VS-delegatable exceptions (ecall HS/VS/M,
+//!   double-trap, guest-page/virtual-instruction causes are
+//!   read-only zero); `hgeie`/`hgeip` implement GEILEN=31
+//!   (bits 31:1, matching sail.json) and `hstatus`.VGEIN is
+//!   WLRL 0..=31 — SGEIP (`hgeip & hgeie`) and VSEIP (the
+//!   `hgeip` bit VGEIN selects) are derived in `hip`/`vsip`
+//!   reads and in the CPU's `effective_mip`, so both can
+//!   actually be taken. `mstatus` writes stick only in
+//!   implemented fields (WPRI and UBE/SBE/MBE read zero,
+//!   little-endian only; UXL/SXL fixed 2; MPP=2 legalizes to
+//!   U), and `sstatus`/`vsstatus` writes cannot move UXL or
+//!   set SD.
 //! * `fcsr` is the packed view of `fflags` + `frm`.
 //! * `misa`, `mhartid`, `mvendorid`, `marchid`, `mimpid` ignore writes.
 //! * `cycle` / `time` / `instret` read the live counters, never the array.
@@ -215,6 +241,16 @@ pub const CSR_MVENDORID: u16 = 0xf11;
 pub const CSR_MARCHID: u16 = 0xf12;
 pub const CSR_MIMPID: u16 = 0xf13;
 pub const CSR_MHARTID: u16 = 0xf14;
+/// `mcycle` / `minstret`: the M-mode read/write views of the
+/// live `cycle` / `instret` counters (see module docs).
+pub const CSR_MCYCLE: u16 = 0xb00;
+pub const CSR_MINSTRET: u16 = 0xb02;
+/// Writable `mcountinhibit` bits: 32 bits with TM (bit 1)
+/// read-only zero.
+pub const MCOUNTINHIBIT_MASK: u64 = 0xffff_fffd;
+/// `mcountinhibit` CY / IR: freeze `mcycle` / `minstret`.
+pub const MCOUNTINHIBIT_CY: u64 = 1 << 0;
+pub const MCOUNTINHIBIT_IR: u64 = 1 << 2;
 pub const CSR_CYCLE: u16 = 0xc00;
 pub const CSR_TIME: u16 = 0xc01;
 pub const CSR_INSTRET: u16 = 0xc02;
@@ -343,6 +379,65 @@ pub const MIP_LCOF: u64 = 1 << 13;
 pub const HIE_MASK: u64 = MIP_VSSIP | MIP_VSTIP | MIP_VSEIP | MIP_SGEIP;
 /// hvip mask: only the VS bits are writable there.
 pub const HVIP_MASK: u64 = MIP_VSSIP | MIP_VSTIP | MIP_VSEIP;
+/// Implemented interrupt bits in `mie`/`mip`: SS/MS/ST/MT/SE/ME
+/// plus the hypervisor VS bits and SGEI. LCOFI (bit 13) is
+/// excluded — Sscofpmf is not claimable (the HPM counters do
+/// not count), so the bit reads zero and never fires.
+pub const MIE_MASK: u64 = MIP_SSIP
+    | MIP_VSSIP
+    | MIP_MSIP
+    | MIP_STIP
+    | MIP_VSTIP
+    | MIP_MTIP
+    | MIP_SEIP
+    | MIP_VSEIP
+    | MIP_MEIP
+    | MIP_SGEIP;
+/// Guest-writable `mip` bits: SSIP and SEIP. Every other
+/// implemented bit is hardware-driven (CLINT/PLIC/Sstc/hvip/
+/// hgeip) and read-only to a guest `mip` write.
+pub const MIP_WRITABLE: u64 = MIP_SSIP | MIP_SEIP;
+/// Writable `hideleg` bits: only the VS interrupts (VSSI/VSTI/
+/// VSEI, bits 2/6/10) can be delegated to VS-mode.
+pub const HIDELEG_MASK: u64 = MIP_VSSIP | MIP_VSTIP | MIP_VSEIP;
+/// Writable `hedeleg` bits: the exceptions delegatable to
+/// VS-mode (0-8, 12, 13, 15, 18, 19). Ecall from HS/VS/M
+/// (9/10/11), double-trap (16), and the guest-page-fault /
+/// virtual-instruction causes (20-23) are read-only zero —
+/// only the hypervisor can handle those. Bit 0 is writable
+/// (sail.json `hedeleg_zero_writable`), matching ACT4 config.
+pub const HEDELEG_MASK: u64 = 0x000c_b1ff;
+/// Guest external interrupts implemented: GEILEN=31, matching
+/// sail.json. Bits GEILEN:1 exist in `hgeip`/`hgeie`; bit 0
+/// and bits above GEILEN are read-only zero.
+pub const GEILEN: u64 = 31;
+pub const HGEIE_MASK: u64 = 0xffff_fffe;
+pub const HGEIP_MASK: u64 = 0xffff_fffe;
+/// Writable `mstatus` bits: SIE/MIE/SPIE/MPIE/SPP/VS/MPP/FS/
+/// XS/MPRV/SUM/MXR/TVM/TW/TSR. Reserved/WPRI bits and the
+/// unimplemented endianness bits (UBE 6, SBE 36, MBE 37 —
+/// this hart is little-endian only) read zero. UXL/SXL are
+/// fixed at 2, SD is derived, MPV/GVA are trap-set (see the
+/// write arm), and MPP=2 legalizes to U.
+pub const MSTATUS_WRITABLE: u64 = MSTATUS_SIE
+    | MSTATUS_MIE
+    | MSTATUS_SPIE
+    | MSTATUS_MPIE
+    | (1 << MSTATUS_SPP_SHIFT)
+    | MSTATUS_VS_MASK
+    | MSTATUS_MPP_MASK
+    | MSTATUS_FS_MASK
+    | (0b11 << 15) // XS
+    | MSTATUS_MPRV
+    | MSTATUS_SUM
+    | MSTATUS_MXR
+    | MSTATUS_TVM
+    | MSTATUS_TW
+    | MSTATUS_TSR;
+/// Writable bits through the `sstatus`/`vsstatus` views:
+/// the S-visible subset of `MSTATUS_WRITABLE`. UXL and SD
+/// are visible in the view but read-only there.
+pub const SSTATUS_WRITABLE: u64 = SSTATUS_MASK & MSTATUS_WRITABLE;
 /// mstatus MPV (bit 39) / GVA (bit 38): set by the trap
 /// handler on a trap from VS/VU (or a guest-page fault);
 /// read-only to software — writes are dropped (see the
@@ -394,6 +489,8 @@ impl CsrFile {
         // U/S — Stage 2: the old all-zero reset made sstatus.UXL
         // read 0, which failed riscv-tests csr test 18).
         regs[CSR_MSTATUS as usize] = MSTATUS_RESET;
+        // vsstatus.UXL likewise resets to 2 (64-bit VU-mode).
+        regs[CSR_VSSTATUS as usize] = 2 << MSTATUS_UXL_SHIFT;
         // Sstc: stimecmp resets to all-ones (never pending).
         regs[CSR_STIMECMP as usize] = u64::MAX;
         // H (Stage 4): vstimecmp likewise resets to never pending.
@@ -403,6 +500,23 @@ impl CsrFile {
         // resets to 0 (U-mode reads fault until S enables them).
         regs[CSR_MCOUNTEREN as usize] = 0xffff_ffff;
         Self { regs }
+    }
+
+    /// True when a guest external interrupt is pending and
+    /// enabled for HS (`hgeip & hgeie` nonzero): hip.SGEIP.
+    pub fn guest_external_sgeip(&self) -> bool {
+        self.regs[CSR_HGEIP as usize] & HGEIP_MASK & self.regs[CSR_HGEIE as usize] & HGEIE_MASK != 0
+    }
+
+    /// True when `hstatus`.VGEIN selects a pending guest
+    /// external interrupt: hip.VSEIP from `hgeip` (VGEIN=0
+    /// selects none; the enable bits in `hgeie` do not gate
+    /// the VS-level signal).
+    pub fn guest_external_vseip(&self) -> bool {
+        let vgein = (self.regs[CSR_HSTATUS as usize] >> HSTATUS_VGEIN_SHIFT) & 0x3f;
+        vgein != 0
+            && vgein <= GEILEN
+            && self.regs[CSR_HGEIP as usize] & HGEIP_MASK & (1u64 << vgein) != 0
     }
 
     /// Read a CSR. `cycles`, `instret`, and `time` are the live counters
@@ -417,9 +531,18 @@ impl CsrFile {
             CSR_SSTATUS => with_sd(self.regs[CSR_MSTATUS as usize]) & SSTATUS_MASK,
             CSR_SIE => self.regs[CSR_MIE as usize] & (MIP_SSIP | MIP_STIP | MIP_SEIP),
             CSR_SIP => {
-                // SSIP is writable; STIP/SEIP are read-only mirrors of MIP.
-                let sip_w = self.regs[CSR_SIP as usize] & MIP_SSIP;
-                sip_w | (self.regs[CSR_MIP as usize] & (MIP_STIP | MIP_SEIP))
+                // SSIP is writable and aliases mip.SSIP (one bit,
+                // two views — a forwarded IPI set in mip reads
+                // back here); STIP/SEIP are read-only mirrors.
+                let ssip = (self.regs[CSR_SIP as usize] | self.regs[CSR_MIP as usize]) & MIP_SSIP;
+                ssip | (self.regs[CSR_MIP as usize] & (MIP_STIP | MIP_SEIP))
+            }
+            // Only implemented interrupt bits read back; reserved
+            // bits (incl. LCOFI) are zero even if a raw snapshot
+            // restore set them. mip.SSIP also reflects sip.SSIP.
+            CSR_MIE => self.regs[CSR_MIE as usize] & MIE_MASK,
+            CSR_MIP => {
+                (self.regs[CSR_MIP as usize] | (self.regs[CSR_SIP as usize] & MIP_SSIP)) & MIE_MASK
             }
             // Hypervisor (Stage 4): vsstatus is independent
             // storage, masked like sstatus; vsie/vsip are the
@@ -432,23 +555,38 @@ impl CsrFile {
             CSR_VSSTATUS => with_sd(self.regs[CSR_VSSTATUS as usize]) & VSSTATUS_MASK,
             CSR_VSIE => (self.regs[CSR_MIE as usize] >> 1) & (MIP_SSIP | MIP_STIP | MIP_SEIP),
             CSR_VSIP => {
-                let hip = (self.regs[CSR_MIP as usize] | self.regs[CSR_HVIP as usize])
+                let mut hip = (self.regs[CSR_MIP as usize] | self.regs[CSR_HVIP as usize])
                     & (MIP_VSSIP | MIP_VSTIP | MIP_VSEIP);
+                if self.guest_external_vseip() {
+                    hip |= MIP_VSEIP;
+                }
                 (hip >> 1) & (MIP_SSIP | MIP_STIP | MIP_SEIP)
             }
             CSR_HIE => self.regs[CSR_MIE as usize] & HIE_MASK,
             CSR_HIP => {
                 let mut hip = (self.regs[CSR_MIP as usize] | self.regs[CSR_HVIP as usize])
                     & (MIP_VSSIP | MIP_VSTIP | MIP_VSEIP);
-                if self.regs[CSR_HGEIP as usize] & self.regs[CSR_HGEIE as usize] != 0 {
+                if self.guest_external_vseip() {
+                    hip |= MIP_VSEIP;
+                }
+                if self.regs[CSR_HGEIP as usize]
+                    & HGEIP_MASK
+                    & self.regs[CSR_HGEIE as usize]
+                    & HGEIE_MASK
+                    != 0
+                {
                     hip |= MIP_SGEIP;
                 }
                 hip
             }
             CSR_HVIP => self.regs[CSR_HVIP as usize] & HVIP_MASK,
-            CSR_CYCLE => cycles,
+            CSR_HEDELEG => self.regs[CSR_HEDELEG as usize] & HEDELEG_MASK,
+            CSR_HGEIE => self.regs[CSR_HGEIE as usize] & HGEIE_MASK,
+            CSR_HGEIP => self.regs[CSR_HGEIP as usize] & HGEIP_MASK,
+            CSR_CYCLE | CSR_MCYCLE => cycles,
             CSR_TIME => time,
-            CSR_INSTRET => instret,
+            CSR_INSTRET | CSR_MINSTRET => instret,
+            CSR_MCOUNTINHIBIT => self.regs[csr as usize] & MCOUNTINHIBIT_MASK,
             // Zihpm: hpmcounter3-31 read back the M counter of
             // the same number (the counters are non-counting
             // storage — see the module docs).
@@ -542,8 +680,11 @@ impl CsrFile {
     pub fn write(&mut self, csr: u16, value: u64) {
         match csr {
             CSR_SSTATUS => {
+                // Only the writable S bits move; UXL/SD are
+                // read-only in this view.
                 let cur = self.regs[CSR_MSTATUS as usize];
-                self.regs[CSR_MSTATUS as usize] = (cur & !SSTATUS_MASK) | (value & SSTATUS_MASK);
+                self.regs[CSR_MSTATUS as usize] =
+                    (cur & !SSTATUS_WRITABLE) | (value & SSTATUS_WRITABLE);
             }
             CSR_SIE => {
                 let cur = self.regs[CSR_MIE as usize];
@@ -551,7 +692,16 @@ impl CsrFile {
                     | (value & (MIP_SSIP | MIP_STIP | MIP_SEIP));
             }
             CSR_SIP => {
+                // sip.SSIP aliases mip.SSIP: keep both storages
+                // in sync so clearing sip (the S-mode IPI handler
+                // path) also drops a mip-forwarded SSIP instead
+                // of leaving it pending to retake after SRET.
                 self.regs[CSR_SIP as usize] = value & MIP_SSIP;
+                let mip = self.regs[CSR_MIP as usize];
+                self.regs[CSR_MIP as usize] = (mip & !MIP_SSIP) | (value & MIP_SSIP);
+            }
+            CSR_MIE => {
+                self.regs[CSR_MIE as usize] = value & MIE_MASK;
             }
             // Hypervisor (Stage 4) writes, mirroring the reads
             // above. vsie writes the VS bits of mie (shifted up
@@ -561,7 +711,8 @@ impl CsrFile {
             // trap-set GVA/SPV/SPVP bits.
             CSR_VSSTATUS => {
                 let cur = self.regs[CSR_VSSTATUS as usize];
-                self.regs[CSR_VSSTATUS as usize] = (cur & !VSSTATUS_MASK) | (value & VSSTATUS_MASK);
+                self.regs[CSR_VSSTATUS as usize] =
+                    (cur & !SSTATUS_WRITABLE) | (value & SSTATUS_WRITABLE);
             }
             CSR_VSIE => {
                 let cur = self.regs[CSR_MIE as usize];
@@ -581,10 +732,17 @@ impl CsrFile {
                 self.regs[CSR_HVIP as usize] = value & HVIP_MASK;
             }
             CSR_HSTATUS => {
+                // VGEIN is WLRL 0..=GEILEN; a larger write
+                // legalizes to GEILEN.
+                let vgein = ((value >> HSTATUS_VGEIN_SHIFT) & 0x3f).min(GEILEN);
+                let value =
+                    (value & !(0x3f << HSTATUS_VGEIN_SHIFT)) | (vgein << HSTATUS_VGEIN_SHIFT);
                 let cur = self.regs[CSR_HSTATUS as usize];
                 self.regs[CSR_HSTATUS as usize] =
                     (cur & !HSTATUS_WRITABLE) | (value & HSTATUS_WRITABLE);
             }
+            CSR_HEDELEG => self.regs[csr as usize] = value & HEDELEG_MASK,
+            CSR_HGEIE => self.regs[csr as usize] = value & HGEIE_MASK,
             CSR_HGATP | CSR_VSATP => {
                 // WARL: Bare (0), Sv39x4/Sv39 (8), Sv48x4/Sv48
                 // (9). Other modes are ignored, like satp.
@@ -603,14 +761,20 @@ impl CsrFile {
             CSR_FFLAGS => self.regs[CSR_FFLAGS as usize] = value & 0x1f,
             CSR_FRM => self.regs[CSR_FRM as usize] = value & 0x7,
             CSR_MSTATUS => {
-                // WARL: UXL/SXL only support 2 (64-bit) on this
-                // machine; any other value written is clamped
-                // back to 2 (real hardware does the same).
-                // MPV/GVA (bits 39/38) are trap-set read-only:
-                // software writes to them are dropped.
-                let value = (value & !((0b11 << MSTATUS_UXL_SHIFT) | (0b11 << MSTATUS_SXL_SHIFT)))
-                    | MSTATUS_RESET;
-                self.regs[CSR_MSTATUS as usize] = value & !(MSTATUS_MPV | MSTATUS_GVA);
+                // WARL: only implemented fields stick (reserved/
+                // WPRI and the unimplemented UBE/SBE/MBE
+                // endianness bits read zero — little-endian
+                // only). UXL/SXL only support 2 (64-bit); any
+                // other value written is clamped back to 2.
+                // MPP=2 is reserved and legalizes to U (the
+                // lowest implemented mode). MPV/GVA (bits
+                // 39/38) are trap-set read-only: software
+                // writes to them are dropped.
+                let mut value = (value & MSTATUS_WRITABLE) | MSTATUS_RESET;
+                if (value >> MSTATUS_MPP_SHIFT) & 0b11 == 2 {
+                    value &= !MSTATUS_MPP_MASK;
+                }
+                self.regs[CSR_MSTATUS as usize] = value;
             }
             CSR_SATP => {
                 // WARL: Bare (0), Sv39 (8), Sv48 (9). See the module docs.
@@ -620,11 +784,18 @@ impl CsrFile {
                 }
             }
             CSR_MIP => {
-                // Sstc: STIP is read-only in mip (it is derived from
-                // stimecmp); a guest write to that bit is dropped.
-                // The CLINT drives the stored STIP bit through
-                // raw_write, not through here.
-                self.regs[CSR_MIP as usize] = value & !MIP_STIP;
+                // Only SSIP/SEIP are guest-writable in mip. The
+                // hardware-driven bits (MSIP/MTIP/MEIP from the
+                // CLINT/PLIC, STIP derived from stimecmp under
+                // Sstc, the VS bits from hvip, SGEIP from hgeip)
+                // are read-only here: a guest write can neither
+                // set them nor clear a pending one. Devices drive
+                // them through raw_write, not through here.
+                // SSIP stays in sync with its sip alias.
+                let cur = self.regs[CSR_MIP as usize];
+                self.regs[CSR_MIP as usize] =
+                    (cur & MIE_MASK & !MIP_WRITABLE) | (value & MIP_WRITABLE);
+                self.regs[CSR_SIP as usize] = value & MIP_SSIP;
             }
             // Zihpm: the counter-enable registers are 32-bit
             // (WARL); only the low 32 bits are stored.
@@ -703,13 +874,23 @@ impl CsrFile {
             // reserved bits read as zero.
             CSR_MEDELEG => self.regs[csr as usize] = value & MEDELEG_MASK,
             CSR_MIDELEG => self.regs[csr as usize] = value & MIDELEG_MASK,
+            CSR_HIDELEG => self.regs[csr as usize] = value & HIDELEG_MASK,
+            // Trap-vector MODE is WARL: 0 (direct) and 1
+            // (vectored) are the only legal values, so a reserved
+            // mode (2/3) legalizes to direct; BASE is preserved.
+            CSR_MTVEC | CSR_STVEC | CSR_VSTVEC => {
+                self.regs[csr as usize] = (value & !0x3) | if value & 0x3 == 1 { 1 } else { 0 };
+            }
             // IALIGN=16: epc bit 0 is read-only zero.
             CSR_MEPC | CSR_SEPC | CSR_VSEPC => self.regs[csr as usize] = value & !1,
             // Read-only in practice: writes are ignored, not faults.
             CSR_MISA | CSR_MHARTID | CSR_MVENDORID | CSR_MARCHID | CSR_MIMPID | CSR_SCOUNTOVF => {}
             // Counters read the live values; writes to the array would be
-            // invisible, so ignore them outright.
-            CSR_CYCLE | CSR_TIME | CSR_INSTRET => {}
+            // invisible, so ignore them outright. Guest writes to
+            // mcycle/minstret are applied to the live counters by
+            // `Cpu::execute_csr` before it calls here.
+            CSR_CYCLE | CSR_TIME | CSR_INSTRET | CSR_MCYCLE | CSR_MINSTRET => {}
+            CSR_MCOUNTINHIBIT => self.regs[csr as usize] = value & MCOUNTINHIBIT_MASK,
             _ => self.regs[csr as usize] = value,
         }
     }
@@ -777,13 +958,15 @@ mod tests {
         let mut csrs = CsrFile::new();
         csrs.raw_write(CSR_MSTATUS, u64::MAX);
         assert_eq!(csrs.read(CSR_SSTATUS, 0, 0, 0), SSTATUS_MASK);
-        // Writing sstatus only touches the S bits; M-only bits stay.
+        // Writing sstatus only touches the writable S bits;
+        // M-only bits stay, and UXL/SD are read-only in the
+        // view (a write of all-ones must not move UXL to 3).
         csrs.raw_write(CSR_MSTATUS, 0);
         csrs.write(CSR_SSTATUS, u64::MAX);
-        assert_eq!(csrs.raw(CSR_MSTATUS), SSTATUS_MASK);
+        assert_eq!(csrs.raw(CSR_MSTATUS), SSTATUS_WRITABLE);
         csrs.raw_write(CSR_MSTATUS, MSTATUS_MIE);
         csrs.write(CSR_SSTATUS, u64::MAX);
-        assert_eq!(csrs.raw(CSR_MSTATUS), MSTATUS_MIE | SSTATUS_MASK);
+        assert_eq!(csrs.raw(CSR_MSTATUS), MSTATUS_MIE | SSTATUS_WRITABLE);
         // Writing sstatus must not touch the M-only bits.
         csrs.raw_write(CSR_MSTATUS, 0);
         csrs.write(CSR_SSTATUS, 1 << 7); // MPIE is not in sstatus
@@ -894,6 +1077,14 @@ mod tests {
         assert_eq!(csrs.read(CSR_CYCLE, 111, 222, 333), 111);
         assert_eq!(csrs.read(CSR_TIME, 111, 222, 333), 333);
         assert_eq!(csrs.read(CSR_INSTRET, 111, 222, 333), 222);
+        // mcycle/minstret alias the same live counters.
+        assert_eq!(csrs.read(CSR_MCYCLE, 111, 222, 333), 111);
+        assert_eq!(csrs.read(CSR_MINSTRET, 111, 222, 333), 222);
+        // mcountinhibit: TM (bit 1) and the high half are
+        // read-only zero; CY/IR/HPM bits store.
+        let mut csrs = csrs;
+        csrs.write(CSR_MCOUNTINHIBIT, u64::MAX);
+        assert_eq!(csrs.read(CSR_MCOUNTINHIBIT, 0, 0, 0), 0xffff_fffd);
     }
 
     #[test]
@@ -961,6 +1152,126 @@ mod tests {
     }
 
     #[test]
+    fn mie_mip_hideleg_writes_are_warl_masked() {
+        // mie: only implemented interrupt enables stick (SS/MS/ST/
+        // MT/SE/ME + VS + SGEI; LCOFI bit 13 stays zero — Sscofpmf
+        // is not claimable, the HPM counters do not count).
+        let mut csrs = CsrFile::new();
+        csrs.write(CSR_MIE, u64::MAX);
+        assert_eq!(csrs.read(CSR_MIE, 0, 0, 0), MIE_MASK);
+        assert_eq!(csrs.read(CSR_MIE, 0, 0, 0) & MIP_LCOF, 0);
+        // mip: SSIP/SEIP are the guest-writable bits; the
+        // hardware-driven bits (MSIP/MTIP/MEIP/STIP/VS/SGEIP) are
+        // read-only to a guest write — it can neither set them
+        // nor clear a pending one.
+        let mut csrs = CsrFile::new();
+        csrs.write(CSR_MIP, u64::MAX);
+        assert_eq!(csrs.read(CSR_MIP, 0, 0, 0), MIP_SSIP | MIP_SEIP);
+        csrs.raw_write(CSR_MIP, MIP_MTIP | MIP_MEIP | MIP_STIP);
+        csrs.write(CSR_MIP, 0);
+        assert_eq!(
+            csrs.read(CSR_MIP, 0, 0, 0),
+            MIP_MTIP | MIP_MEIP | MIP_STIP,
+            "guest mip write must not clear hardware pending bits"
+        );
+        // hideleg: only the VS interrupts (2/6/10) delegate to VS.
+        csrs.write(CSR_HIDELEG, u64::MAX);
+        assert_eq!(csrs.raw(CSR_HIDELEG), HIDELEG_MASK);
+    }
+
+    #[test]
+    fn sip_ssip_aliases_mip_ssip() {
+        // sip.SSIP and mip.SSIP are one bit: a forwarded IPI set
+        // in mip must read back in sip, and the S-mode handler
+        // clearing sip.SSIP must clear mip.SSIP too (otherwise
+        // the SSI retakes forever after SRET).
+        let mut csrs = CsrFile::new();
+        csrs.raw_write(CSR_MIP, MIP_SSIP);
+        assert_ne!(csrs.read(CSR_SIP, 0, 0, 0) & MIP_SSIP, 0);
+        csrs.write(CSR_SIP, 0);
+        assert_eq!(csrs.read(CSR_MIP, 0, 0, 0) & MIP_SSIP, 0);
+        // And the other direction: setting sip.SSIP shows in mip.
+        csrs.write(CSR_SIP, MIP_SSIP);
+        assert_ne!(csrs.read(CSR_MIP, 0, 0, 0) & MIP_SSIP, 0);
+        csrs.write(CSR_MIP, 0);
+        assert_eq!(csrs.read(CSR_SIP, 0, 0, 0) & MIP_SSIP, 0);
+    }
+
+    #[test]
+    fn tvec_mode_is_warl() {
+        // MODE 0 (direct) and 1 (vectored) are the only legal
+        // values; a reserved mode (2/3) legalizes to direct and
+        // the BASE bits are preserved.
+        let mut csrs = CsrFile::new();
+        for csr in [CSR_MTVEC, CSR_STVEC, CSR_VSTVEC] {
+            csrs.write(csr, 0x8001);
+            assert_eq!(csrs.raw(csr), 0x8001);
+            csrs.write(csr, 0x8002);
+            assert_eq!(csrs.raw(csr), 0x8000);
+            csrs.write(csr, 0x8003);
+            assert_eq!(csrs.raw(csr), 0x8000);
+            csrs.write(csr, 0x8000);
+            assert_eq!(csrs.raw(csr), 0x8000);
+        }
+    }
+
+    #[test]
+    fn hedeleg_hgeie_mstatus_writes_are_warl_masked() {
+        // hedeleg: only exceptions delegatable to VS stick
+        // (0-8, 12, 13, 15, 18, 19). Ecall from HS/VS/M
+        // (9/10/11), double-trap (16), and the guest-page /
+        // virtual-instruction causes (20-23) are read-only
+        // zero — a hypervisor writing all-ones must not be
+        // able to delegate them into the guest.
+        let mut csrs = CsrFile::new();
+        csrs.write(CSR_HEDELEG, u64::MAX);
+        assert_eq!(csrs.read(CSR_HEDELEG, 0, 0, 0), 0x000c_b1ff);
+        // hgeie/hgeip: GEILEN=31 (sail.json), bits 31:1; bit 0
+        // does not exist and bits above GEILEN read zero.
+        csrs.write(CSR_HGEIE, u64::MAX);
+        assert_eq!(csrs.read(CSR_HGEIE, 0, 0, 0), 0xffff_fffe);
+        csrs.raw_write(CSR_HGEIP, u64::MAX);
+        assert_eq!(csrs.read(CSR_HGEIP, 0, 0, 0), 0xffff_fffe);
+        // hstatus.VGEIN is WLRL 0..=GEILEN: 63 legalizes to 31.
+        csrs.write(CSR_HSTATUS, 63 << HSTATUS_VGEIN_SHIFT);
+        assert_eq!((csrs.raw(CSR_HSTATUS) >> HSTATUS_VGEIN_SHIFT) & 0x3f, 31);
+        // mstatus: reserved/WPRI and unimplemented endianness
+        // bits (UBE/SBE/MBE) read zero; UXL/SXL stay 2; MPP=2
+        // (reserved) legalizes to U; SD stays derived.
+        let mut csrs = CsrFile::new();
+        csrs.write(CSR_MSTATUS, u64::MAX);
+        let m = csrs.read(CSR_MSTATUS, 0, 0, 0);
+        assert_eq!(m & ((1 << 0) | (1 << 2) | (1 << 4) | (1 << 6)), 0);
+        assert_eq!(m & (0x1ff << 23), 0, "bits 31:23 are WPRI");
+        assert_eq!((m >> MSTATUS_UXL_SHIFT) & 3, 2);
+        assert_eq!((m >> MSTATUS_SXL_SHIFT) & 3, 2);
+        assert_eq!(m & ((1 << 36) | (1 << 37)), 0, "SBE/MBE unimplemented");
+        assert_eq!(m >> 40, 1 << 23, "only SD (bit 63) above bit 39");
+        csrs.write(CSR_MSTATUS, 2 << MSTATUS_MPP_SHIFT);
+        assert_eq!(
+            (csrs.raw(CSR_MSTATUS) >> MSTATUS_MPP_SHIFT) & 3,
+            0,
+            "MPP=2 is reserved, legalizes to U"
+        );
+        // sstatus/vsstatus writes cannot move UXL or set SD:
+        // both are read-only views (UXL fixed 64-bit, SD
+        // derived from FS/VS/XS).
+        let mut csrs = CsrFile::new();
+        csrs.write(CSR_SSTATUS, u64::MAX);
+        assert_eq!(
+            (csrs.read(CSR_SSTATUS, 0, 0, 0) >> MSTATUS_UXL_SHIFT) & 3,
+            2,
+            "sstatus write must not move UXL from its reset 2 to 3"
+        );
+        csrs.write(CSR_VSSTATUS, u64::MAX);
+        assert_eq!(
+            (csrs.read(CSR_VSSTATUS, 0, 0, 0) >> MSTATUS_UXL_SHIFT) & 3,
+            2,
+            "vsstatus.UXL is fixed at 2 like mstatus UXL/SXL"
+        );
+    }
+
+    #[test]
     fn status_sd_bit_is_derived_and_epc_bit0_is_zero() {
         let mut csrs = CsrFile::new();
         // FS=Initial: SD clear. FS=Dirty: SD set on read.
@@ -983,10 +1294,15 @@ mod tests {
         // one); hie/hip are the VS+SGEIP slices of mie/mip|hvip;
         // hvip is plain storage masked to the VS bits.
         let mut csrs = CsrFile::new();
-        // vsstatus: masked like sstatus, independent of mstatus.
+        // vsstatus: masked like sstatus, independent of
+        // mstatus; UXL stays at its reset 2 and SD is derived
+        // (FS/VS/XS all Dirty after the all-ones write).
         let mstatus_before = csrs.raw(CSR_MSTATUS);
         csrs.write(CSR_VSSTATUS, u64::MAX);
-        assert_eq!(csrs.read(CSR_VSSTATUS, 0, 0, 0), VSSTATUS_MASK);
+        assert_eq!(
+            csrs.read(CSR_VSSTATUS, 0, 0, 0),
+            SSTATUS_WRITABLE | (2 << MSTATUS_UXL_SHIFT) | (1 << 63)
+        );
         assert_eq!(csrs.raw(CSR_MSTATUS), mstatus_before);
         // vsie writes the VS bits of mie (shifted up by one).
         csrs.write(CSR_VSIE, MIP_SSIP | MIP_STIP | MIP_SEIP);
@@ -1012,15 +1328,16 @@ mod tests {
         assert_eq!(csrs.raw(CSR_HVIP), HVIP_MASK);
         // hip: VS bits from mip|hvip, plus SGEIP when a guest
         // external interrupt is both pending and enabled.
-        csrs.raw_write(CSR_HGEIP, 1);
-        csrs.raw_write(CSR_HGEIE, 1);
+        // Guest external #1 is bit 1; bit 0 does not exist.
+        csrs.raw_write(CSR_HGEIP, 1 << 1);
+        csrs.raw_write(CSR_HGEIE, 1 << 1);
         assert_eq!(csrs.read(CSR_HIP, 0, 0, 0) & MIP_SGEIP, MIP_SGEIP);
         csrs.raw_write(CSR_HGEIE, 0);
         assert_eq!(csrs.read(CSR_HIP, 0, 0, 0) & MIP_SGEIP, 0);
         // hip/hgeip writes are no-ops (read-only).
         csrs.write(CSR_HIP, u64::MAX);
         csrs.write(CSR_HGEIP, u64::MAX);
-        assert_eq!(csrs.raw(CSR_HGEIP), 1);
+        assert_eq!(csrs.raw(CSR_HGEIP), 1 << 1);
     }
 
     #[test]
@@ -1033,7 +1350,12 @@ mod tests {
             csrs.raw(CSR_HSTATUS) & (HSTATUS_GVA | HSTATUS_SPV | HSTATUS_SPVP),
             0
         );
-        assert_eq!(csrs.raw(CSR_HSTATUS) & HSTATUS_WRITABLE, HSTATUS_WRITABLE);
+        // Every writable bit sticks except VGEIN, which
+        // legalizes 63 -> GEILEN (31).
+        assert_eq!(
+            csrs.raw(CSR_HSTATUS) & HSTATUS_WRITABLE,
+            (HSTATUS_WRITABLE & !(0x3f << HSTATUS_VGEIN_SHIFT)) | (31 << HSTATUS_VGEIN_SHIFT)
+        );
         // HU and the VTSR/VTW/VTVM trap controls round-trip.
         csrs.write(
             CSR_HSTATUS,

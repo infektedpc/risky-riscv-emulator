@@ -2703,10 +2703,10 @@ impl Application for App {
             } else {
                 PaneId::Serial
             },
-            console: ConsolePane::new(),
+            console: ConsolePane::console(),
             display: DisplayPane::new(),
             display_fullscreen: false,
-            serial: SerialPane::new(),
+            serial: SerialPane::serial(),
             log: LogPane::new(),
             debug: DebugPane::new(),
             hardware: HardwarePane::new(),
@@ -4361,7 +4361,7 @@ impl App {
     /// resets when the home changes.
     fn pane_view(&self, pane: PaneId) -> Element<'_, Message> {
         match pane {
-            PaneId::Console => self.console.view().map(Message::Console),
+            PaneId::Console => self.console.view(false).map(Message::Console),
             PaneId::Display => self
                 .display
                 .view(self.loaded_mode, self.display_fullscreen)
@@ -4728,10 +4728,10 @@ mod tests {
             ram_steps: vec![128, 256, 512, 1024, 2048, 4096],
             host_ram_mb: Some(16384),
             view: PaneId::Hardware,
-            console: ConsolePane::new(),
+            console: ConsolePane::console(),
             display: DisplayPane::new(),
             display_fullscreen: false,
-            serial: SerialPane::new(),
+            serial: SerialPane::serial(),
             log: LogPane::new(),
             debug: DebugPane::new(),
             hardware: HardwarePane::new(),

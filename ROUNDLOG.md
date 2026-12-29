@@ -4941,3 +4941,190 @@ Regression test
 Baselines: rv-devices lib 180/2 (known hello.elf false
 positives), fmt clean. On-box proof owed: pull, rebuild,
 boot rustos in the GUI — Display should show the desktop.
+
+## FP rounding modes — all five, scalar + vector (2026-12-26)
+
+**Reconcile first:** local tree was at `3116cf7` with a dirty
++777/-272 diff; fetched `origin/main` = `1806f53` (dedupe head)
+and the dirty tree proved byte-identical to it (LICENSE
+included), so `git reset --mixed origin/main` landed clean at
+the head with zero work lost (backup patch kept outside the
+repo). `fmv.d.x` does not trap (funct7 0x79 arm + test
+`fmvdx_moves_bits`); the two stale "does not exist" comments
+(cpu.rs header, D-executor doc) are fixed.
+
+**What landed (local, unpushed):**
+
+- All five rounding modes (RNE/RTZ/RDN/RUP/RMM, DYN via `frm`)
+  for scalar F/D arithmetic (add/sub/mul/div/sqrt/FMA),
+  conversions (float↔int, FCVT.S.D, FCVT.H.S/D direct from
+  parts — no f32 double-rounding), and vector FP (binary ops,
+  vfsqrt, vfcvt/vfwcvt/vfncvt incl. rod, widening, reductions;
+  inactive elements do not accumulate fflags). Method: Rust
+  gives the single-rounded RNE result; the exact residual
+  against it (f64 pairs, integer-mantissa `Parts`,
+  arbitrary-precision parts sums for FMA.D) adjusts it one ulp
+  to the effective mode, with exact tie detection for RMM.
+  Scalar and vector share `arith_f32`/`arith_f64`/`arith_f16`
+  element helpers, so they round and flag identically.
+- Reserved dynamic rounding mode (frm 5-7) traps illegal on
+  rounding-dependent scalar/vector FP ops (spec-reserved
+  behavior; trapping is explicitly valid and matches Sail).
+- Overflow flagging per spec: directed rounding delivering
+  MAX for an exact magnitude ≥ MAX+1 ulp sets OF+NX; between
+  MAX and MAX+1 ulp delivered as MAX sets NX only.
+- Bugs found on the way: `f16_to_f32` panicked (u32
+  underflow) for normal halves below 1.0; vector
+  `v_float_to_int` bounds used `(1f64).powi(n)` (= 1, not
+  2^n) so almost every conversion saturated; FCVT.H.S
+  underflowed 2^-25 to zero in every mode and dropped NX on
+  exponent bump; FCVT.S.L/LU double-rounded through f64;
+  vfncvt.rod forced the LSB after RNE instead of truncating
+  first; vector compares set NV on the wrong NaN classes;
+  vector FP ignored `frm` and OF/UF/NX entirely.
+- Console-vs-serial dedupe: the two panes (~725 lines,
+  near-identical) are now one `panes/terminal.rs`
+  `TerminalPane` with per-instance config; `console.rs` /
+  `serial.rs` are thin aliases (459 lines total).
+
+**Verification (sandbox):** rv-core 305/0 (was 300/0; new
+directed-rounding tests for scalar arith/conversions and
+vector FP), rv-devices 185/0, rv-cli + rv-linux-user suites
+pass, rv64-emu-gui 173/0, fmt clean, clippy clean except one
+pre-existing mmu.rs doc warning. ACT4 not re-run (no arch-test checkout in this
+sandbox): the F 69 / D 68 / Zfhmin 2 rounding failures are
+expected to collapse, but that number is owed, not claimed.
+Linux `shmem_init` boot proof still owed on Joel's box.
+
+## mcycle/minstret live + mcountinhibit (2026-12-27)
+
+**Gap (ACT4 counters cluster):** `cycle`/`instret` were live,
+but their M-mode views `mcycle` (0xB00) / `minstret` (0xB02)
+had no constants and no read arm — plain CSR-array storage
+that never incremented and whose writes moved nothing.
+`mcountinhibit` (0x320) was likewise plain storage (TM bit
+writable). Red tests first: mcycle old-value read 0 (want
+41), mcountinhibit read back 0b111 (want 0b101).
+
+**What landed (local, unpushed, on top of the FP-rounding
+diff above):**
+
+- `csr.rs`: `CSR_MCYCLE`/`CSR_MINSTRET` read-alias the live
+  counters; array writes to them are ignored there (the CPU
+  owns the counters). `mcountinhibit` writes/reads mask to
+  `0xffff_fffd` (32-bit, TM read-only zero; HPM bits store).
+- `cpu.rs`: guest writes to mcycle/minstret write through to
+  `cycles`/`instret` in `execute_csr`, so the cycle/instret
+  shadows move too. All 16 cycle/instret increment sites
+  (single, block, JIT, JIT-diff) now go through
+  `add_cycles`/`add_instret`, which honour mcountinhibit
+  CY/IR. Runner step accounting uses `retired_this_step`,
+  so `mtime`/budgets keep moving while IR is inhibited.
+  Edge semantics, pinned by test: cycles tick at step start
+  and instret at retire, so the instruction that sets CY+IR
+  counts a cycle but not an instret, and the clearing
+  instruction the mirror image. Host resyncs that assign
+  `cycles` outright (WFI wake / hart start, snapshot
+  restore) still land — there `cycle` tracks `mtime`.
+- HPM counters remain non-counting storage; Sscofpmf still
+  unclaimable. GDB CSR register list unchanged (no mcycle/
+  minstret entries — adding them shifts GDB regnums).
+
+**Verification (sandbox, tokproof receipts):** rv-core
+307/0 (was 305/0; +`mcycle_minstret_are_live_and_writable`,
++`mcountinhibit_freezes_cycle_and_instret`, csr counter
+test extended), rv-devices 185/0, rv-cli 12/0,
+rv-linux-user 23/0, rv64-emu-gui 173/0, fmt clean, clippy
+clean except the pre-existing mmu.rs doc warning. ACT4 not
+re-run (no arch-test checkout): mcycle/minstret cases
+expected to collapse alongside the FP cluster, owed not
+claimed. Linux `shmem_init` boot proof still owed.
+
+## Interrupt/trap CSR WARL + sip/mip SSIP alias (2026-12-29)
+
+**Gap (ACT4 CSR WARL cluster):** `mie` and `hideleg` were plain
+storage (a write of all-ones read back all-ones), a guest `mip`
+write replaced the whole register (it could set or clear the
+hardware-driven MSIP/MTIP/MEIP/STIP bits), `mtvec`/`stvec`/
+`vstvec` stored reserved MODE values 2/3 raw, and `sip.SSIP`
+did not alias `mip.SSIP` in either direction — a forwarded IPI
+set in `mip` never read back in `sip`, and an S-mode handler
+clearing `sip.SSIP` left `mip.SSIP` pending to retake after
+SRET. Red tests first: mie read back `u64::MAX` (want
+`0x1eee`), sip read 0 with mip.SSIP set, tvec stored `0x8002`.
+
+**What landed (local, unpushed, on top of the FP-rounding +
+counters diff above):**
+
+- `csr.rs`: `MIE_MASK` (SS/MS/ST/MT/SE/ME + VS + SGEI; LCOFI
+  excluded — Sscofpmf is not claimable, HPM counters do not
+  count) masks `mie` writes and `mie`/`mip` reads.
+  `MIP_WRITABLE` (SSIP|SEIP) is all a guest `mip` write
+  touches; hardware pending bits survive it. `hideleg` takes
+  only the VS bits (`HIDELEG_MASK` 0x444). `*tvec` MODE
+  legalizes reserved 2/3 to direct, BASE preserved.
+  `sip.SSIP`/`mip.SSIP` are kept in sync on writes through
+  either CSR and OR-mirrored on reads (raw device writes to
+  `mip` included).
+- `cpu.rs`: the csrrwi-mtvec test now pins the WARL result
+  (writing 7 legalizes to 4) instead of the old raw store.
+- Not touched: `hedeleg`/`hgeie` masks (delegatable-exception
+  set / GEILEN width not pinned in-tree — sail.json says
+  GEILEN 31 while the hgeip test uses bit 0; needs a decision
+  before masking), `mstatus` reserved bits, HPM counting.
+
+**Verification (sandbox):** rv-core 310/0 (was 307/0; +3 WARL/
+alias tests), rv-devices 185/0, rv-cli 12/0 (+7 differential,
+7 hello, 5 system), rv-linux-user 23/0 (+14 corpus, 1 fuzz),
+rv64-emu-gui 173/0, fmt clean, clippy clean except the
+pre-existing mmu.rs doc warning. ACT4 not re-run (no arch-test
+checkout): the CSR WARL cases for mie/mip/hideleg/tvec are
+expected to collapse, owed not claimed. Linux `shmem_init`
+boot proof + ACT4 re-run still owed on Joel's box.
+
+## hedeleg/hgeie GEILEN + mstatus WARL + guest-external firing (2026-12-29)
+
+**Gap (ACT4 CSR WARL cluster, continued):** `hedeleg` and
+`hgeie` were plain storage (all-ones read back all-ones, so a
+hypervisor could "delegate" ecall-from-VS and guest-page
+faults into the guest), `hgeip`/`hgeie` modelled guest
+external #0 (bit 0, which does not exist), `mstatus` stored
+reserved/WPRI and UBE/SBE/MBE endianness bits raw, an
+`sstatus`/`vsstatus` all-ones write moved UXL to 3, and
+SGEIP showed in `hip` but never reached `effective_mip`, so
+the guest-external interrupt could not actually be taken.
+Red tests first: hedeleg read back `u64::MAX` (want
+`0x000c_b1ff`), SGEI step returned `Ran` (want Interrupt 12).
+
+**What landed (local, unpushed, on top of the FP-rounding +
+counters + interrupt-WARL diff above):**
+
+- `csr.rs`: `HEDELEG_MASK` (0-8, 12, 13, 15, 18, 19; ecall
+  HS/VS/M, double-trap, guest-page/virtual-instruction
+  read-only zero; bit 0 writable per sail.json
+  `hedeleg_zero_writable`). GEILEN=31 pinned to sail.json:
+  `hgeie`/`hgeip` bits 31:1 only, `hstatus`.VGEIN WLRL
+  0..=31 (63 legalizes to 31). `hip`/`vsip` VSEIP now also
+  derives from the `hgeip` bit VGEIN selects. `mstatus`
+  writes stick only in implemented fields
+  (`MSTATUS_WRITABLE`; WPRI + UBE/SBE/MBE read zero,
+  little-endian only; UXL/SXL fixed 2; MPP=2 legalizes to
+  U). `sstatus`/`vsstatus` writes use `SSTATUS_WRITABLE`
+  (UXL/SD read-only in the view); `vsstatus`.UXL resets to
+  2 like `mstatus`.
+- `cpu.rs`: `effective_mip` derives SGEIP (`hgeip & hgeie`)
+  and VSEIP (VGEIN-selected `hgeip` bit), so both fire;
+  a `mip` CSR read shows all derived pending bits.
+- Not touched: envcfg (menvcfg/senvcfg/henvcfg) WARL —
+  FIOM/CBIE/PMM writable-bit set vs UDB params still needs
+  the per-CSR audit; HPM counting; Sv trap-cause triage.
+
+**Verification (sandbox):** rv-core 312/0 (was 310/0; +2
+tests, 3 stale tests updated to the corrected semantics),
+rv-devices 185/0, rv-cli 12/0 (+7 differential, 7 hello, 5
+system), rv-linux-user 23/0 (+14 corpus, 1 fuzz),
+rv64-emu-gui 173/0, fmt clean, clippy clean except the
+pre-existing mmu.rs doc warning. ACT4 not re-run (no
+arch-test checkout): hedeleg/hgeie/mstatus WARL cases
+expected to collapse, owed not claimed. Linux `shmem_init`
+boot proof + ACT4 re-run still owed on Joel's box.

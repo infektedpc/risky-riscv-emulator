@@ -32,6 +32,7 @@ pub mod log;
 pub mod performance;
 pub mod serial;
 pub mod snapshots;
+pub mod terminal;
 
 /// How close to the bottom of a scrolling pane (in pixels)
 /// still counts as "at the bottom" for follow-the-tail

@@ -112,21 +112,32 @@ and suites for unclaimed extensions.
 
 ## Failure classification
 
-- **FP rounding (F 69, D 68, Zfhmin 2, ZicsrF 1):** risky
-  implements RNE everywhere and RTZ only on conversions;
-  RDN/RUP/RMM and dynamic-frm arithmetic are treated as RNE
-  (documented in cpu.rs). Genuine risky incompleteness —
-  full rounding-mode support is its own stage.
-- **Counters (Sm/S/U Zicntr cases):** minstret/mcycle/HPM
-  are non-counting storage; tests expecting increments fail.
-  Known limitation, same root as Sscofpmf above.
+- **FP rounding (F 69, D 68, Zfhmin 2, ZicsrF 1):** at the
+  2026-12-13 run risky implemented RNE everywhere and RTZ
+  only on conversions. Full five-mode rounding (scalar +
+  vector) landed locally 2026-12-26; this cluster is
+  expected to collapse on re-run, which is still owed (no
+  arch-test checkout in the sandbox that landed it).
+- **Counters (Sm/S/U Zicntr cases):** at the 2026-12-13 run
+  minstret/mcycle were dead storage (disconnected from the
+  live cycle/instret shadows) and mcountinhibit was plain
+  storage. Fixed locally 2026-12-27: mcycle/minstret alias
+  the live counters, guest writes move them, and
+  mcountinhibit CY/IR freeze them (TM read-only zero).
+  HPM counters remain non-counting storage (same root as
+  Sscofpmf above), so HPM increment cases still fail;
+  mcycle/minstret cases are expected to collapse on re-run,
+  which is still owed.
 - **CSR WARL walks (Sm/S/U):** mstatus/sstatus/senvcfg/sepc
   writable-bit mismatches vs UDB params (e.g. senvcfg.FIOM
   writable in risky, read-only-zero in config), misa (V/H
   bits present in risky, absent from config), medeleg/
   mideleg H bits (config is no-H), dcsr (0x7b0) access.
   Mixed config-scope and genuine masking gaps; per-CSR audit
-  owed.
+  owed. Locally fixed since (2026-12-29, unpushed, re-run
+  owed): mie/mip/hideleg/tvec WARL + sip.SSIP alias, then
+  hedeleg/hgeie (GEILEN=31) + mstatus reserved-bit masking
+  + sstatus/vsstatus UXL read-only; envcfg WARL remains.
 - **Sv (44) / Svpbmt (8) / Svnapot / Svade / Svinval:**
   trap-cause and PTE-reserved-field mismatches (e.g.
   misaligned AMO through translation: risky cause 6, Sail
@@ -169,7 +180,7 @@ riscv-tests 210 passed / 27 failed / 0 errors, fmt clean.
 - Ssnpm sail.json audit so its 25 tests can generate.
 - V and H UDB params + suites; medeleg/mideleg/misa config
   alignment follows from that.
-- FP rounding modes; counting counters (then Sscofpmf).
+- ACT4 re-run after FP rounding modes; counting counters (then Sscofpmf).
 - Per-failure triage of Sv/Interrupts/PMP/CSR-walk lists
   above, in that order: UDB config, sail.json, generated
   test, then risky behaviour.
