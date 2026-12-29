@@ -137,7 +137,12 @@ and suites for unclaimed extensions.
   owed. Locally fixed since (2026-12-29, unpushed, re-run
   owed): mie/mip/hideleg/tvec WARL + sip.SSIP alias, then
   hedeleg/hgeie (GEILEN=31) + mstatus reserved-bit masking
-  + sstatus/vsstatus UXL read-only; envcfg WARL remains.
+  + sstatus/vsstatus UXL read-only, then envcfg WARL
+  (menvcfg/senvcfg/henvcfg masked to implemented fields,
+  CBIE=0b10 legalizes to 0b00, PMM sticks only at 00/10 —
+  PMLEN 0/7; the senvcfg.FIOM writable-vs-config mismatch
+  above remains a config question: sail.json has
+  `writable_fiom: true`, risky follows Sail).
 - **Sv (44) / Svpbmt (8) / Svnapot / Svade / Svinval:**
   trap-cause and PTE-reserved-field mismatches (e.g.
   misaligned AMO through translation: risky cause 6, Sail
