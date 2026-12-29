@@ -5128,3 +5128,60 @@ pre-existing mmu.rs doc warning. ACT4 not re-run (no
 arch-test checkout): hedeleg/hgeie/mstatus WARL cases
 expected to collapse, owed not claimed. Linux `shmem_init`
 boot proof + ACT4 re-run still owed on Joel's box.
+
+## envcfg WARL + PMM encoding (2026-12-29)
+
+**Gap (ACT4 CSR WARL cluster, continued):** `menvcfg` /
+`senvcfg` / `henvcfg` were plain storage — an all-ones write
+read back all-ones, so a guest could "enable" Svadu ADUE,
+Smnpm PMM, CFI LPE/SSE and every WPRI bit. Worse, the PMM
+encoding was wrong in the MMU: any nonzero `senvcfg`.PMM
+masked the top 7 VA bits, but the spec encoding is
+00=off, 01=reserved, 10=PMLEN 7, 11=PMLEN 16 — so the
+reserved value masked and a guest probing PMLEN 16 got
+PMLEN-7 masking while reading back 11. Red test first:
+`menvcfg` all-ones read back `u64::MAX` (want
+`0xc000_0000_0000_00f1`).
+
+**What landed (local, unpushed, on top of the FP-rounding +
+counters + interrupt-WARL + hedeleg/mstatus diff above):**
+
+- `csr.rs`: `MENVCFG_MASK` / `SENVCFG_MASK` /
+  `HENVCFG_MASK` + `legalize_envcfg`, applied on write and
+  read (raw snapshot restore cannot resurrect reserved
+  fields). Implemented fields only: FIOM/CBIE/CBCFE/CBZE
+  in all three (FIOM writable per sail.json
+  `writable_fiom`), PMM in senvcfg/henvcfg (Ssnpm;
+  menvcfg.PMM is Smnpm, unimplemented, read-only zero),
+  PBMTE (Svpbmt) / STCE (Sstc) in menvcfg/henvcfg. ADUE
+  (Svadu — this hart is Svade), CDE, DTE, LPE, SSE and
+  WPRI read zero. CBIE=0b10 (reserved) legalizes to 0b00
+  (sail.json `Xenvcfg_ClearPermissions`); PMM sticks only
+  at 00/10 — 01 reserved and 11 (PMLEN 16, not
+  implemented; ACT4 `SUPPORTED_PMLEN_SSNPM` is [0, 7])
+  legalize to 00.
+- `mmu.rs`: `masked_va` masks only on PMM=0b10; the
+  pointer-masking test now pins that 01/11 do not mask
+  and 10 does. `cpu.rs` comment updated to match.
+- `tests/act4/README.md`: envcfg moved from "remains" to
+  locally fixed; the senvcfg.FIOM writable-vs-UDB-config
+  mismatch stays a config question (risky follows Sail).
+- Not touched: enable-bit gating (CBO ops, `stimecmp`,
+  PBMT PTEs still execute regardless of CBIE/CBCFE/CBZE/
+  STCE/PBMTE — firmware leaves envcfg clear and Linux
+  expects the features; enforcing gates is a boot-risk
+  decision, not a masking fix), PMM privilege selection
+  (`senvcfg`.PMM still applied to S+U rather than U/VU
+  only with henvcfg for VS), HPM counting, Sv trap-cause
+  triage.
+
+**Verification (sandbox):** rv-core 313/0 (was 312/0; +1
+envcfg WARL test, mmu PMM test extended), rv-devices
+185/0, rv-cli 12/0 (+7 differential, 7 hello, 5 system),
+rv-linux-user 23/0 (+14 corpus, 1 fuzz), rv64-emu-gui
+173/0 — full workspace green, fmt clean, clippy clean
+except the pre-existing mmu.rs doc warning. ACT4 not
+re-run (no arch-test checkout): envcfg CSR-walk cases
+expected to collapse except the FIOM config mismatch,
+owed not claimed. Linux `shmem_init` boot proof + ACT4
+re-run still owed on Joel's box.

@@ -1055,8 +1055,8 @@ impl<B: MemoryBus> Cpu<B> {
     /// Push the current satp / privilege / SUM / MXR into the bus so
     /// a translating bus (Sv39) sees this step's state. Also pushes
     /// the pointer-masking mode (Supm/Ssnpm): `senvcfg`.PMM is
-    /// bits 33:32 (menvcfg.PMM is M-mode only and is not applied —
-    /// M-mode is never masked). And the data privilege (MPRV):
+    /// bits 33:32 and only 0b10 (PMLEN 7) masks (menvcfg.PMM
+    /// is Smnpm, unimplemented and read-only zero). And the data privilege (MPRV):
     /// pushed after `set_vm_state`, which resets it to the current
     /// privilege, so the MPRV value is the one that sticks.
     /// (H, Stage 4): also pushes the hypervisor state

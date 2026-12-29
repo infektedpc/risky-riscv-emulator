@@ -902,8 +902,11 @@ pub trait MemoryBus {
     fn set_hlvx(&mut self, _hlvx: bool) {}
 
     /// Set the pointer-masking mode (Supm/Ssnpm, `senvcfg`.PMM):
-    /// 0 = off, nonzero = mask the top 7 VA bits for S/U
-    /// translation. Default: no-op — only translating buses
+    /// 0b10 = PMLEN 7 (mask the top 7 VA bits for S/U
+    /// translation); every other encoding is off here (00 is
+    /// disabled, 01 reserved, 11 is PMLEN 16, unimplemented —
+    /// the CSR write path legalizes both to 00). Default:
+    /// no-op — only translating buses
     /// ([`Sv39Memory`]) use it.
     fn set_pmm(&mut self, _pmm: u64) {}
 
@@ -1884,10 +1887,12 @@ pub struct Sv39Memory<B: MemoryBus> {
     sum: bool,
     mxr: bool,
     /// Pointer-masking mode (Supm/Ssnpm, `senvcfg`.PMM bits
-    /// 33:32): 0 = off; nonzero = the top 7 VA bits are replaced
-    /// by bit 56 for S/U translation (M-mode is never masked).
-    /// Only PMM=1 is defined by the spec; any nonzero value
-    /// masks here (reserved values are not distinguished).
+    /// 33:32): only 0b10 (PMLEN 7) masks — the top 7 VA bits
+    /// are replaced by bit 56 for S/U translation (M-mode is
+    /// never masked). 00 is disabled, 01 is reserved and 11
+    /// is PMLEN 16 (not implemented); the CSR write path
+    /// legalizes 01/11 to 00, and this check keeps a raw
+    /// snapshot restore from masking under them either.
     pmm: u64,
     /// PMP entries pushed by the CPU (Stage 8), whether any
     /// entries have ever been pushed (`pmp_configured`), and
@@ -2600,14 +2605,15 @@ impl<B: MemoryBus> Sv39Memory<B> {
     }
 
     /// Apply pointer masking (Supm/Ssnpm) to a VA: when PMM is
-    /// nonzero and the current privilege is S or U, the top 7 VA
+    /// 0b10 (PMLEN 7) and the current privilege is S or U, the
+    /// top 7 VA
     /// bits are replaced by bit 56 (i.e. the address is
     /// sign-extended from bit 56). M-mode is never masked, and
     /// PMM=0 leaves the VA unchanged. Applied before the
     /// canonical-address check and the walk, so a masked VA can
     /// never fault for its tag bits alone.
     fn masked_va(&self, va: u64, privilege: u64) -> u64 {
-        if self.pmm != 0 && privilege != 3 {
+        if self.pmm == 0b10 && privilege != 3 {
             crate::decode::sext(va, 57)
         } else {
             va
@@ -3839,7 +3845,8 @@ mod tests {
 
     #[test]
     fn sv39_pointer_masking_ignores_tag_bits() {
-        // Supm/Ssnpm: with PMM=1 in U-mode, the top 7 VA bits
+        // Supm/Ssnpm: with PMM=0b10 (PMLEN 7) in U-mode, the
+        // top 7 VA bits
         // are replaced by bit 56 before translation, so a tagged
         // pointer reaches the same page as the untagged one.
         // With PMM=0 the same tagged VA is non-canonical and
@@ -3862,7 +3869,19 @@ mod tests {
             mem.read_u64(tagged),
             Err(Trap::new(TrapKind::LoadPageFault, tagged))
         );
+        // Reserved (01) and unsupported PMLEN-16 (11)
+        // encodings do not mask.
         mem.set_pmm(1);
+        assert_eq!(
+            mem.read_u64(tagged),
+            Err(Trap::new(TrapKind::LoadPageFault, tagged))
+        );
+        mem.set_pmm(3);
+        assert_eq!(
+            mem.read_u64(tagged),
+            Err(Trap::new(TrapKind::LoadPageFault, tagged))
+        );
+        mem.set_pmm(2);
         assert_eq!(mem.write_u64(tagged, 0x77), Ok(()));
         assert_eq!(mem.inner().read_u64(0x1000), Ok(0x77));
         assert_eq!(mem.read_u64(0x1000), Ok(0x77));

@@ -16,10 +16,22 @@
 //!   `menvcfg.STCE` / `mcounteren.TM` gate on S-mode access is NOT
 //!   enforced: this emulator's firmware leaves those bits clear and
 //!   Linux expects to use `stimecmp` anyway, so gating would break
-//!   the boot. `menvcfg` (0x30A) / `senvcfg` (0x10A) exist as plain
-//!   storage; `senvcfg`.PMM (bits 33:32, Supm/Ssnpm) is applied by
-//!   the CPU via `MemoryBus::set_pmm` (see `mmu.rs` / `cpu.rs`),
-//!   while `menvcfg`.PMM is M-mode only and is not applied.
+//!   the boot. The envcfg CSRs (`menvcfg` 0x30A / `senvcfg`
+//!   0x10A / `henvcfg` 0x60A) are WARL-masked to the fields
+//!   this hart implements (`MENVCFG_MASK` / `SENVCFG_MASK` /
+//!   `HENVCFG_MASK`): FIOM/CBIE/CBCFE/CBZE everywhere, PMM
+//!   (bits 33:32, Ssnpm) in senvcfg/henvcfg, PBMTE/STCE in
+//!   menvcfg/henvcfg; ADUE (Svadu), menvcfg.PMM (Smnpm) and
+//!   the CFI/double-trap/counter-delegation fields read
+//!   zero. CBIE=0b10 (reserved) legalizes to 0b00 and PMM
+//!   only sticks at 00 (off) / 10 (PMLEN 7) — 01 is reserved
+//!   and 11 (PMLEN 16) is not implemented. `senvcfg`.PMM is
+//!   applied by the CPU via `MemoryBus::set_pmm` (see
+//!   `mmu.rs` / `cpu.rs`). The enable bits are not enforced
+//!   as gates: CBO ops, `stimecmp` and PBMT PTEs execute
+//!   regardless of CBIE/CBCFE/CBZE/STCE/PBMTE, as before —
+//!   firmware here leaves envcfg clear and Linux expects
+//!   those features anyway.
 //! * HPM counters (Zihpm / Sscofpmf, Stage 6): `mhpmcounter3-31`
 //!   (0xB03-0xB1F) are M-mode read/write storage and
 //!   `mhpmevent3-31` (0x323-0x33F) plain storage; the matching
@@ -413,6 +425,47 @@ pub const HEDELEG_MASK: u64 = 0x000c_b1ff;
 pub const GEILEN: u64 = 31;
 pub const HGEIE_MASK: u64 = 0xffff_fffe;
 pub const HGEIP_MASK: u64 = 0xffff_fffe;
+/// Writable envcfg bits, per CSR. Common low fields: FIOM
+/// (bit 0, writable per sail.json `writable_fiom`), CBIE
+/// (bits 5:4, Zicbom), CBCFE (bit 6, Zicbom), CBZE (bit 7,
+/// Zicboz). LPE (2, Zicfilp) and SSE (3, Zicfiss) are not
+/// implemented and read zero. PMM (bits 33:32, Ssnpm) exists
+/// in `senvcfg`/`henvcfg` only — `menvcfg`.PMM is Smnpm,
+/// which this hart does not implement, so it reads zero.
+/// PBMTE (bit 62, Svpbmt) and STCE (bit 63, Sstc) exist in
+/// `menvcfg`/`henvcfg` only; ADUE (61, Svadu — this hart is
+/// Svade), CDE (60, Smcdeleg) and DTE (59, Ssdbltrp) read
+/// zero, as do all WPRI fields.
+pub const ENVCFG_FIOM: u64 = 1 << 0;
+pub const ENVCFG_CBIE_SHIFT: u64 = 4;
+pub const ENVCFG_CBCFE: u64 = 1 << 6;
+pub const ENVCFG_CBZE: u64 = 1 << 7;
+pub const ENVCFG_PMM_SHIFT: u64 = 32;
+pub const ENVCFG_PBMTE: u64 = 1 << 62;
+pub const ENVCFG_STCE: u64 = 1 << 63;
+const ENVCFG_LOW: u64 = ENVCFG_FIOM | (0b11 << ENVCFG_CBIE_SHIFT) | ENVCFG_CBCFE | ENVCFG_CBZE;
+pub const MENVCFG_MASK: u64 = ENVCFG_LOW | ENVCFG_PBMTE | ENVCFG_STCE;
+pub const SENVCFG_MASK: u64 = ENVCFG_LOW | (0b11 << ENVCFG_PMM_SHIFT);
+pub const HENVCFG_MASK: u64 = ENVCFG_LOW | (0b11 << ENVCFG_PMM_SHIFT) | ENVCFG_PBMTE | ENVCFG_STCE;
+
+/// Legalize an envcfg value to this hart's implemented
+/// fields. CBIE=0b10 is reserved and legalizes to 0b00
+/// (sail.json `Xenvcfg_ClearPermissions`). PMM is WARL with
+/// encodings 00=off, 01=reserved, 10=PMLEN 7, 11=PMLEN 16;
+/// PMLEN 16 is not implemented (ACT4 config
+/// `SUPPORTED_PMLEN_SSNPM` is [0, 7]), so 01 and 11 both
+/// legalize to 00 — a probing guest reads back off rather
+/// than a mode the MMU would not apply.
+fn legalize_envcfg(value: u64, mask: u64) -> u64 {
+    let mut value = value & mask;
+    if (value >> ENVCFG_CBIE_SHIFT) & 0b11 == 0b10 {
+        value &= !(0b11 << ENVCFG_CBIE_SHIFT);
+    }
+    if (value >> ENVCFG_PMM_SHIFT) & 0b11 != 0b10 {
+        value &= !(0b11 << ENVCFG_PMM_SHIFT);
+    }
+    value
+}
 /// Writable `mstatus` bits: SIE/MIE/SPIE/MPIE/SPP/VS/MPP/FS/
 /// XS/MPRV/SUM/MXR/TVM/TW/TSR. Reserved/WPRI bits and the
 /// unimplemented endianness bits (UBE 6, SBE 36, MBE 37 —
@@ -580,6 +633,11 @@ impl CsrFile {
                 hip
             }
             CSR_HVIP => self.regs[CSR_HVIP as usize] & HVIP_MASK,
+            // envcfg reads legalize too, so a raw snapshot
+            // restore cannot resurrect reserved fields.
+            CSR_MENVCFG => legalize_envcfg(self.regs[csr as usize], MENVCFG_MASK),
+            CSR_SENVCFG => legalize_envcfg(self.regs[csr as usize], SENVCFG_MASK),
+            CSR_HENVCFG => legalize_envcfg(self.regs[csr as usize], HENVCFG_MASK),
             CSR_HEDELEG => self.regs[CSR_HEDELEG as usize] & HEDELEG_MASK,
             CSR_HGEIE => self.regs[CSR_HGEIE as usize] & HGEIE_MASK,
             CSR_HGEIP => self.regs[CSR_HGEIP as usize] & HGEIP_MASK,
@@ -741,6 +799,9 @@ impl CsrFile {
                 self.regs[CSR_HSTATUS as usize] =
                     (cur & !HSTATUS_WRITABLE) | (value & HSTATUS_WRITABLE);
             }
+            CSR_MENVCFG => self.regs[csr as usize] = legalize_envcfg(value, MENVCFG_MASK),
+            CSR_SENVCFG => self.regs[csr as usize] = legalize_envcfg(value, SENVCFG_MASK),
+            CSR_HENVCFG => self.regs[csr as usize] = legalize_envcfg(value, HENVCFG_MASK),
             CSR_HEDELEG => self.regs[csr as usize] = value & HEDELEG_MASK,
             CSR_HGEIE => self.regs[csr as usize] = value & HGEIE_MASK,
             CSR_HGATP | CSR_VSATP => {
@@ -1269,6 +1330,51 @@ mod tests {
             2,
             "vsstatus.UXL is fixed at 2 like mstatus UXL/SXL"
         );
+    }
+
+    #[test]
+    fn envcfg_writes_are_warl_masked() {
+        // Implemented envcfg fields only: FIOM (0), CBIE (5:4),
+        // CBCFE (6), CBZE (7) in all three; PMM (33:32) in
+        // senvcfg/henvcfg (Ssnpm; menvcfg.PMM is Smnpm, not
+        // implemented, read-only zero); PBMTE (62, Svpbmt) and
+        // STCE (63, Sstc) in menvcfg/henvcfg only. ADUE (61,
+        // Svadu — this hart is Svade), CDE/DTE/LPE/SSE and the
+        // WPRI fields read zero.
+        let mut csrs = CsrFile::new();
+        csrs.write(CSR_MENVCFG, u64::MAX);
+        assert_eq!(csrs.read(CSR_MENVCFG, 0, 0, 0), 0xc000_0000_0000_00f1);
+        csrs.write(CSR_SENVCFG, u64::MAX);
+        // PMM=0b11 is PMLEN=16, not implemented (PMLEN 0/7
+        // only): the all-ones write legalizes PMM to 0.
+        assert_eq!(csrs.read(CSR_SENVCFG, 0, 0, 0), 0xf1);
+        csrs.write(CSR_HENVCFG, u64::MAX);
+        assert_eq!(csrs.read(CSR_HENVCFG, 0, 0, 0), 0xc000_0000_0000_00f1);
+        // CBIE=0b10 is reserved: legalizes to 0b00 (sail.json
+        // Xenvcfg_ClearPermissions), other fields preserved.
+        for csr in [CSR_MENVCFG, CSR_SENVCFG, CSR_HENVCFG] {
+            csrs.write(csr, (0b10 << 4) | 1);
+            assert_eq!(csrs.read(csr, 0, 0, 0), 1, "CBIE=2 must legalize to 0");
+            csrs.write(csr, 0b11 << 4);
+            assert_eq!(csrs.read(csr, 0, 0, 0), 0b11 << 4);
+        }
+        // PMM encodings: 00 off, 01 reserved, 10 PMLEN=7,
+        // 11 PMLEN=16 (unsupported). Only 00/10 stick, and
+        // only in senvcfg/henvcfg.
+        for csr in [CSR_SENVCFG, CSR_HENVCFG] {
+            csrs.write(csr, 2 << 32);
+            assert_eq!(csrs.read(csr, 0, 0, 0), 2 << 32);
+            csrs.write(csr, 1 << 32);
+            assert_eq!(csrs.read(csr, 0, 0, 0), 0, "PMM=1 is reserved");
+            csrs.write(csr, 3 << 32);
+            assert_eq!(csrs.read(csr, 0, 0, 0), 0, "PMLEN=16 unsupported");
+        }
+        csrs.write(CSR_MENVCFG, 2 << 32);
+        assert_eq!(csrs.read(CSR_MENVCFG, 0, 0, 0), 0, "Smnpm absent");
+        // A raw snapshot restore cannot resurrect reserved
+        // bits: reads legalize too.
+        csrs.raw_write(CSR_SENVCFG, u64::MAX);
+        assert_eq!(csrs.read(CSR_SENVCFG, 0, 0, 0), 0xf1);
     }
 
     #[test]
