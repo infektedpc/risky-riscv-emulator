@@ -1054,9 +1054,11 @@ impl<B: MemoryBus> Cpu<B> {
 
     /// Push the current satp / privilege / SUM / MXR into the bus so
     /// a translating bus (Sv39) sees this step's state. Also pushes
-    /// the pointer-masking mode (Supm/Ssnpm): `senvcfg`.PMM is
-    /// bits 33:32 and only 0b10 (PMLEN 7) masks (menvcfg.PMM
-    /// is Smnpm, unimplemented and read-only zero). And the data privilege (MPRV):
+    /// the pointer-masking modes (Ssnpm): `senvcfg`.PMM
+    /// (U/VU) and `henvcfg`.PMM (VS), bits 33:32, only 0b10
+    /// (PMLEN 7) masks (`menvcfg`.PMM is Smnpm, unimplemented
+    /// and read-only zero, so S/HS is never masked). And the
+    /// data privilege (MPRV):
     /// pushed after `set_vm_state`, which resets it to the current
     /// privilege, so the MPRV value is the one that sticks.
     /// (H, Stage 4): also pushes the hypervisor state
@@ -1090,7 +1092,10 @@ impl<B: MemoryBus> Cpu<B> {
             virt,
             mstatus & MSTATUS_MXR != 0,
         );
-        self.bus.set_pmm((self.csrs.raw(CSR_SENVCFG) >> 32) & 3);
+        self.bus.set_pmm(
+            (self.csrs.raw(CSR_SENVCFG) >> 32) & 3,
+            (self.csrs.raw(CSR_HENVCFG) >> 32) & 3,
+        );
         // PMP (Stage 8): pushed on every step, like the VM
         // state above — a PMP CSR write is visible to the next
         // access, and the bus flushes its caches on a change.
@@ -1126,7 +1131,10 @@ impl<B: MemoryBus> Cpu<B> {
             true,
             mstatus & MSTATUS_MXR != 0,
         );
-        self.bus.set_pmm((self.csrs.raw(CSR_SENVCFG) >> 32) & 3);
+        self.bus.set_pmm(
+            (self.csrs.raw(CSR_SENVCFG) >> 32) & 3,
+            (self.csrs.raw(CSR_HENVCFG) >> 32) & 3,
+        );
         self.bus
             .set_pmp(&pmp_entries_from_csrs(&self.csrs), self.csrs.mseccfg());
     }

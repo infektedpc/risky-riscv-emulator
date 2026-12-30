@@ -5185,3 +5185,48 @@ re-run (no arch-test checkout): envcfg CSR-walk cases
 expected to collapse except the FIOM config mismatch,
 owed not claimed. Linux `shmem_init` boot proof + ACT4
 re-run still owed on Joel's box.
+
+## Pointer-masking privilege selection + exemptions (2026-12-29)
+
+**Gap (Ssnpm, following the envcfg WARL round):** the PMM
+value pushed to the bus was `senvcfg`.PMM alone and
+`masked_va` applied it to every non-M access — so S/HS and
+VS loads/stores were masked by the U-mode setting (S/HS
+masking is Smnpm/`menvcfg`.PMM, unimplemented here; VS
+masking is `henvcfg`.PMM, which was stored but never
+applied). Masking also wrongly applied to instruction
+fetch and HLVX, ignored the MXR exemption, and never
+applied under satp=Bare (where the transform zeroes the
+top bits of the physical address instead of
+sign-extending). Red test first: S-mode tagged load with
+`senvcfg`.PMM=0b10 returned `Ok` (want non-canonical page
+fault).
+
+**What landed (local, unpushed, on top of `3c30eb38`):**
+
+- `mmu.rs`: `MemoryBus::set_pmm(senvcfg_pmm, henvcfg_pmm)`;
+  selection by effective privilege (MPRV/SPVP included):
+  U/VU → `senvcfg`.PMM, VS → `henvcfg`.PMM, S/HS/M never
+  masked. Fetch and HLVX exempt; MXR in effect at VS
+  exempts. Virtual addresses sign-extend from bit 56,
+  physical/guest-physical (Bare first stage) addresses
+  zero bits 63:57. Bus entry points shadow `addr` with the
+  transformed address so fault `tval`s and watchpoint
+  matches carry it; TLB/block tags carry both PMM fields.
+- `cpu.rs`: both `sync_vm_state` and `sync_hlv_state` push
+  `senvcfg`.PMM + `henvcfg`.PMM. `csr.rs`: doc updated.
+- Not touched: `hstatus`.HUPMM (HLV/HSV executed in U-mode
+  targeting VU — still read-only zero, HLV SPVP=0 uses the
+  VU/`senvcfg` setting), enable-bit gating, HPM counting,
+  Sv trap-cause triage.
+
+**Verification (sandbox):** rv-core 314/0 (was 313/0; +1
+privilege/fetch/Bare/VS/VU/MXR test), rv-devices 185/0,
+rv-cli 12/0 (+7 differential, 7 hello, 5 system),
+rv-linux-user 23/0 (+14 corpus, 1 fuzz), rv64-emu-gui
+173/0 — full workspace green, fmt clean, clippy clean
+except pre-existing warnings (mmu.rs doc list, rv-devices).
+ACT4 not re-run (no arch-test checkout; Ssnpm suite was
+not run at all — Sail signature overflow on the bare-mode
+PMM cases): owed, not claimed. Linux `shmem_init` boot
+proof + ACT4 re-run still owed on Joel's box.

@@ -901,14 +901,15 @@ pub trait MemoryBus {
     /// mode into the next step.
     fn set_hlvx(&mut self, _hlvx: bool) {}
 
-    /// Set the pointer-masking mode (Supm/Ssnpm, `senvcfg`.PMM):
-    /// 0b10 = PMLEN 7 (mask the top 7 VA bits for S/U
-    /// translation); every other encoding is off here (00 is
-    /// disabled, 01 reserved, 11 is PMLEN 16, unimplemented —
-    /// the CSR write path legalizes both to 00). Default:
-    /// no-op — only translating buses
+    /// Set the pointer-masking modes (Ssnpm): `senvcfg`.PMM
+    /// masks U/VU accesses, `henvcfg`.PMM masks VS accesses
+    /// (S/HS masking is Smnpm and M masking is Smmpm, neither
+    /// implemented here). 0b10 = PMLEN 7; every other encoding
+    /// is off here (00 is disabled, 01 reserved, 11 is PMLEN
+    /// 16, unimplemented — the CSR write path legalizes both
+    /// to 00). Default: no-op — only translating buses
     /// ([`Sv39Memory`]) use it.
-    fn set_pmm(&mut self, _pmm: u64) {}
+    fn set_pmm(&mut self, _senvcfg_pmm: u64, _henvcfg_pmm: u64) {}
 
     /// Push the PMP entries and `mseccfg` (Stage 8 + Smepmp,
     /// from the CPU's `pmpcfg`/`pmpaddr`/`mseccfg` CSRs — see
@@ -1886,14 +1887,16 @@ pub struct Sv39Memory<B: MemoryBus> {
     data_privilege: u64,
     sum: bool,
     mxr: bool,
-    /// Pointer-masking mode (Supm/Ssnpm, `senvcfg`.PMM bits
-    /// 33:32): only 0b10 (PMLEN 7) masks — the top 7 VA bits
-    /// are replaced by bit 56 for S/U translation (M-mode is
-    /// never masked). 00 is disabled, 01 is reserved and 11
-    /// is PMLEN 16 (not implemented); the CSR write path
+    /// Pointer-masking modes (Ssnpm, PMM bits 33:32):
+    /// `pmm_u` is `senvcfg`.PMM (U/VU accesses), `pmm_vs` is
+    /// `henvcfg`.PMM (VS accesses). Only 0b10 (PMLEN 7)
+    /// masks; S/HS (Smnpm) and M (Smmpm) are never masked on
+    /// this hart. 00 is disabled, 01 is reserved and 11 is
+    /// PMLEN 16 (not implemented); the CSR write path
     /// legalizes 01/11 to 00, and this check keeps a raw
     /// snapshot restore from masking under them either.
-    pmm: u64,
+    pmm_u: u64,
+    pmm_vs: u64,
     /// PMP entries pushed by the CPU (Stage 8), whether any
     /// entries have ever been pushed (`pmp_configured`), and
     /// whether enforcement is on (the GDB stub turns it off
@@ -1991,7 +1994,8 @@ impl<B: MemoryBus> Sv39Memory<B> {
             data_privilege: 3,
             sum: false,
             mxr: false,
-            pmm: 0,
+            pmm_u: 0,
+            pmm_vs: 0,
             pmp: [PmpEntry::OFF; PMP_ENTRIES],
             mseccfg: 0,
             pmp_configured: false,
@@ -2036,7 +2040,8 @@ impl<B: MemoryBus> Sv39Memory<B> {
             ^ self.vsatp.rotate_left(26)
             ^ (self.privilege << 40)
             ^ ((self.virt as u64) << 48)
-            ^ (self.pmm << 52)
+            ^ (self.pmm_u << 52)
+            ^ (self.pmm_vs << 54)
     }
 
     /// Profiling counters: (translate calls, full page-table
@@ -2085,6 +2090,7 @@ impl<B: MemoryBus> Sv39Memory<B> {
         // A data-address diagnostic, so it walks with the data
         // privilege (MPRV), like `translate_va`.
         if !self.vm_enabled(self.data_privilege) {
+            let va = self.masked_va(va, self.data_privilege, AccessKind::Load, false);
             return PteWalk {
                 va,
                 satp,
@@ -2094,7 +2100,7 @@ impl<B: MemoryBus> Sv39Memory<B> {
                 fault: None,
             };
         }
-        let va = self.masked_va(va, self.data_privilege);
+        let va = self.masked_va(va, self.data_privilege, AccessKind::Load, true);
         if crate::decode::sext(va, self.va_bits()) != va {
             return PteWalk {
                 va,
@@ -2604,20 +2610,49 @@ impl<B: MemoryBus> Sv39Memory<B> {
         }
     }
 
-    /// Apply pointer masking (Supm/Ssnpm) to a VA: when PMM is
-    /// 0b10 (PMLEN 7) and the current privilege is S or U, the
-    /// top 7 VA
-    /// bits are replaced by bit 56 (i.e. the address is
-    /// sign-extended from bit 56). M-mode is never masked, and
-    /// PMM=0 leaves the VA unchanged. Applied before the
-    /// canonical-address check and the walk, so a masked VA can
-    /// never fault for its tag bits alone.
-    fn masked_va(&self, va: u64, privilege: u64) -> u64 {
-        if self.pmm == 0b10 && privilege != 3 {
+    /// Apply pointer masking (Ssnpm) to an explicit-access
+    /// address. The PMM field is selected by the *effective*
+    /// privilege (MPRV/SPVP included, via `privilege`):
+    /// U/VU use `senvcfg`.PMM, VS uses `henvcfg`.PMM, and
+    /// S/HS (Smnpm) and M (Smmpm) are unimplemented, so never
+    /// masked. Only PMM=0b10 (PMLEN 7) masks. Instruction
+    /// fetch and HLVX are exempt, as is an access with MXR in
+    /// effect at the effective privilege (VS here; HS has no
+    /// masking to exempt). A virtual address
+    /// (`virtual_addr`, first-stage translation on) is
+    /// sign-extended from bit 56; a physical or
+    /// guest-physical address (Bare first stage) has its top
+    /// 7 bits zeroed instead. Applied before the
+    /// canonical-address check and the walk, so a masked VA
+    /// can never fault for its tag bits alone, and a fault's
+    /// `tval` carries the transformed address.
+    fn masked_va(&self, va: u64, privilege: u64, kind: AccessKind, virtual_addr: bool) -> u64 {
+        let pmm = match (privilege, self.virt) {
+            (0, _) => self.pmm_u,
+            (1, true) => self.pmm_vs,
+            _ => 0,
+        };
+        if pmm != 0b10
+            || matches!(kind, AccessKind::Fetch | AccessKind::Hlvx)
+            || (privilege == 1 && self.mxr)
+        {
+            va
+        } else if virtual_addr {
             crate::decode::sext(va, 57)
         } else {
-            va
+            va & ((1u64 << 57) - 1)
         }
+    }
+    /// The transformed explicit-access address for `kind`:
+    /// `masked_va` with the effective privilege and the
+    /// virtual/physical choice resolved. Bus entry points
+    /// shadow their `addr` with this so fault `tval`s and
+    /// watchpoint matches carry the transformed address, as
+    /// the spec requires; `translate` re-applying the
+    /// transform is idempotent.
+    fn masked_addr(&self, addr: u64, kind: AccessKind) -> u64 {
+        let eff = self.eff_privilege(kind);
+        self.masked_va(addr, eff, kind, self.vm_enabled(eff))
     }
 
     /// Canonical VA width for the current satp mode: 39 for Sv39,
@@ -2841,15 +2876,21 @@ impl<B: MemoryBus> Sv39Memory<B> {
         let eff = self.eff_privilege(kind);
         let g_enabled = self.gstage_enabled(eff);
         let first_enabled = self.vm_enabled(eff);
+        // Pointer masking transforms the explicit-access
+        // address before anything else: sign-extension when
+        // the first stage translates, zeroing of the top bits
+        // for a physical/guest-physical (Bare first stage)
+        // address. Fetch/HLVX/MXR exemptions live in
+        // `masked_va`.
+        let va = self.masked_va(va, eff, kind, first_enabled);
         if eff == 3 || (!first_enabled && !g_enabled) {
-            // Bare / M-mode: the VA is the PA, but PMP still
-            // applies — locked entries constrain M-mode, and
-            // S/U with satp=Bare are physical accesses too.
+            // Bare / M-mode: the (masked) VA is the PA, but PMP
+            // still applies — locked entries constrain M-mode,
+            // and S/U with satp=Bare are physical accesses too.
             let pa = va;
             self.check_pmp(pa, kind, eff, va)?;
             return Ok(pa);
         }
-        let va = self.masked_va(va, eff);
         if let Some(pa) = self.tlb_lookup(va, kind)? {
             self.check_pmp(pa, kind, eff, va)?;
             return Ok(pa);
@@ -3013,6 +3054,7 @@ impl<B: MemoryBus> Sv39Memory<B> {
 
 impl<B: MemoryBus> MemoryBus for Sv39Memory<B> {
     fn read_u8(&mut self, addr: u64) -> Result<u8, Trap> {
+        let addr = self.masked_addr(addr, AccessKind::Load);
         self.check_align(addr, 1, AccessKind::Load)?;
         let pa = self.translate(addr, AccessKind::Load)?;
         let mut buf = [0u8; 1];
@@ -3029,6 +3071,7 @@ impl<B: MemoryBus> MemoryBus for Sv39Memory<B> {
     }
 
     fn read_u16(&mut self, addr: u64) -> Result<u16, Trap> {
+        let addr = self.masked_addr(addr, self.load_kind());
         // Zicclsm (RVA22): a misaligned load is handled in
         // hardware, byte by byte — each byte translated
         // separately, so an access crossing a page boundary
@@ -3056,6 +3099,7 @@ impl<B: MemoryBus> MemoryBus for Sv39Memory<B> {
     }
 
     fn read_u32(&mut self, addr: u64) -> Result<u32, Trap> {
+        let addr = self.masked_addr(addr, self.load_kind());
         if !addr.is_multiple_of(4) {
             let mut v = 0u32;
             for i in 0..4u64 {
@@ -3079,6 +3123,7 @@ impl<B: MemoryBus> MemoryBus for Sv39Memory<B> {
     }
 
     fn read_u64(&mut self, addr: u64) -> Result<u64, Trap> {
+        let addr = self.masked_addr(addr, self.load_kind());
         if !addr.is_multiple_of(8) {
             let mut v = 0u64;
             for i in 0..8u64 {
@@ -3102,6 +3147,7 @@ impl<B: MemoryBus> MemoryBus for Sv39Memory<B> {
     }
 
     fn write_u8(&mut self, addr: u64, value: u8) -> Result<(), Trap> {
+        let addr = self.masked_addr(addr, AccessKind::Store);
         self.check_align(addr, 1, AccessKind::Store)?;
         let pa = self.translate(addr, AccessKind::Store)?;
         self.dcache_invalidate_range(pa, 1);
@@ -3117,6 +3163,7 @@ impl<B: MemoryBus> MemoryBus for Sv39Memory<B> {
     }
 
     fn probe_store(&mut self, addr: u64) -> Result<(), Trap> {
+        let addr = self.masked_addr(addr, AccessKind::Store);
         // Store-kind translation (page-table W permission, A/D
         // handling) plus PMP, then a physical probe on the inner
         // bus; no memory is modified.
@@ -3128,6 +3175,7 @@ impl<B: MemoryBus> MemoryBus for Sv39Memory<B> {
     }
 
     fn write_u16(&mut self, addr: u64, value: u16) -> Result<(), Trap> {
+        let addr = self.masked_addr(addr, AccessKind::Store);
         // Zicclsm: a misaligned store is handled in hardware,
         // byte by byte (each byte invalidates its decode cache
         // entry via write_u8). Not atomic across a page boundary
@@ -3154,6 +3202,7 @@ impl<B: MemoryBus> MemoryBus for Sv39Memory<B> {
     }
 
     fn write_u32(&mut self, addr: u64, value: u32) -> Result<(), Trap> {
+        let addr = self.masked_addr(addr, AccessKind::Store);
         if !addr.is_multiple_of(4) {
             let bytes = value.to_le_bytes();
             for (i, b) in bytes.iter().enumerate() {
@@ -3176,6 +3225,7 @@ impl<B: MemoryBus> MemoryBus for Sv39Memory<B> {
     }
 
     fn write_u64(&mut self, addr: u64, value: u64) -> Result<(), Trap> {
+        let addr = self.masked_addr(addr, AccessKind::Store);
         if !addr.is_multiple_of(8) {
             let bytes = value.to_le_bytes();
             for (i, b) in bytes.iter().enumerate() {
@@ -3379,13 +3429,14 @@ impl<B: MemoryBus> MemoryBus for Sv39Memory<B> {
         self.data_privilege = privilege;
     }
 
-    fn set_pmm(&mut self, pmm: u64) {
-        if pmm != self.pmm {
+    fn set_pmm(&mut self, senvcfg_pmm: u64, henvcfg_pmm: u64) {
+        if senvcfg_pmm != self.pmm_u || henvcfg_pmm != self.pmm_vs {
             // The TLB was built under the old masking.
             self.tlb_flush();
             self.blocks.bump_gen();
         }
-        self.pmm = pmm;
+        self.pmm_u = senvcfg_pmm;
+        self.pmm_vs = henvcfg_pmm;
     }
 
     /// PMP entries + `mseccfg`, pushed by the CPU on every
@@ -3871,27 +3922,88 @@ mod tests {
         );
         // Reserved (01) and unsupported PMLEN-16 (11)
         // encodings do not mask.
-        mem.set_pmm(1);
+        mem.set_pmm(1, 0);
         assert_eq!(
             mem.read_u64(tagged),
             Err(Trap::new(TrapKind::LoadPageFault, tagged))
         );
-        mem.set_pmm(3);
+        mem.set_pmm(3, 0);
         assert_eq!(
             mem.read_u64(tagged),
             Err(Trap::new(TrapKind::LoadPageFault, tagged))
         );
-        mem.set_pmm(2);
+        mem.set_pmm(2, 0);
         assert_eq!(mem.write_u64(tagged, 0x77), Ok(()));
         assert_eq!(mem.inner().read_u64(0x1000), Ok(0x77));
         assert_eq!(mem.read_u64(0x1000), Ok(0x77));
         let walk = mem.walk_pte_chain(tagged);
         assert_eq!(walk.pa, Some(0x1000));
-        mem.set_pmm(0);
+        mem.set_pmm(0, 0);
         assert_eq!(
             mem.read_u64(tagged),
             Err(Trap::new(TrapKind::LoadPageFault, tagged))
         );
+    }
+
+    #[test]
+    fn pointer_masking_privilege_fetch_and_bare_rules() {
+        // Ssnpm selection (Zjpm 1.0): `senvcfg`.PMM masks U/VU
+        // only — S/HS masking is Smnpm (`menvcfg`.PMM), which
+        // this hart does not implement, so an S-mode tagged
+        // pointer faults non-canonical even with senvcfg.PMM
+        // armed. Masking never applies to instruction fetch.
+        // With satp=Bare the address is physical, so the ignore
+        // transformation zeroes the top 7 bits instead of
+        // sign-extending from bit 56 (bit 56 itself survives).
+        let mut mem = sv39_setup();
+        let tagged = (0x2au64 << 57) | 0x1000;
+        mem.set_pmm(2, 0);
+        mem.set_vm_state(sv39_satp(), 1, true, false); // S, SUM
+        assert_eq!(
+            mem.read_u64(tagged),
+            Err(Trap::new(TrapKind::LoadPageFault, tagged)),
+            "senvcfg.PMM must not mask S-mode"
+        );
+        mem.set_vm_state(sv39_satp(), 0, false, false); // U
+        assert_eq!(mem.write_u64(tagged, 0x99), Ok(()));
+        assert_eq!(
+            mem.fetch_u16(tagged),
+            Err(Trap::new(TrapKind::InstructionPageFault, tagged)),
+            "fetch is never pointer-masked"
+        );
+        mem.set_vm_state(0, 0, false, false); // U, Bare
+        assert_eq!(mem.read_u64(tagged), Ok(0x99));
+        let tagged56 = tagged | (1u64 << 56);
+        assert_eq!(
+            mem.read_u64(tagged56),
+            Err(Trap::new(TrapKind::LoadAccessFault, (1u64 << 56) | 0x1000)),
+            "Bare masking zeroes bits 63:57, keeps bit 56"
+        );
+        // VS masking comes from henvcfg.PMM, not senvcfg.PMM;
+        // VU masking comes from senvcfg.PMM. MXR in effect at
+        // VS exempts the access from masking entirely.
+        mem.set_vm_state(sv39_satp(), 1, true, false); // VS, SUM
+        mem.set_hypervisor_state(0, sv39_satp(), true, false);
+        mem.set_pmm(0, 2);
+        assert_eq!(mem.read_u64(tagged), Ok(0x99), "henvcfg masks VS");
+        mem.set_pmm(2, 0);
+        assert_eq!(
+            mem.read_u64(tagged),
+            Err(Trap::new(TrapKind::LoadPageFault, tagged)),
+            "senvcfg.PMM must not mask VS"
+        );
+        mem.set_vm_state(sv39_satp(), 1, true, true); // VS, MXR
+        mem.set_hypervisor_state(0, sv39_satp(), true, false);
+        mem.set_pmm(0, 2);
+        assert_eq!(
+            mem.read_u64(tagged),
+            Err(Trap::new(TrapKind::LoadPageFault, tagged)),
+            "MXR in effect exempts VS from masking"
+        );
+        mem.set_vm_state(sv39_satp(), 0, false, false); // VU
+        mem.set_hypervisor_state(0, sv39_satp(), true, false);
+        mem.set_pmm(2, 0);
+        assert_eq!(mem.read_u64(tagged), Ok(0x99), "senvcfg masks VU");
     }
 
     #[test]

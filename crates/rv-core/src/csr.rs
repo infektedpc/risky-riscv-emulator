@@ -25,8 +25,9 @@
 //!   the CFI/double-trap/counter-delegation fields read
 //!   zero. CBIE=0b10 (reserved) legalizes to 0b00 and PMM
 //!   only sticks at 00 (off) / 10 (PMLEN 7) — 01 is reserved
-//!   and 11 (PMLEN 16) is not implemented. `senvcfg`.PMM is
-//!   applied by the CPU via `MemoryBus::set_pmm` (see
+//!   and 11 (PMLEN 16) is not implemented. `senvcfg`.PMM
+//!   (U/VU) and `henvcfg`.PMM (VS) are applied by the CPU
+//!   via `MemoryBus::set_pmm` (see
 //!   `mmu.rs` / `cpu.rs`). The enable bits are not enforced
 //!   as gates: CBO ops, `stimecmp` and PBMT PTEs execute
 //!   regardless of CBIE/CBCFE/CBZE/STCE/PBMTE, as before —
