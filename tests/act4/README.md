@@ -142,7 +142,11 @@ and suites for unclaimed extensions.
   CBIE=0b10 legalizes to 0b00, PMM sticks only at 00/10 —
   PMLEN 0/7; the senvcfg.FIOM writable-vs-config mismatch
   above remains a config question: sail.json has
-  `writable_fiom: true`, risky follows Sail).
+  `writable_fiom: true`, risky follows Sail), then
+  pointer-masking privilege selection (senvcfg.PMM masks
+  U/VU only, henvcfg.PMM masks VS, fetch/HLVX/MXR exempt)
+  and `hstatus`.HUPMM (2026-12-30: WARL 00/10, governs
+  U-mode HLV/HSV at VU in place of senvcfg.PMM).
 - **Sv (44) / Svpbmt (8) / Svnapot / Svade / Svinval:**
   trap-cause and PTE-reserved-field mismatches (e.g.
   misaligned AMO through translation: risky cause 6, Sail

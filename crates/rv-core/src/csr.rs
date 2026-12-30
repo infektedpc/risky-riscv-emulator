@@ -28,7 +28,12 @@
 //!   and 11 (PMLEN 16) is not implemented. `senvcfg`.PMM
 //!   (U/VU) and `henvcfg`.PMM (VS) are applied by the CPU
 //!   via `MemoryBus::set_pmm` (see
-//!   `mmu.rs` / `cpu.rs`). The enable bits are not enforced
+//!   `mmu.rs` / `cpu.rs`), as is `hstatus`.HUPMM (bits
+//!   49:48, same WARL encodings): it replaces `senvcfg`.PMM
+//!   for an HLV/HSV executed in U-mode (HU=1) at VU
+//!   effective privilege (SPVP=0), where `senvcfg` holds
+//!   the U-mode setting instead of the VU one. The enable
+//!   bits are not enforced
 //!   as gates: CBO ops, `stimecmp` and PBMT PTEs execute
 //!   regardless of CBIE/CBCFE/CBZE/STCE/PBMTE, as before —
 //!   firmware here leaves envcfg clear and Linux expects
@@ -510,15 +515,24 @@ pub const HSTATUS_VTVM: u64 = 1 << 20;
 pub const HSTATUS_VTW: u64 = 1 << 21;
 pub const HSTATUS_VTSR: u64 = 1 << 22;
 pub const HSTATUS_VSXL_SHIFT: u64 = 32;
+/// HUPMM (bits 49:48, Ssnpm): the pointer-masking mode for
+/// an HLV/HSV executed in U-mode (HU=1) at VU effective
+/// privilege (SPVP=0) — in U-mode `senvcfg` holds the
+/// U-mode PMM, so the VU setting needs its own home. WARL
+/// like the envcfg PMM fields: only 00 (off) and 10
+/// (PMLEN 7) stick.
+pub const HSTATUS_HUPMM_SHIFT: u64 = 48;
+pub const HSTATUS_HUPMM_MASK: u64 = 0b11 << HSTATUS_HUPMM_SHIFT;
 /// hstatus bits software may write: VSBE, HU, VGEIN,
-/// VTVM, VTW, VTSR, VSXL. GVA/SPV/SPVP are trap-set.
+/// VTVM, VTW, VTSR, VSXL, HUPMM. GVA/SPV/SPVP are trap-set.
 pub const HSTATUS_WRITABLE: u64 = (1 << 0)
     | (1 << 9)
     | (0x3f << HSTATUS_VGEIN_SHIFT)
     | HSTATUS_VTVM
     | HSTATUS_VTW
     | HSTATUS_VTSR
-    | (0b11 << HSTATUS_VSXL_SHIFT);
+    | (0b11 << HSTATUS_VSXL_SHIFT)
+    | HSTATUS_HUPMM_MASK;
 /// vsstatus has the same visible bits as sstatus.
 pub const VSSTATUS_MASK: u64 = SSTATUS_MASK;
 
@@ -639,6 +653,18 @@ impl CsrFile {
             CSR_MENVCFG => legalize_envcfg(self.regs[csr as usize], MENVCFG_MASK),
             CSR_SENVCFG => legalize_envcfg(self.regs[csr as usize], SENVCFG_MASK),
             CSR_HENVCFG => legalize_envcfg(self.regs[csr as usize], HENVCFG_MASK),
+            // HUPMM reads legalize too (01 reserved, 11 is
+            // unimplemented PMLEN 16), so a raw snapshot
+            // restore cannot resurrect them; every other
+            // hstatus bit reads back as stored.
+            CSR_HSTATUS => {
+                let value = self.regs[CSR_HSTATUS as usize];
+                if (value >> HSTATUS_HUPMM_SHIFT) & 0b11 != 0b10 {
+                    value & !HSTATUS_HUPMM_MASK
+                } else {
+                    value
+                }
+            }
             CSR_HEDELEG => self.regs[CSR_HEDELEG as usize] & HEDELEG_MASK,
             CSR_HGEIE => self.regs[CSR_HGEIE as usize] & HGEIE_MASK,
             CSR_HGEIP => self.regs[CSR_HGEIP as usize] & HGEIP_MASK,
@@ -792,10 +818,15 @@ impl CsrFile {
             }
             CSR_HSTATUS => {
                 // VGEIN is WLRL 0..=GEILEN; a larger write
-                // legalizes to GEILEN.
+                // legalizes to GEILEN. HUPMM is WARL like the
+                // envcfg PMM fields: 01 (reserved) and 11
+                // (PMLEN 16, unimplemented) legalize to 00.
                 let vgein = ((value >> HSTATUS_VGEIN_SHIFT) & 0x3f).min(GEILEN);
-                let value =
+                let mut value =
                     (value & !(0x3f << HSTATUS_VGEIN_SHIFT)) | (vgein << HSTATUS_VGEIN_SHIFT);
+                if (value >> HSTATUS_HUPMM_SHIFT) & 0b11 != 0b10 {
+                    value &= !HSTATUS_HUPMM_MASK;
+                }
                 let cur = self.regs[CSR_HSTATUS as usize];
                 self.regs[CSR_HSTATUS as usize] =
                     (cur & !HSTATUS_WRITABLE) | (value & HSTATUS_WRITABLE);
@@ -1458,10 +1489,12 @@ mod tests {
             0
         );
         // Every writable bit sticks except VGEIN, which
-        // legalizes 63 -> GEILEN (31).
+        // legalizes 63 -> GEILEN (31), and HUPMM, which
+        // legalizes 11 -> 00 (see below).
         assert_eq!(
             csrs.raw(CSR_HSTATUS) & HSTATUS_WRITABLE,
-            (HSTATUS_WRITABLE & !(0x3f << HSTATUS_VGEIN_SHIFT)) | (31 << HSTATUS_VGEIN_SHIFT)
+            (HSTATUS_WRITABLE & !(0x3f << HSTATUS_VGEIN_SHIFT) & !HSTATUS_HUPMM_MASK)
+                | (31 << HSTATUS_VGEIN_SHIFT)
         );
         // HU and the VTSR/VTW/VTVM trap controls round-trip.
         csrs.write(
@@ -1472,6 +1505,18 @@ mod tests {
             csrs.raw(CSR_HSTATUS),
             HSTATUS_HU | HSTATUS_VTSR | HSTATUS_VTW | HSTATUS_VTVM
         );
+        // HUPMM (bits 49:48, Ssnpm) is WARL like the envcfg
+        // PMM fields: only 00 (off) and 10 (PMLEN 7) stick;
+        // 01 (reserved) and 11 (PMLEN 16, unimplemented)
+        // legalize to 00, on write and on read.
+        csrs.write(CSR_HSTATUS, 2 << 48);
+        assert_eq!(csrs.raw(CSR_HSTATUS), 2 << 48);
+        csrs.write(CSR_HSTATUS, 1 << 48);
+        assert_eq!(csrs.raw(CSR_HSTATUS), 0, "HUPMM=01 is reserved");
+        csrs.write(CSR_HSTATUS, 3 << 48);
+        assert_eq!(csrs.raw(CSR_HSTATUS), 0, "PMLEN=16 unsupported");
+        csrs.raw_write(CSR_HSTATUS, u64::MAX);
+        assert_eq!(csrs.read(CSR_HSTATUS, 0, 0, 0) & (0b11 << 48), 0);
     }
 
     #[test]

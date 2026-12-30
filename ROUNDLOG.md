@@ -5230,3 +5230,50 @@ ACT4 not re-run (no arch-test checkout; Ssnpm suite was
 not run at all — Sail signature overflow on the bare-mode
 PMM cases): owed, not claimed. Linux `shmem_init` boot
 proof + ACT4 re-run still owed on Joel's box.
+
+## hstatus.HUPMM pointer masking (2026-12-30)
+
+**Gap (Ssnpm follow-up, the last "not touched" item of the
+pointer-masking privilege-selection round):** `hstatus`.HUPMM
+(bits 49:48) was read-only zero, and `sync_hlv_state` always
+pushed `senvcfg`.PMM as the U/VU masking mode. So an HLV/HSV
+executed in U-mode (HU=1) at VU effective privilege (SPVP=0)
+was masked by the *U-mode* setting in `senvcfg` — in U-mode
+that CSR holds the U setting, not the VU one, which is
+exactly why HUPMM exists. Red tests first: a `hstatus` write
+of HUPMM=0b10 read back 0, and a U-mode tagged HLV with
+`senvcfg`.PMM=0b10 / HUPMM=0 ran (want non-canonical page
+fault).
+
+**What landed (local, unpushed, on top of `e2c0bf9e`):**
+
+- `csr.rs`: `HSTATUS_HUPMM_SHIFT`/`HSTATUS_HUPMM_MASK`,
+  HUPMM added to `HSTATUS_WRITABLE`, WARL-legalized on write
+  and read like the envcfg PMM fields — only 00 (off) and 10
+  (PMLEN 7) stick; 01 (reserved) and 11 (PMLEN 16,
+  unimplemented) legalize to 00, so a raw snapshot restore
+  cannot resurrect them. `lib.rs` re-exports the constants.
+- `cpu.rs`: `sync_hlv_state` substitutes HUPMM into the
+  bus's U/VU PMM slot only when the HLV/HSV executes in
+  U-mode at SPVP=0; HS/M-executed HLV/HSV at SPVP=0 keeps
+  `senvcfg`.PMM, and SPVP=1 (VS) keeps `henvcfg`.PMM
+  regardless of executing privilege. `mmu.rs` `set_pmm`
+  doc updated to match; no MMU logic change.
+- `tests/act4/README.md`: HUPMM added to the locally-fixed
+  CSR WARL list.
+- Not touched: MXR exemption scope for HLV/HSV (existing
+  VS-MXR behaviour kept; whether HS `sstatus`.MXR should
+  also exempt a VU HLV is spec-ambiguous), enable-bit
+  gating, HPM counting, Sv trap-cause triage.
+
+**Verification (sandbox):** rv-core 315/0 (was 314/0; +1
+HUPMM selection test covering U/HS × SPVP ×
+senvcfg/henvcfg/HUPMM plus HSV, hstatus WARL test
+extended), rv-devices 185/0, rv-cli 12/0 (+7 differential,
+7 hello, 5 system), rv-linux-user 23/0 (+14 corpus, 1
+fuzz), rv64-emu-gui 173/0 — full workspace green, fmt
+clean, clippy clean except pre-existing warnings (mmu.rs
+doc list, rv-devices). ACT4 not re-run (no arch-test
+checkout; Ssnpm suite still not generated — Sail signature
+overflow): owed, not claimed. Linux `shmem_init` boot
+proof + ACT4 re-run still owed on Joel's box.

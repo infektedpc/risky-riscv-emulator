@@ -904,8 +904,11 @@ pub trait MemoryBus {
     /// Set the pointer-masking modes (Ssnpm): `senvcfg`.PMM
     /// masks U/VU accesses, `henvcfg`.PMM masks VS accesses
     /// (S/HS masking is Smnpm and M masking is Smmpm, neither
-    /// implemented here). 0b10 = PMLEN 7; every other encoding
-    /// is off here (00 is disabled, 01 reserved, 11 is PMLEN
+    /// implemented here). For an HLV/HSV executed in U-mode
+    /// at VU the CPU substitutes `hstatus`.HUPMM into the
+    /// U/VU slot (see `Cpu::sync_hlv_state`). 0b10 = PMLEN 7;
+    /// every other encoding is off here (00 is disabled, 01
+    /// reserved, 11 is PMLEN
     /// 16, unimplemented — the CSR write path legalizes both
     /// to 00). Default: no-op — only translating buses
     /// ([`Sv39Memory`]) use it.

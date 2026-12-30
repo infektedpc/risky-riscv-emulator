@@ -37,12 +37,13 @@ use crate::csr::{
     CSR_SIE, CSR_SIP, CSR_SSCRATCH, CSR_SSTATUS, CSR_STIMECMP, CSR_STVAL, CSR_STVEC, CSR_VCSR,
     CSR_VL, CSR_VLENB, CSR_VSATP, CSR_VSCAUSE, CSR_VSEPC, CSR_VSIE, CSR_VSIP, CSR_VSSCRATCH,
     CSR_VSSTATUS, CSR_VSTART, CSR_VSTIMECMP, CSR_VSTVAL, CSR_VSTVEC, CSR_VTYPE, CSR_VXRM,
-    CSR_VXSAT, HSTATUS_GVA, HSTATUS_HU, HSTATUS_SPV, HSTATUS_SPVP, HSTATUS_VTSR, HSTATUS_VTVM,
-    HSTATUS_VTW, MCOUNTINHIBIT_CY, MCOUNTINHIBIT_IR, MIE_MASK, MIP_MEIP, MIP_MSIP, MIP_MTIP,
-    MIP_SEIP, MIP_SGEIP, MIP_SSIP, MIP_STIP, MIP_VSEIP, MIP_VSSIP, MIP_VSTIP, MSTATUS_FS_MASK,
-    MSTATUS_FS_OFF, MSTATUS_GVA, MSTATUS_MIE, MSTATUS_MPIE, MSTATUS_MPP_MASK, MSTATUS_MPP_SHIFT,
-    MSTATUS_MPRV, MSTATUS_MPV, MSTATUS_MXR, MSTATUS_SIE, MSTATUS_SPIE, MSTATUS_SPP_SHIFT,
-    MSTATUS_SUM, MSTATUS_TSR, MSTATUS_TVM, MSTATUS_TW, MSTATUS_VS_MASK, MSTATUS_VS_OFF,
+    CSR_VXSAT, HSTATUS_GVA, HSTATUS_HU, HSTATUS_HUPMM_SHIFT, HSTATUS_SPV, HSTATUS_SPVP,
+    HSTATUS_VTSR, HSTATUS_VTVM, HSTATUS_VTW, MCOUNTINHIBIT_CY, MCOUNTINHIBIT_IR, MIE_MASK,
+    MIP_MEIP, MIP_MSIP, MIP_MTIP, MIP_SEIP, MIP_SGEIP, MIP_SSIP, MIP_STIP, MIP_VSEIP, MIP_VSSIP,
+    MIP_VSTIP, MSTATUS_FS_MASK, MSTATUS_FS_OFF, MSTATUS_GVA, MSTATUS_MIE, MSTATUS_MPIE,
+    MSTATUS_MPP_MASK, MSTATUS_MPP_SHIFT, MSTATUS_MPRV, MSTATUS_MPV, MSTATUS_MXR, MSTATUS_SIE,
+    MSTATUS_SPIE, MSTATUS_SPP_SHIFT, MSTATUS_SUM, MSTATUS_TSR, MSTATUS_TVM, MSTATUS_TW,
+    MSTATUS_VS_MASK, MSTATUS_VS_OFF,
 };
 use crate::decode::{CsrOp, CsrSrc, Instruction};
 use crate::mmu::{
@@ -1111,8 +1112,14 @@ impl<B: MemoryBus> Cpu<B> {
     /// bit, and HS-level `sstatus`.MXR applies to both
     /// stages (it is the G-stage MXR; the first stage uses
     /// `vsstatus`.MXR, pushed via `set_vm_state`). MPRV is
-    /// overridden by HLV/HSV. Call [`Cpu::sync_vm_state`]
-    /// afterwards to restore the normal state.
+    /// overridden by HLV/HSV. Pointer masking (Ssnpm)
+    /// follows the effective privilege — VS uses
+    /// `henvcfg`.PMM, VU uses `senvcfg`.PMM — except when
+    /// the HLV/HSV itself executes in U-mode (HU=1) at VU:
+    /// there `senvcfg` holds the U-mode PMM, so
+    /// `hstatus`.HUPMM supplies the VU setting instead.
+    /// Call [`Cpu::sync_vm_state`] afterwards to restore
+    /// the normal state.
     fn sync_hlv_state(&mut self) {
         let mstatus = self.csrs.raw(CSR_MSTATUS);
         let hstatus = self.csrs.raw(CSR_HSTATUS);
@@ -1131,10 +1138,16 @@ impl<B: MemoryBus> Cpu<B> {
             true,
             mstatus & MSTATUS_MXR != 0,
         );
-        self.bus.set_pmm(
-            (self.csrs.raw(CSR_SENVCFG) >> 32) & 3,
-            (self.csrs.raw(CSR_HENVCFG) >> 32) & 3,
-        );
+        // HUPMM replaces senvcfg.PMM only for a U-mode
+        // HLV/HSV at VU effective privilege (see above);
+        // the bus still sees it as the U/VU PMM slot.
+        let pmm_u = if eff_priv == 0 && self.privilege == PrivilegeMode::User {
+            (hstatus >> HSTATUS_HUPMM_SHIFT) & 3
+        } else {
+            (self.csrs.raw(CSR_SENVCFG) >> 32) & 3
+        };
+        self.bus
+            .set_pmm(pmm_u, (self.csrs.raw(CSR_HENVCFG) >> 32) & 3);
         self.bus
             .set_pmp(&pmp_entries_from_csrs(&self.csrs), self.csrs.mseccfg());
     }
@@ -13684,6 +13697,68 @@ mod tests {
         assert_eq!(cpu.step(), StepOutcome::Ran);
         assert_eq!(cpu.step(), StepOutcome::Ran);
         assert_eq!(cpu.reg(11), 0x42);
+    }
+
+    #[test]
+    fn hypervisor_hlv_hupmm_pointer_masking() {
+        // Ssnpm HUPMM (hstatus bits 49:48): an HLV/HSV
+        // executed in U-mode (HU=1) at VU effective privilege
+        // (SPVP=0) is pointer-masked by HUPMM, not by
+        // senvcfg.PMM — in U-mode senvcfg holds the U-mode
+        // setting, so the VU setting lives in HUPMM. The same
+        // HLV executed from HS/M at SPVP=0 uses senvcfg.PMM,
+        // and at SPVP=1 (VS) henvcfg.PMM governs regardless
+        // of the executing privilege.
+        let tagged = (0x2au64 << 57) | 0x1000;
+        // One HLV.B x11, (x10) with x10 = tagged guest VA.
+        // The guest data leaf gains U so VU accesses pass.
+        let setup = |privilege: PrivilegeMode, hstatus: u64, senvcfg: u64, henvcfg: u64| {
+            let mut cpu = cpu_hyp(&[enc_hlv(0x30, 0, 10, 11)]);
+            cpu.bus.inner().write_u64(0x5008, pte(1, 0xdf)).unwrap();
+            cpu.privilege = privilege;
+            cpu.csrs.raw_write(CSR_HSTATUS, hstatus);
+            cpu.csrs.raw_write(CSR_SENVCFG, senvcfg);
+            cpu.csrs.raw_write(CSR_HENVCFG, henvcfg);
+            cpu.set_reg(10, tagged);
+            cpu
+        };
+        let pmm7 = 2u64 << 32;
+        let hupmm7 = 2u64 << 48;
+        // U + HU, SPVP=0: senvcfg.PMM alone does not mask.
+        let mut cpu = setup(PrivilegeMode::User, HSTATUS_HU, pmm7, 0);
+        assert_eq!(
+            cpu.step(),
+            StepOutcome::Trapped(Trap::new(TrapKind::LoadPageFault, tagged)),
+            "U-mode HLV must not use senvcfg.PMM"
+        );
+        // U + HU, SPVP=0: HUPMM=10 masks.
+        let mut cpu = setup(PrivilegeMode::User, HSTATUS_HU | hupmm7, 0, 0);
+        assert_eq!(cpu.step(), StepOutcome::Ran, "HUPMM masks U-mode HLV");
+        assert_eq!(cpu.reg(11), 0x42);
+        // HS, SPVP=0: senvcfg.PMM masks, HUPMM is ignored.
+        let mut cpu = setup(PrivilegeMode::Supervisor, 0, pmm7, 0);
+        assert_eq!(cpu.step(), StepOutcome::Ran, "senvcfg masks HS HLV at VU");
+        assert_eq!(cpu.reg(11), 0x42);
+        let mut cpu = setup(PrivilegeMode::Supervisor, hupmm7, 0, 0);
+        assert_eq!(
+            cpu.step(),
+            StepOutcome::Trapped(Trap::new(TrapKind::LoadPageFault, tagged)),
+            "HUPMM must not mask HS-executed HLV"
+        );
+        // U + HU, SPVP=1 (VS): henvcfg.PMM masks.
+        let mut cpu = setup(PrivilegeMode::User, HSTATUS_HU | HSTATUS_SPVP, 0, pmm7);
+        assert_eq!(cpu.step(), StepOutcome::Ran, "henvcfg masks VS HLV");
+        assert_eq!(cpu.reg(11), 0x42);
+        // HSV shares the selection: U + HU, SPVP=0, HUPMM=10
+        // stores through the tagged guest VA.
+        let mut cpu = cpu_hyp(&[enc_hsv(0x31, 12, 10)]);
+        cpu.bus.inner().write_u64(0x5008, pte(1, 0xdf)).unwrap();
+        cpu.privilege = PrivilegeMode::User;
+        cpu.csrs.raw_write(CSR_HSTATUS, HSTATUS_HU | hupmm7);
+        cpu.set_reg(10, tagged);
+        cpu.set_reg(12, 0x77);
+        assert_eq!(cpu.step(), StepOutcome::Ran, "HUPMM masks U-mode HSV");
+        assert_eq!(cpu.bus.inner().read_u8(0x2000), Ok(0x77));
     }
 
     #[test]
