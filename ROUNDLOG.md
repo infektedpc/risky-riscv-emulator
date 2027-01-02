@@ -954,7 +954,7 @@ in both user mode (`hello from rv64-emu`, exit 0) and system mode
 
 ## Round 7 — RustOS RISC-V kernel boots to the shell prompt (2026-12-07)
 
-First real guest OS on the system runner: Joel's RustOS RISC-V
+First real guest OS on the system runner: the RustOS RISC-V
 kernel (`rustos-kernel`, local head `aa4180c`, fix rounds 1–8,
 NOT pushed) boots under `rv64-emu --kernel` and reaches the
 `rustos> ` prompt with userspace alive — init (pid 3) spawns sh
@@ -1030,7 +1030,7 @@ canonicalization in the F/D arithmetic — a separate round.
 
 ## Round 8 — Virtio legacy (v1) + interactive shell input (2026-12-07)
 
-Joel's "version 2": the two Round 7 follow-ups, in order — (1) a
+The project's "version 2": the two Round 7 follow-ups, in order — (1) a
 legacy virtio mode so RustOS sees its devices, (2) interactive
 shell input from the CLI. Both verified with real RustOS boots
 (kernel `aa4180c`, fix rounds 1–8, local-only, NOT pushed).
@@ -1038,7 +1038,7 @@ shell input from the CLI. Both verified with real RustOS boots
 **Item 1 — Virtio legacy (v1)** (`rv-devices`)
 
 - `src/virtio.rs` — dual-mode transport: `VirtioMmio::new()` is
-  now legacy (version 1, matching Joel's QEMU), `new_modern()` is
+  now legacy (version 1, matching the reference QEMU), `new_modern()` is
   version 2 offering `VIRTIO_F_VERSION_1` (bit 32); blk offers
   FLUSH (bit 9) in both modes. The register map is now the
   correct QEMU one (the old modern map was wrong vs the spec:
@@ -1259,7 +1259,7 @@ reported; RustOS source untouched)**
 - Real Linux kernel boot (no image in sandbox); rv-core
   release F/D NaN canonicalization; QEMU differential (no
   QEMU in sandbox).
-- GUI: Joel confirmed 2026-12-07 the GUI builds and runs
+- GUI: the maintainer confirmed 2026-12-07 the GUI builds and runs
   on-box and the demo hello prints all three lines in the
   terminal panel. A kernel file dialog landed in the GUI
   (head `acf51808`); a disk picker is queued and starts once
@@ -1267,12 +1267,12 @@ reported; RustOS source untouched)**
 
 ## Round 9 — Multi-hart (SMP) support (2026-12-07)
 
-Joel asked for it directly ("can we make it multi hart"). The
+The maintainer asked for it directly ("can we make it multi hart"). The
 emulator was single-hart, so the round-10 RustOS kernel's
 multi-hart race (null trap-frame pointer, `sepc=0x80205484
 stval=0x50`) could not reproduce there. This round makes the
 emulator a real stand-in for QEMU's `-smp 4`. NOT pushed (no
-local git in these repos; snapshot pushes need Joel at the
+local git in these repos; snapshot pushes need the maintainer at the
 screen).
 
 **CLI: `--smp N` (default 1, max 16).** `SystemEmulator::
@@ -1425,7 +1425,7 @@ this round.
   that is evidence, not proof: the fault is racy on QEMU
   (same file, different outcomes), so a single clean emulator
   run does not close it. Round 11 owns the fix.
-- Real Linux kernel boot (no image in sandbox — Joel built
+- Real Linux kernel boot (no image in sandbox — the maintainer built
   vmlinux 2026-12-07, GUI load fails on its RAM-relative
   PT_LOADs; a fix round is running elsewhere); rv-core
   release F/D NaN canonicalization; QEMU differential (no
@@ -1619,7 +1619,7 @@ in the title and the clone URL.
 
 This batch implements the Tier 1 ISA baseline from the research
 page plus the remaining RVA22 items and the small RVA23 items, in
-the order Erin set: B, Sstc, Sv48, then Zicbom/Zicbop/Zicboz,
+the order the maintainer set: B, Sstc, Sv48, then Zicbom/Zicbop/Zicboz,
 Zfhmin, Zicond, Svinval, Svade/Svadu, Svpbmt, Svnapot, then Zfa,
 Zimop/Zcmop, Zcb, Zawrs, Supm/Ssnpm, Sscofpmf (cheap part). V
 (vector) and H (hypervisor) are explicitly deferred — nothing in
@@ -1805,7 +1805,7 @@ sstc, sv48, svadu, svinval, svnapot, svpbmt, supm, ssnpm.
   non-stop mode are still unimplemented.
 - Snapshots are still sequential-mode only; snapshot files are
   still ~134 MiB uncompressed.
-- No real QEMU / real vmlinux boot proof on Joel's box yet
+- No real QEMU / real vmlinux boot proof on the host machine yet
   (nothing in this batch changes the boot path, but the
   corrected Svinval/FCVT encodings and the new DTB
   advertisement change what a guest kernel sees, so the next
@@ -2333,7 +2333,7 @@ feature, deferred).
   (exit 42, expected stdout); QEMU side reports missing.
 
 **Still owed.** QEMU/Spike differential comparison (QEMU
-11.1.0, on Joel's box — `diff.py` is ready); a full RISCOF
+11.1.0, on the host machine — `diff.py` is ready); a full RISCOF
 run (needs a pre-ACT4 suite checkout + Sail); ACT4 end-to-end
 (needs Sail for expected signatures, the UDB toolchain to
 validate the draft UDB config, and a `sail.json` for the
@@ -2518,9 +2518,9 @@ first draft assumed (`vmne`, `vmnxor`, `vfwredsumu`,
   Zfh + the breakpoint test). **There are no vector tests
   in riscv-tests** (0 `rv64uv` files); vector coverage here
   is the vtest program above. QEMU lockstep differential
-  for V is still owed on Joel's box (QEMU is not installed
+  for V is still owed on the host machine (QEMU is not installed
   in this sandbox); riscv-arch-test ACTs are blocked
-  pending Erin's go-ahead on the paused clone.
+  pending maintainer go-ahead on the paused clone.
 - `cargo fmt --check`: 15 diffs, all pre-existing, all in
   files this stage did not touch (`sbi.rs` x2,
   `virtio.rs` x13). My files are fmt-clean (the vector
@@ -2583,9 +2583,9 @@ first draft assumed (`vmne`, `vmnxor`, `vfwredsumu`,
 - H (hypervisor) is next, per the authorised order; then
   virtio-net + virtio-rng, block chaining, GDB completeness,
   PMP, JIT as optional backend, PCI.
-- QEMU lockstep differential for V on Joel's box (QEMU
+- QEMU lockstep differential for V on the host machine (QEMU
   >= 10, ideally 11.1.0); riscv-arch-test ACT4 end-to-end
-  needs Erin's go-ahead on the paused clone.
+  needs maintainer go-ahead on the paused clone.
 - On-box QEMU boot of a vector guest (e.g. a Linux kernel
   with V enabled, or the vtest program under QEMU's
   `qemu-system-riscv64 -cpu rv64,v=true`) is the real test
@@ -2598,7 +2598,7 @@ first draft assumed (`vmne`, `vmnxor`, `vfwredsumu`,
   later stage); `vlm`/`vsm` require vd == v0 and eew 8;
   segment vd must be field-aligned.
 - The 4 pre-existing hello-ELF test failures, pushing to
-  GitHub (blocked until Erin sends credentials after Joel
+  GitHub (blocked until the collaborator sends credentials after the maintainer
   adds her), and the real-QEMU / real-vmlinux proof are
   still owed, as before. Nothing was pushed or committed.
 
@@ -2747,7 +2747,7 @@ and HS-mode traps use the S CSRs directly.
   flags, so G-stage permission changes without an hgatp
   root change rely on the guest fencing (HFENCE/SFENCE),
   as with normal TLB staleness.
-- QEMU differential is owed on Joel's box (no QEMU in
+- QEMU differential is owed on the host machine (no QEMU in
   this sandbox): two-stage boot of a real hypervisor/KVM
   guest, HLV/HSV against QEMU, HFENCE behaviour, and an
   on-box QEMU boot of a guest that reads the new DTB
@@ -2757,7 +2757,7 @@ and HS-mode traps use the S CSRs directly.
   then block chaining, then GDB completeness, then PMP,
   then JIT as optional backend, then PCI.
 - The 4 pre-existing hello-ELF test failures, pushing to
-  GitHub (blocked until Erin sends credentials after Joel
+  GitHub (blocked until the collaborator sends credentials after the maintainer
   adds her), and the real-QEMU / real-vmlinux proof are
   still owed, as before. Nothing was pushed or committed.
 
@@ -2867,7 +2867,7 @@ is host-side test config and is not snapshotted.
 - Userspace-NAT (SLIRP-like) backend for virtio-net:
   DHCP, ARP, DNS proxy, UDP/TCP NAT via host sockets.
   Until then, net is loopback-only.
-- Guest-network testing on Joel's box (no QEMU here):
+- Guest-network testing on the host machine (no QEMU here):
   a Linux guest booting with the new DTB, virtio-net
   driver probing slot 3 (MAC in `ip link`, link up),
   a TX/RX loopback check from inside the guest, and
@@ -2878,7 +2878,7 @@ is host-side test config and is not snapshotted.
   GDB completeness, then PMP, then JIT as optional
   backend, then PCI.
 - The 4 pre-existing hello-ELF test failures, pushing to
-  GitHub (blocked until Erin sends credentials after Joel
+  GitHub (blocked until the collaborator sends credentials after the maintainer
   adds her), and the real-QEMU / real-vmlinux proof are
   still owed, as before. Nothing was pushed or committed.
 
@@ -2962,7 +2962,7 @@ almost all hot code, so a real boot will gain less).**
   system bus; the Sv39 number is the honest one.
 
 **Verification (Rust 1.100.1, cargo at
-/home/hatch/.cargo/bin).**
+<home>/.cargo/bin).**
 
 - `cargo test -p rv-core --lib`: **245 passed, 0 failed**
   (238 before this stage + 7 new). New tests: chaining
@@ -3006,8 +3006,7 @@ almost all hot code, so a real boot will gain less).**
 - No kernel-boot speed measurement yet: the numbers
   above are a synthetic loop, not the round-11 kernel
   Tier 1 used, and no real vmlinux exists in this
-  sandbox. A boot-time comparison is owed on Joel's
-  box (or with a real kernel here when one is available).
+  sandbox. A boot-time comparison is owed on the host machine (or with a real kernel here when one is available).
 - QEMU is not installed in this sandbox, so no guest
   differential check was possible here; the riscv-tests
   differential harness (Stage 2) still covers
@@ -3016,8 +3015,8 @@ almost all hot code, so a real boot will gain less).**
 - Next, per the authorised order: GDB completeness,
   then PMP, then JIT as optional backend, then PCI.
 - The 4 pre-existing hello-ELF test failures, pushing
-  to GitHub (blocked until Erin sends credentials after
-  Joel adds her), and the real-QEMU / real-vmlinux proof
+  to GitHub (blocked until the collaborator sends credentials after
+  the repository owner adds the collaborator), and the real-QEMU / real-vmlinux proof
   are still owed, as before. Nothing was pushed or
   committed.
 
@@ -3097,7 +3096,7 @@ almost all hot code, so a real boot will gain less).**
   guest load from 0x1000 on each `step_single` (for Z3).
 
 **Verification (Rust 1.100.1, cargo at
-/home/hatch/.cargo/bin).**
+<home>/.cargo/bin).**
 
 - `cargo test -p rv-devices --lib gdb`: **12 passed, 0
   failed** (10 before this stage + 2 new:
@@ -3161,8 +3160,8 @@ almost all hot code, so a real boot will gain less).**
 - Next, per the authorised order: PMP, then JIT as
   optional backend (interpreter kept), then PCI.
 - The 4 pre-existing hello-ELF test failures, pushing
-  to GitHub (blocked until Erin sends credentials after
-  Joel adds her), and the real-QEMU / real-vmlinux proof
+  to GitHub (blocked until the collaborator sends credentials after
+  the repository owner adds the collaborator), and the real-QEMU / real-vmlinux proof
   are still owed, as before. Nothing was pushed or
   committed.
 
@@ -3333,8 +3332,8 @@ no standard DTB property for PMP.
 - Next, per the authorised order: JIT as optional
   backend (interpreter kept), then PCI.
 - The 4 pre-existing hello-ELF test failures, pushing
-  to GitHub (blocked until Erin sends credentials after
-  Joel adds her), and the real-QEMU / real-vmlinux proof
+  to GitHub (blocked until the collaborator sends credentials after
+  the repository owner adds the collaborator), and the real-QEMU / real-vmlinux proof
   are still owed, as before. Nothing was pushed or
   committed.
 
@@ -3493,7 +3492,7 @@ so a real kernel boot will gain less.
   only — unchanged by this stage.
 - Next, per the authorised order: PCI. The 4 pre-existing
   hello-ELF test failures, pushing to GitHub (blocked until
-  Erin sends credentials after Joel adds her), and the
+  the collaborator sends credentials after the repository owner adds the collaborator), and the
   real-QEMU / real-vmlinux proof are still owed, as before.
   Nothing was pushed or committed.
 
@@ -3642,7 +3641,7 @@ source 42.
 
 **Not done / still owed.**
 
-- Guest PCI testing on Joel's box (QEMU is not installed
+- Guest PCI testing on the host machine (QEMU is not installed
   in this sandbox): Linux enumerating the PCI bridge,
   virtio-net-pci and virtio-blk-pci, INTx interrupts 32/33,
   and a blk read through the PCI device. The local tests
@@ -3660,7 +3659,7 @@ source 42.
   still owed.
 - The 4 pre-existing hello-ELF test failures, and the
   real-QEMU / real-vmlinux proof, are still owed, as before.
-- This was the last authorised stage. Erin said on
+- This was the last authorised stage. The maintainer said on
   2026-12-09: "Wait for PCI to finish, then push
   everything" — so the push of all the local risky stages
   together is now unblocked from the PCI side. Nothing was
@@ -3668,7 +3667,7 @@ source 42.
 
 ## Linux boot stall investigation — __delay / calibrate_delay (2026-12-10)
 
-On-box symptom (Joel's box, release build of 950a87e): Linux
+On-box symptom (the host machine, release build of 950a87e): Linux
 7.4.0-rc6 (`.../riscvlinux/linux/arch/riscv/boot/Image`,
 `--disk .../riscvlinux/riscv_rootfs.img`,
 `--bootargs "console=ttyS0 root=/dev/vda rw"`) exhausts its
@@ -3746,13 +3745,13 @@ exercises (a device interaction — virtio-blk/disk or
 UART probe — past `calibrate_delay`, or a guest state
 the synthetic guests do not reproduce).
 
-On-box experiment to run next (Joel's box, in order):
+On-box experiment to run next (the host machine, in order):
 
 1. QEMU control boot, same files and args:
    `qemu-system-riscv64 -machine virt -cpu rv64 -m 128M
-   -kernel /media/infektedpc/1TB/Workspace/riscvlinux/linux/arch/riscv/boot/Image
+   -kernel /media/<user>/1TB/Workspace/riscvlinux/linux/arch/riscv/boot/Image
    -append "console=ttyS0 root=/dev/vda rw"
-   -drive file=/media/infektedpc/1TB/Workspace/riscvlinux/riscv_rootfs.img,format=raw,if=virtio
+   -drive file=/media/<user>/1TB/Workspace/riscvlinux/riscv_rootfs.img,format=raw,if=virtio
    -nographic` — boots to a prompt, or stalls the same
    way? That one answer splits kernel/rootfs from risky.
 2. If QEMU boots and risky still stalls: a GDB-stub
@@ -3784,7 +3783,7 @@ investigation. Nothing pushed or committed.
 
 ## Linux boot stall investigation, follow-up — QEMU boots, risky stalls (2026-12-10)
 
-Decisive new fact (Erin, 2026-12-10): the same Image +
+Decisive new fact (on-box report, 2026-12-10): the same Image +
 `riscv_rootfs.img`, same bootargs, 128M, 1 hart, **boots
 in QEMU to a `UCanLinux login:` prompt, root login
 works, fast**. The previous entry's "most likely outside
@@ -3903,22 +3902,22 @@ What this rules in and out (ranked):
    path to `calibrate_delay`; Linux does not wait on
    MSI machinery before the timer is up.
 
-On-box experiment to run next (Joel's box, exact
+On-box experiment to run next (the host machine, exact
 commands — paste them; do not retype from memory):
 
 ```
-cd /media/infektedpc/1TB/Workspace/risky-riscv-emulator
+cd /media/<user>/1TB/Workspace/risky-riscv-emulator
 ./target/release/rv64-emu --kernel --gdb-port 1234 \
   --bootargs "console=ttyS0 root=/dev/vda rw" \
-  --disk /media/infektedpc/1TB/Workspace/riscvlinux/riscv_rootfs.img \
+  --disk /media/<user>/1TB/Workspace/riscvlinux/riscv_rootfs.img \
   --max-instructions 2000000000 \
-  /media/infektedpc/1TB/Workspace/riscvlinux/linux/arch/riscv/boot/Image
+  /media/<user>/1TB/Workspace/riscvlinux/linux/arch/riscv/boot/Image
 ```
 
 In a second terminal, same box:
 
 ```
-cd /media/infektedpc/1TB/Workspace/riscvlinux/linux
+cd /media/<user>/1TB/Workspace/riscvlinux/linux
 riscv64-linux-gnu-gdb -q vmlinux
 (gdb) target remote :1234
 (gdb) info registers pc ra sp
@@ -4114,7 +4113,7 @@ HEAD still 950a87e.
 
 ## 2026-12-10 — GDB `m`/`M`/`X` lengths are hex, not decimal (on-box `dump memory` failure)
 
-**Symptom.** On Joel's box, after the qXfer and fcsr fixes, gdb-multiarch
+**Symptom.** On the host machine, after the qXfer and fcsr fixes, gdb-multiarch
 connected and `x/16gx $sp` worked, but `dump memory /tmp/logbuf.bin
 0xffffffff81c5dbe8 0xffffffff81c7dbe8` (the 128KB printk log buffer, to read
 the panic message) failed at once: `Cannot access memory at address
@@ -4141,7 +4140,7 @@ back correctly.
 
 **Verification.** rv-devices lib **135 passed / 2 failed** (the 2 are the
 known hello.elf false positives); `cargo fmt --check -p rv-devices`
-clean. Not yet on Joel's box — patched in place there next, then the
+clean. Not yet on the host machine — patched in place there next, then the
 `dump memory` retry reads the panic message out of `__log_buf`.
 
 ## Stage 4 — virtio-snd (MMIO) (2026-12-10)
@@ -4208,7 +4207,7 @@ PipeWire/PulseAudio backend would be a third
 `SoundBackend` variant holding a stream opened at
 START, fed from the TX drain where the WAV backend
 appends, and closed at RELEASE; the device side is
-unchanged. That belongs on Joel's box, not the
+unchanged. That belongs on the host machine, not the
 sandbox; sink stays the default. See README.md.
 
 **Snapshots.** Format bumped v6 → v7: `decode_virtio_slot`
@@ -4264,7 +4263,7 @@ local only.
 
 ## Virtio-gpu scanout ordering fixes (2026-12-12)
 
-Erin had never seen the Display pane show anything, so the
+The maintainer had never seen the Display pane show anything, so the
 path was treated as broken until proven. The standard
 create→attach→set-scanout→transfer→flush sequence already
 worked (existing `gpu_2d_create_scanout_transfer` test),
@@ -4295,7 +4294,7 @@ pane screenshot PPM, pixels asserted. Verification:
 (same known hello.elf false positives);
 `cargo test -p rv64-emu-gui` 163 passed / 0 failed; fmt
 clean; clippy only pre-existing warnings in untouched
-code. Wayland visual proof still owed on Joel's box.
+code. Wayland visual proof still owed on the host machine.
 Local only, uncommitted, on top of `8f6376e`. See the GUI
 ROUNDLOG entry of the same date for the accompanying
 default-bootargs (`console=ttyS0 console=hvc0`) and
@@ -4303,12 +4302,12 @@ Display-attached-at-startup changes.
 
 ## JIT + diff vs interpreter (2026-12-12)
 
-Erin chose "Diff vs interpreter first" — an explicit
+The project chose "Diff vs interpreter first" — an explicit
 change to her GUI mockup spec, which labelled the third
 Engine option "JIT + diff vs QEMU". QEMU diff is
 deferred; this harness diffs the JIT against risky's own
 interpreter, which is kept as oracle. Local only,
-uncommitted, on top of `702f462`; Erin approves any push
+uncommitted, on top of `702f462`; pushes require maintainer approval
 after the report.
 
 Harness (`rv-core`): per-instruction lockstep. In diff
@@ -4403,8 +4402,8 @@ crates shows only pre-existing warnings in untouched
 code (mmu doc list, bus collapsible-if, Clint Default,
 two system.rs test lints). No ISA/DTB/versions changes.
 
-Not done / owed: on-box verification on Joel's box
-after Erin approves the push and Joel pulls/builds —
+Not done / owed: on-box verification on the host machine
+after maintainer approval of the push and a maintainer pulls/builds —
 Wayland dropdown visual, a real guest (RustOS/Linux) in
 JIT + diff with the checked count growing, Performance
 card behaviour, and using diff mode in the Linux
@@ -4414,7 +4413,7 @@ Nothing pushed, nothing committed.
 
 ## riscv-tests drifts diagnosed: MPRV fetch privilege (2026-12-12)
 
-Erin picked the three riscv-tests drifts recorded at the JIT
+The maintainer picked the three riscv-tests drifts recorded at the JIT
 stage (208 passed / 28 failed / 1 error vs Stage 2's
 210/27/0). Diagnosis: only two were drifts, with one root
 cause; the third never moved.
@@ -4476,7 +4475,7 @@ nothing committed.
 
 ## PMP page-table-walk check + Smepmp (2026-12-12)
 
-Stage 1 of Erin's chosen order (PMP walk check + Smepmp,
+Stage 1 of the chosen project order (PMP walk check + Smepmp,
 then JIT B-op coverage, then ACT4). Closes the gap recorded
 since the PMP stage: page-table-walk PTE reads were not
 PMP-checked, and there was no Smepmp.
@@ -4559,12 +4558,12 @@ S/U-only) — software's responsibility, as on real
 hardware. On-box proof owed: Linux/RustOS boot unchanged
 after pull (page tables under the firmware grant), and a
 guest exercising mseccfg (e.g. OpenSBI with Smepmp) if
-Joel wants one. Nothing pushed, nothing committed by the
+The maintainer wants one. Nothing pushed, nothing committed by the
 worker; left ready to push.
 
 ## JIT B-op coverage (2026-12-12)
 
-Stage 2 of Erin's chosen order (PMP/Smepmp, then JIT B-op
+Stage 2 of the chosen project order (PMP/Smepmp, then JIT B-op
 coverage, then ACT4). The JIT previously compiled RV64IM
 core only; every B/Zicond op fell back whole-block to the
 interpreter and was therefore also unchecked by JIT + diff.
@@ -4633,8 +4632,8 @@ ready to push.
 
 ## ACT4 stage — survey, config corrections, DUT-side proof (2026-12-12)
 
-Stage 3 of Erin's chosen order (PMP/Smepmp, JIT B-ops, ACT4).
-Erin approved processing the riscv-arch-test clone
+Stage 3 of the chosen project order (PMP/Smepmp, JIT B-ops, ACT4).
+The maintainer approved processing the riscv-arch-test clone
 (`0d4a90a`, 2026-12-10). End-to-end ACT4 did **not** run:
 the sandbox has uv and the xPack GCC toolchain but no
 `sail_riscv_sim` (compatible version 0.17.1; computes the
@@ -4643,7 +4642,7 @@ without it), no Ruby/Bundler for the UDB gem, no mise, and
 the framework Python packages are not installed. Each is a
 hard dependency and obtaining them means external downloads,
 which this stage did not do. `tests/act4/README.md` records
-the exact install/run commands for Joel's box.
+the exact install/run commands for the host machine.
 
 What landed offline instead:
 
@@ -4673,7 +4672,7 @@ No emulator code changed; baselines untouched (rv-core
 riscv-tests 210/27/0 from stage 2). NOT VALIDATED markers
 remain, correctly, until a suite actually runs with Sail.
 
-## ACT4 end-to-end (2026-12-13, Erin's order stage 3, downloads approved)
+## ACT4 end-to-end (2026-12-13, the project's order stage 3, downloads approved)
 
 ACT4 ran for real: mise 2026.12.6, Ruby 3.4.13, uv 0.13.12,
 Bundler 4.1.1, udb gem 0.1.18, Sail 0.17.1 against the
@@ -4713,9 +4712,9 @@ Baselines: rv-core 297/0, rv-devices lib 177/2 (known
 hello.elf false positives), gui 170/0, riscv-tests
 210/27/0, fmt clean.
 
-## GUI tab placement: title bar row (2026-12-16, Erin's on-box report)
+## GUI tab placement: title bar row (2026-12-16, the on-box report)
 
-Erin reported from Joel's box (photo) that the pop-out tabs
+The maintainer reported from the host machine (photo) that the pop-out tabs
 were not up in the title bar area: they sat in a strip below
 the title area, with Serial detached in a separate window.
 Audit against her settled spec found two deviations:
@@ -4747,12 +4746,12 @@ bar row carries title + five docked tabs + pill with the
 main strip separate; detached windows client-decorated with
 title-bar controls that no-op after docking). rv-core and
 rv-devices untouched. fmt clean. Wayland presentation still
-needs Erin's on-box check after pull: one window at launch,
+needs the on-box check after pull: one window at launch,
 five tabs in the title bar row, pop Serial out and back.
 
 ## Display flashing black/grey with an undrawn guest (2026-12-16)
 
-Erin, on-box: RustV in the GUI, Display header "virtio-gpu
+The maintainer, on-box: RustV in the GUI, Display header "virtio-gpu
 1024x768 scanout live", picture black flashing black/grey.
 RustV's compositor/hello/terminal/sh had failed to spawn
 (embedded ELFs missing), so the guest likely never drew —
@@ -4796,7 +4795,7 @@ Wayland presentation.
 
 ## Three-host programme, stage 1: portability audit + build proof (2026-12-17)
 
-Erin: risky should be built entirely for riscv64, arm64 and
+The maintainer: risky should be built entirely for riscv64, arm64 and
 x86-64, JIT backends added over time. Sequence: (1) this
 audit/proof, (2) arm64 JIT backend, (3) riscv64 JIT backend.
 
@@ -4853,7 +4852,7 @@ false positives and are not gated yet; GUI cross-check
 needs a sysroot job). NOTE: snapshot pushes from the
 sandbox cannot land workflow files (GitHub App lacks the
 workflows permission) — this file must be pushed from
-Joel's box or via the web UI to take effect.
+The host machine or via the web UI to take effect.
 
 Roadmap: interpreter everywhere today, JIT x86-64 today;
 arm64 JIT backend next (AArch64 codegen behind the same
@@ -4904,7 +4903,7 @@ README honesty: header no longer claims "Boots Linux
 boot proof owed. SBI section now lists SRST and SUSP as
 implemented (they were; the README undersold it).
 
-Proof still owed on Joel's box: pull, boot the Linux
+Proof still owed on the host machine: pull, boot the Linux
 image; success is past shmem_init to a login prompt. If
 it still panics, discriminator order: (1) interpreter-only
 boot + earlycon log, (2) `--dtb-isa-profile` hiding V/B,
@@ -4916,7 +4915,7 @@ hello.elf false positives), gui 175/0, fmt clean.
 
 ## Display black under rustos — virtio-gpu attach-backing (2026-12-21)
 
-Erin: rustos runs fine in risky, Display draws nothing.
+The maintainer: rustos runs fine in risky, Display draws nothing.
 Cause: `RESOURCE_ATTACH_BACKING` read its entries array
 from the second descriptor in the chain. Linux's
 virtio-gpu driver sends header + resource_id + nr_entries
@@ -4994,7 +4993,7 @@ pass, rv64-emu-gui 173/0, fmt clean, clippy clean except one
 pre-existing mmu.rs doc warning. ACT4 not re-run (no arch-test checkout in this
 sandbox): the F 69 / D 68 / Zfhmin 2 rounding failures are
 expected to collapse, but that number is owed, not claimed.
-Linux `shmem_init` boot proof still owed on Joel's box.
+Linux `shmem_init` boot proof still owed on the host machine.
 
 ## mcycle/minstret live + mcountinhibit (2026-12-27)
 
@@ -5080,7 +5079,7 @@ rv64-emu-gui 173/0, fmt clean, clippy clean except the
 pre-existing mmu.rs doc warning. ACT4 not re-run (no arch-test
 checkout): the CSR WARL cases for mie/mip/hideleg/tvec are
 expected to collapse, owed not claimed. Linux `shmem_init`
-boot proof + ACT4 re-run still owed on Joel's box.
+boot proof + ACT4 re-run still owed on the host machine.
 
 ## hedeleg/hgeie GEILEN + mstatus WARL + guest-external firing (2026-12-29)
 
@@ -5127,7 +5126,7 @@ rv64-emu-gui 173/0, fmt clean, clippy clean except the
 pre-existing mmu.rs doc warning. ACT4 not re-run (no
 arch-test checkout): hedeleg/hgeie/mstatus WARL cases
 expected to collapse, owed not claimed. Linux `shmem_init`
-boot proof + ACT4 re-run still owed on Joel's box.
+boot proof + ACT4 re-run still owed on the host machine.
 
 ## envcfg WARL + PMM encoding (2026-12-29)
 
@@ -5184,7 +5183,7 @@ except the pre-existing mmu.rs doc warning. ACT4 not
 re-run (no arch-test checkout): envcfg CSR-walk cases
 expected to collapse except the FIOM config mismatch,
 owed not claimed. Linux `shmem_init` boot proof + ACT4
-re-run still owed on Joel's box.
+re-run still owed on the host machine.
 
 ## Pointer-masking privilege selection + exemptions (2026-12-29)
 
@@ -5229,7 +5228,7 @@ except pre-existing warnings (mmu.rs doc list, rv-devices).
 ACT4 not re-run (no arch-test checkout; Ssnpm suite was
 not run at all — Sail signature overflow on the bare-mode
 PMM cases): owed, not claimed. Linux `shmem_init` boot
-proof + ACT4 re-run still owed on Joel's box.
+proof + ACT4 re-run still owed on the host machine.
 
 ## hstatus.HUPMM pointer masking (2026-12-30)
 
@@ -5276,4 +5275,33 @@ clean, clippy clean except pre-existing warnings (mmu.rs
 doc list, rv-devices). ACT4 not re-run (no arch-test
 checkout; Ssnpm suite still not generated — Sail signature
 overflow): owed, not claimed. Linux `shmem_init` boot
-proof + ACT4 re-run still owed on Joel's box.
+proof + ACT4 re-run still owed on the host machine.
+
+## SBI IPI/RFNC hart-mask semantics (2026-12-30, excluded from `51eebe8a`; reconciled 2026-12-31)
+
+**Gap:** `sbi.rs` treated an all-ones hart mask as "all harts",
+silently dropped mask bits naming non-existent harts, and RFNC
+returned success for any fid. Per SBI spec §3.1.1 the all-harts
+encoding is `hart_mask_base == -1` (mask ignored); a mask naming
+a non-existent hart is `SBI_ERR_INVALID_PARAM` with no partial
+delivery; a zero mask is valid with any base.
+
+**What landed (local, unpushed — this file was the concurrent
+edit excluded from the `51eebe8a` push, so it is NOT on that
+head):** `hart_mask_targets(mask, base, hart_count)` decodes the
+pair (`checked_add`, so base near `u64::MAX` cannot wrap onto a
+real hart); IPI `send_ipi` and RFNC fids 0..=6 validate through
+it, RFNC fid >6 is `SBI_ERR_NOT_SUPPORTED`. Remote-fence itself
+remains a no-op (remote TLB invalidation not modelled).
+2026-12-31 morning round added the overflow edge to the test:
+base `u64::MAX-1` + mask `0b10` is INVALID_PARAM for both IPI
+and RFNC, nothing delivered (base `u64::MAX` is the sentinel,
+`u64::MAX-1` an ordinary non-existent hartid).
+
+**Verification (sandbox, 2026-12-31):** rv-devices 186/0
+(tokproof fnv1a64:5b4657e826ff0bad; baseline before today's
+assertions also 186/0). rv-core/GUI not re-run this round
+(no core/GUI files touched; Dec-30 scores 315/173 stand).
+ACT4 + Linux `shmem_init` boot proof still owed on the host machine.
+Push readiness: `crates/rv-devices/src/sbi.rs` + this entry,
+on top of `51eebe8a` — reconcile against remote head first.

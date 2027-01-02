@@ -1,4 +1,4 @@
-//! The New Machine wizard: Joel's stepped create flow
+//! The New Machine wizard: the project's stepped create flow
 //! (2026-12-12): "after name machine should then ask and use
 //! a file picker for the kernel then next the storage and a
 //! file picker or to create a disk image then next there
@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use crate::host_ram;
 use crate::machine::{self, LoadKind, Machine, MachineConfig};
 
-/// One wizard step. Order is Joel's spec; membership is
+/// One wizard step. Order is the project spec; membership is
 /// data ([`WizardStep::ALL`]) for the step indicator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WizardStep {
@@ -65,16 +65,21 @@ impl WizardStep {
         }
     }
 
+    /// The following wizard step, or `None` on the last one
+    /// (where the dialog's primary button becomes Save).
     pub fn next(self) -> Option<WizardStep> {
         Self::ALL.get(self.number()).copied()
     }
 
+    /// The previous wizard step, or `None` on the first one
+    /// (where Back is disabled); entered values are kept.
     pub fn back(self) -> Option<WizardStep> {
         self.number()
             .checked_sub(2)
             .and_then(|i| Self::ALL.get(i).copied())
     }
 
+    /// Whether this is the final step before Save.
     pub fn is_last(self) -> bool {
         self.next().is_none()
     }
@@ -117,7 +122,7 @@ pub const DISK_SIZE_LABELS: &[&str] = &[
     "64 MiB", "128 MiB", "256 MiB", "512 MiB", "1 GiB", "2 GiB", "4 GiB", "8 GiB",
 ];
 
-/// Default create size: 512 MiB, the size of Joel's BusyBox
+/// Default create size: 512 MiB, the size of the reference BusyBox
 /// rootfs image.
 pub const DISK_DEFAULT_MB: u64 = 512;
 

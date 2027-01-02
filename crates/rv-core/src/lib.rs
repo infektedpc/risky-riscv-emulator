@@ -18,6 +18,14 @@
 //! zero-extended both operands (MULHU semantics for both); see
 //! `ROUNDLOG.md`.
 
+//!
+//! Front ends: the GUI (`rv64-emu-gui`) and the CLI (`rv-cli`)
+//! never touch this crate's internals directly for system
+//! guests — they drive `rv-devices`' system runner, which owns
+//! the [`Cpu`]s. User-mode guests reach the CPU through
+//! `rv-linux-user`. Debug and Performance panes read CPU state
+//! through those runners' status snapshots, so what the UI
+//! shows is always the architectural state, never a copy.
 pub mod cpu;
 pub mod csr;
 pub mod decode;

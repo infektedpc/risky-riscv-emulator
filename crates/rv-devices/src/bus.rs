@@ -509,6 +509,8 @@ struct BusInner {
 pub struct SharedBus(Arc<BusInner>);
 
 impl SharedBus {
+    /// Build the physical bus: zeroed RAM plus every
+    /// memory-mapped device at its fixed address.
     pub fn new(ram_size: u64) -> Self {
         Self::with_harts(ram_size, 1)
     }
@@ -553,6 +555,8 @@ impl SharedBus {
         self.0.harts
     }
 
+    /// The guest RAM address range, for loaders, snapshots
+    /// and the Hardware pane's memory map.
     pub fn ram_range(&self) -> (u64, u64) {
         (RAM_BASE, RAM_BASE + self.0.ram_size)
     }
@@ -1132,6 +1136,9 @@ impl SharedBus {
 
     // -- locks ----------------------------------------------------
 
+    /// Lock the MMIO device set. RAM deliberately stays
+    /// outside this lock so the fetch/load/store hot path
+    /// never contends with device access.
     fn lock_devices(&self) -> MutexGuard<'_, Devices> {
         self.0.devices.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -1160,6 +1167,8 @@ impl SharedBus {
         self.0.plic_generation.load(Ordering::Relaxed)
     }
 
+    /// Advance the PLIC generation counter so harts notice
+    /// a changed interrupt line without polling the device.
     fn bump_plic_generation(&self) {
         self.0.plic_generation.fetch_add(1, Ordering::Relaxed);
     }
@@ -1575,6 +1584,8 @@ impl SharedBus {
         self.process_pci_virtio_locked(&mut d, dev);
     }
 
+    /// Service one virtio-pci device's queues while the
+    /// device lock is held (descriptor walk + completion).
     fn process_pci_virtio_locked(&self, devices: &mut Devices, dev: usize) {
         if dev >= devices.pci.devices.len() {
             return;
@@ -1642,6 +1653,7 @@ impl SharedBus {
         None
     }
 
+    /// Which virtio-MMIO slot an address falls in, if any.
     fn virtio_slot_static(addr: u64) -> Option<usize> {
         if (VIRTIO_BASE..VIRTIO_BASE + VIRTIO_SLOT_COUNT as u64 * VIRTIO_SLOT_SIZE).contains(&addr)
         {
@@ -1959,6 +1971,10 @@ impl SharedBus {
     }
 }
 
+/// The CPU-facing bus interface: byte-assembled physical
+/// accesses routed to RAM or MMIO, with unmapped
+/// addresses faulting as access faults. The Sv39 layer
+/// above enforces alignment and page permissions.
 impl MemoryBus for SharedBus {
     fn read_u8(&mut self, addr: u64) -> Result<u8, Trap> {
         self.read_byte(addr)

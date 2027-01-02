@@ -165,13 +165,15 @@ impl PaneHomes {
 
     /// The startup layout: only the main window opens, with
     /// every title-bar pane — Display included — attached in
-    /// its tab (Erin's call, 2026-12-12; the Display used to
+    /// its tab (the project decision, 2026-12-12; the Display used to
     /// start detached QEMU-style). Detaching any pane by hand
     /// afterwards works exactly as before.
     pub fn startup() -> Self {
         Self::new()
     }
 
+    /// Whether a pane currently lives in its own window
+    /// rather than its title-bar tab.
     pub fn is_detached(&self, id: PaneId) -> bool {
         self.detached.contains(&id)
     }
@@ -329,7 +331,7 @@ mod tests {
 
     #[test]
     fn startup_opens_main_window_only_all_docked() {
-        // Erin, 2026-12-12: launch shows only the main window,
+        // On-box report, 2026-12-12: launch shows only the main window,
         // Display attached in its tab like the rest.
         let mut homes = PaneHomes::startup();
         assert!(homes.detached_panes().is_empty());

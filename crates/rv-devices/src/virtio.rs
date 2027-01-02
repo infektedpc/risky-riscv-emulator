@@ -66,7 +66,7 @@
 //! There is no capture backend and no input stream is
 //! advertised, so the RX queue is never completed. No real
 //! audio hardware is ever touched — how a PipeWire/PulseAudio
-//! backend would attach on Joel's box is documented in the
+//! backend would attach on the host machine is documented in the
 //! README, not coded here.
 //
 //! The register map is QEMU's (spec §4.2.2): Magic 0x000, Version
@@ -351,7 +351,7 @@ pub struct VirtioMmio {
     pub device_id: u32,
     /// True for the legacy transport (version 1): queues are
     /// programmed with QueueNum/QueueAlign/QueuePFN and the
-    /// device reports version 1, like QEMU on Joel's box. False
+    /// device reports version 1, like QEMU on the host machine. False
     /// for the modern transport (version 2): queues are
     /// programmed with Desc/Avail/Used + QueueReady, and the
     /// device offers `VIRTIO_F_VERSION_1`.
@@ -387,7 +387,7 @@ pub struct VirtioMmio {
 
 impl VirtioMmio {
     /// A legacy (version 1) device — the default, matching QEMU
-    /// on Joel's box (version 1 on every slot) and therefore the
+    /// on the host machine (version 1 on every slot) and therefore the
     /// transport RustOS's drivers take on real hardware.
     pub fn new(kind: VirtioDeviceKind) -> Self {
         Self::new_mode(kind, true)
@@ -2764,7 +2764,7 @@ fn handle_gpu_cmd(
             // writable response. The old code read entries from
             // that second descriptor, recording zero/garbage
             // backing — rustos ran and presented, scanout black
-            // (Erin, 2026-12-21). Parse the readable side of the
+            // (on-box report, 2026-12-21). Parse the readable side of the
             // chain as one byte stream instead: inline entries,
             // entries in a following readable descriptor, and
             // entries split across descriptors all work, and
@@ -3411,7 +3411,7 @@ mod tests {
 
     #[test]
     fn transport_registers_identify_the_device() {
-        // Legacy is the default: version 1, like QEMU on Joel's box.
+        // Legacy is the default: version 1, like QEMU on the host machine.
         let mut blk = VirtioMmio::new(VirtioDeviceKind::Block);
         assert_eq!(blk.read(0x000), VIRTIO_MAGIC);
         assert_eq!(blk.read(0x004), VIRTIO_VERSION_LEGACY);
@@ -3717,7 +3717,7 @@ mod tests {
     }
 
     // -- GPU scanout ordering regressions (2026-12-12) --
-    // Erin never saw the Display pane show anything. The
+    // The maintainer never saw the Display pane show anything. The
     // standard create→scanout→transfer order worked, but
     // three other guest sequences silently produced a black
     // frame: page-flip (transfer before set-scanout), redraw
@@ -3853,7 +3853,7 @@ mod tests {
         // The next descriptor is the writable response. Reading
         // entries from that second descriptor (the old code)
         // recorded zero/garbage backing, so rustos ran and
-        // presented but the scanout stayed black (Erin,
+        // presented but the scanout stayed black (on-box report,
         // 2026-12-21). Two entries, like a real multi-page
         // framebuffer.
         let mut h = QueueHarness::new(VirtioDeviceKind::Gpu);
@@ -3892,7 +3892,7 @@ mod tests {
 
     #[test]
     fn gpu_presented_distinguishes_undrawn_scanout() {
-        // Erin, 2026-12-16: RustV scanout live but compositor
+        // On-box report, 2026-12-16: RustV scanout live but compositor
         // never drew — the Display must be able to say
         // "waiting for guest frame" instead of showing a
         // silent black. SET_SCANOUT alone is not presenting;

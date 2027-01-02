@@ -63,7 +63,7 @@
 //! never lost). Detached windows are client-decorated: the
 //! pane's tab label, machine, Dock back button and window
 //! controls sit in the title bar row itself, not in a strip
-//! below a server-drawn title bar (Erin, 2026-12-16). The
+//! below a server-drawn title bar (on-box report, 2026-12-16). The
 //! main window's title bar row carries the window title
 //! heading, the five tabs, and the mode pill + window
 //! controls. Dragging a detached window back onto the tab
@@ -72,7 +72,7 @@
 //! positions nor window positions — so docking is the button
 //! / double-click / close routes. Startup opens only the
 //! main window, Display attached in its tab like the rest
-//! (Erin, 2026-12-12). One pane, one home, never two
+//! (on-box report, 2026-12-12). One pane, one home, never two
 //! windows for the same pane. Detached layout is session
 //! state only: it is not persisted, and quitting with panes
 //! detached cannot corrupt the machine configs (they are
@@ -91,7 +91,7 @@
 //! the effective engine honestly when it differs from the
 //! config (including a host with no native JIT backend).
 //! JIT + diff checks native instructions against the
-//! interpreter (Erin chose diff-vs-interpreter first on
+//! interpreter (The project chose diff-vs-interpreter first on
 //! 2026-12-12, changing the mockup's "JIT + diff vs QEMU"
 //! label); the Performance diff card shows the checked
 //! count and last divergence. Fallback ops are unchecked.
@@ -108,10 +108,10 @@
 //!
 //! The GUI cannot run in the sandbox (no display / Wayland
 //! compositor); verification there is build / test / clippy /
-//! fmt plus the headless tests. Joel's on-box run is the
+//! fmt plus the headless tests. the on-box run is the
 //! verdict on everything visual.
 //!
-//! New Machine wizard (Joel's spec, 2026-12-12): `+ New
+//! New Machine wizard (the project spec, 2026-12-12): `+ New
 //! machine` is a stepped flow — name, kernel file picker,
 //! storage (existing image or create a new one), harts + RAM,
 //! then Save ([`crate::wizard`]). Steps 2–4 skip cleanly; a
@@ -267,7 +267,7 @@ pub enum Message {
     PaneWindowClosed(window::Id),
     /// Detached pane window title-bar controls. The window is
     /// client-decorated, so its `header_bar()` row IS the
-    /// title bar (Erin's spec, 2026-12-16): dragging the row
+    /// title bar (the project spec, 2026-12-16): dragging the row
     /// moves the window, the maximise/minimise buttons act on
     /// that pane's window only, and close docks the pane back
     /// (`DockPane`) like the Dock back button.
@@ -628,6 +628,8 @@ pub struct App {
 }
 
 impl App {
+    /// Send a command to the emulator thread. The UI never
+    /// blocks on emulation: a dead thread is logged, not fatal.
     fn send(&self, cmd: Command) {
         if let Err(e) = self.cmd_tx.send(cmd) {
             eprintln!("rv64-emu-gui: emulator thread gone: {e}");
@@ -668,12 +670,16 @@ impl App {
         self.note = text;
     }
 
+    /// Set the status-bar note line at warning level and
+    /// mirror it into the Emulator Log pane.
     fn note_warn(&mut self, text: impl Into<String>) {
         let text = text.into();
         self.log.warn(text.clone());
         self.note = text;
     }
 
+    /// Set the status-bar note line at error level (prefixed
+    /// in the bar) and mirror it into the Emulator Log pane.
     fn note_error(&mut self, text: impl Into<String>) {
         let text = text.into();
         self.log.error(text.clone());
@@ -722,12 +728,18 @@ impl App {
         true
     }
 
+    /// Mark the loaded guest as diverged from its checkpoint
+    /// lineage, so the Snapshots pane stops claiming the
+    /// current checkpoint is the live state.
     fn mark_checkpoint_dirty(&mut self) {
         if self.loaded_mode.is_some() {
             self.checkpoint_dirty = true;
         }
     }
 
+    /// The guest-state summary the Snapshots pane gates its
+    /// Take/Restore buttons on (GDB session, loaded mode and
+    /// machine state, in that precedence order).
     fn snapshots_guest_state(&self) -> crate::panes::snapshots::GuestState {
         use crate::panes::snapshots::GuestState;
         if self.debug.gdb_state() != crate::panes::debug::GdbUiState::Off {
@@ -1897,6 +1909,9 @@ impl App {
         }
     }
 
+    /// Toolbar Step: single-step a paused/running guest via
+    /// the emulator thread, boot-then-step a powered-off one,
+    /// and explain (note line) when stepping is not possible.
     fn step(&mut self) {
         if self.refuse_if_checkpoint_pending("step") {
             return;
@@ -2244,6 +2259,10 @@ impl App {
         }
     }
 
+    /// Rename the active machine and persist the list. The
+    /// left rail, window titles and Hardware pane read the
+    /// new name from the config; checkpoints follow the
+    /// machine's stable id, so the tree is untouched.
     fn rename_active(&mut self, name: String) {
         if self.refuse_if_checkpoint_pending("rename the machine") {
             return;
@@ -2372,7 +2391,7 @@ impl App {
     }
 
     /// Settings for a detached pane window: client-decorated
-    /// (`decorations: false`, Erin's spec 2026-12-16) so the
+    /// (`decorations: false`, the project spec 2026-12-16) so the
     /// `widget::header_bar()` row in `detached_view` IS the
     /// title bar — the pane's tab label, machine, Dock back
     /// button and window controls sit in the title bar row
@@ -2666,7 +2685,7 @@ impl Application for App {
         let ram_steps = host_ram::steps_for_host(host_ram_mb);
         // Only the main window opens at startup, with the
         // Display attached in its title-bar tab like every
-        // other pane (Erin, 2026-12-12 — it used to start
+        // other pane (on-box report, 2026-12-12 — it used to start
         // detached QEMU-style). No pane window is spawned
         // here; detaching by hand opens one later through
         // the usual path.
@@ -2788,7 +2807,7 @@ impl Application for App {
     }
 
     /// Window title in the title bar row itself, left of the
-    /// tabs (Erin's spec, 2026-12-16: tabs in the very top
+    /// tabs (the project spec, 2026-12-16: tabs in the very top
     /// title bar, same row as the window title and close
     /// button). libcosmic's header bar renders its centre
     /// title only when the centre region is empty — with the
@@ -3077,7 +3096,7 @@ fn tab_strip(tabs: &[panes::TabDef], active: PaneId) -> Element<'_, Message> {
 }
 
 impl App {
-    /// The New Machine wizard dialog: Joel's stepped flow —
+    /// The New Machine wizard dialog: the project's stepped flow —
     /// name, kernel picker, storage (existing or create),
     /// harts + RAM, Save. Step indicator and Back ride in
     /// the controls; Continue/Save and Cancel are the dialog
@@ -4436,7 +4455,7 @@ impl App {
     /// A detached pane window's contents: its title bar over
     /// the pane itself. The window is client-decorated
     /// (`pane_window_settings`), so this `header_bar()` row
-    /// IS the title bar (Erin's spec, 2026-12-16): the
+    /// IS the title bar (the project spec, 2026-12-16): the
     /// pane's tab label and machine at the start, ⇥ Dock
     /// back at the end, and the window controls the header
     /// bar appends (minimise / maximise / close) in the same
@@ -4549,7 +4568,7 @@ impl App {
                     .into(),
             );
         }
-        // Engine dropdown (Erin's mockup): Interpreter /
+        // Engine dropdown (the project mockup): Interpreter /
         // JIT / JIT + diff, config engine, switched live on
         // a loaded system guest. Selecting during a GDB
         // session or with breakpoints armed is allowed and
@@ -5062,7 +5081,7 @@ mod tests {
         assert!(app.note.contains("Deleted machine alpha"), "{}", app.note);
     }
 
-    /// The wizard as Joel specified it: name → kernel picker
+    /// The wizard as the maintainer specified it: name → kernel picker
     /// → storage picker → harts + RAM → Save, landing a
     /// machine with exactly the chosen settings, persisted
     /// and selected. (Replaces the old one-screen dialog
@@ -5743,7 +5762,7 @@ mod tests {
         assert!(app.pane_windows.is_empty());
     }
 
-    /// Erin's settled spec (2026-12-16): the five detachable
+    /// the settled project spec (2026-12-16): the five detachable
     /// tabs live in the very top title bar row, same row as
     /// the window title and close button; Hardware,
     /// Snapshots and Performance stay in the main-area strip.

@@ -6,7 +6,7 @@ ELFs and needs a UDB configuration file, an `rvmodel_macros.h`,
 a linker script, and a Sail reference-model config; expected
 results are computed with Sail. This directory holds risky's
 ACT4 DUT files. The config was validated and run end-to-end on
-2026-12-13 (Erin's chosen order, stage 3, downloads approved).
+2026-12-13 (the chosen project order, stage 3, downloads approved).
 
 ## Files
 

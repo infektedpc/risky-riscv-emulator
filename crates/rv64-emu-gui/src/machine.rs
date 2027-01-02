@@ -23,6 +23,8 @@ use serde::{Deserialize, Serialize};
 
 static MACHINE_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// FNV-1a 64-bit hash, used to derive a machine's stable
+/// id from its config so checkpoints survive renames.
 fn fnv1a64(bytes: &[u8]) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for &byte in bytes {
@@ -124,7 +126,7 @@ pub enum Engine {
 }
 
 impl Engine {
-    /// Dropdown order (Erin's mockup): Interpreter / JIT /
+    /// Dropdown order (the project mockup): Interpreter / JIT /
     /// JIT + diff.
     pub const ALL: [Engine; 3] = [Engine::Interpreter, Engine::Jit, Engine::JitDiff];
 
@@ -158,10 +160,14 @@ impl Engine {
         matches!(self, Engine::Jit | Engine::JitDiff)
     }
 
+    /// Whether this engine selection is JIT + diff, which
+    /// the Performance pane uses to show the diff card.
     pub fn is_diff(self) -> bool {
         matches!(self, Engine::JitDiff)
     }
 
+    /// Map the GUI Engine dropdown selection onto the
+    /// system runner's execution engine.
     pub fn to_system(self) -> rv_devices::ExecutionEngine {
         match self {
             Engine::Interpreter => rv_devices::ExecutionEngine::Interpreter,
@@ -170,6 +176,9 @@ impl Engine {
         }
     }
 
+    /// Map the system runner's effective engine back onto
+    /// the GUI selection, so the dropdown and status bar
+    /// show what is actually running.
     pub fn from_system(engine: rv_devices::ExecutionEngine) -> Engine {
         match engine {
             rv_devices::ExecutionEngine::Interpreter => Engine::Interpreter,
@@ -198,6 +207,8 @@ impl NetBackendCfg {
         }
     }
 
+    /// Map the Hardware pane's network-backend choice onto
+    /// the virtio-net device backend.
     pub fn to_device(self) -> rv_devices::NetBackend {
         match self {
             NetBackendCfg::Gateway => rv_devices::NetBackend::Gateway,
@@ -218,6 +229,8 @@ pub enum SoundBackendCfg {
 }
 
 impl SoundBackendCfg {
+    /// Map the Hardware pane's sound settings onto the
+    /// virtio-snd device backend.
     pub fn to_device(&self) -> rv_devices::SoundBackend {
         match self {
             SoundBackendCfg::Sink => rv_devices::SoundBackend::Sink,
@@ -351,6 +364,9 @@ impl Default for MachineConfig {
 }
 
 impl MachineConfig {
+    /// A new machine config with default hardware, as the
+    /// New Machine wizard and the seed list create them;
+    /// every field stays editable in the Hardware pane.
     pub fn new(name: String, kind: LoadKind) -> Self {
         Self {
             id: new_machine_id(&name),
@@ -474,6 +490,8 @@ pub struct Machine {
 }
 
 impl Machine {
+    /// Wrap a config as a runtime machine (powered off, no
+    /// guest loaded) for the left-rail list.
     pub fn new(config: MachineConfig) -> Self {
         Self {
             config,
@@ -521,6 +539,8 @@ pub struct LoadedMachines {
     pub warning: Option<String>,
 }
 
+/// The first-run machine list: one default kernel machine,
+/// so the UI never opens on an empty rail.
 fn seed() -> Vec<Machine> {
     vec![Machine::new(MachineConfig::new(
         "machine-1".to_string(),

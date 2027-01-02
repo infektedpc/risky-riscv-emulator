@@ -7,7 +7,7 @@ results), known limits.
 display and NO Wayland compositor, so the GUI cannot be run or
 screenshotted here. Verification is `cargo build` / `cargo test` /
 `cargo clippy` / `cargo fmt --check` plus headless smoke tests of the
-emulator wiring behind the UI. Joel's on-box run is the real visual
+emulator wiring behind the UI. the on-box run is the real visual
 verification.
 
 **Push note (applies to every step):** pushes go to
@@ -19,7 +19,7 @@ pushed.
 
 ## Engine dropdown + JIT + diff vs interpreter (2026-12-12)
 
-Erin chose "Diff vs interpreter first" — an explicit
+The project chose "Diff vs interpreter first" — an explicit
 change to her mockup spec, which labelled the third
 Engine option "JIT + diff vs QEMU"; QEMU diff is
 deferred. Local only, uncommitted, on top of `702f462`.
@@ -77,15 +77,15 @@ of the same date; this entry covers the GUI surface.
   clean, `cargo fmt --check` clean, clippy clean for
   this crate. Core/devices/CLI counts are in the root
   ROUNDLOG entry.
-- Owed on Joel's box (Wayland visual proof): dropdown
+- Owed on the host machine (Wayland visual proof): dropdown
   renders and switches, a real guest in JIT + diff with
   the Performance checked count growing, divergence
   card/report if one ever fires. Nothing pushed,
-  nothing committed; Erin approves any push.
+  nothing committed; pushes require maintainer approval.
 
 ## Full serial/console output, follow-the-tail scroll, earlycon defaults (2026-12-12)
 
-Erin's follow-ups ("Show the full serial output", "Add
+the follow-ups ("Show the full serial output", "Add
 earlycon as well"), local only (uncommitted, on top of
 `5e1d014`):
 
@@ -154,15 +154,14 @@ earlycon as well"), local only (uncommitted, on top of
   shows only the pre-existing rv-core/rv-devices
   warnings, none in touched code. `cargo test -p
   rv-cli`: 3 passed / 2 failed, the known hello.elf
-  false positives. On-box proof still owed on Joel's
-  box: boot Linux and see early messages (and the
+  false positives. On-box proof still owed on the host machine: boot Linux and see early messages (and the
   panic, until it is fixed) on the Serial tab, scroll
   up mid-boot without being yanked down, and scroll
   back through the whole boot log.
 
 ## Console lights up by default, Display starts attached, Display path fixed (2026-12-12)
 
-Erin's three follow-ups after the stage-7 audit, local only
+the three follow-ups after the stage-7 audit, local only
 (uncommitted, on top of `8f6376e`):
 
 - Default bootargs for new/default machines are now
@@ -185,7 +184,7 @@ Erin's three follow-ups after the stage-7 audit, local only
   placeholder updated to match.
 - Startup opens only the main window, with the Display
   attached in its title-bar tab like every other pane
-  (Erin: "only opens up main with display attached
+  (on-box report: "only opens up main with display attached
   already"). `PaneHomes::startup` is all-docked and
   `App::init` no longer spawns a Display window. Manual
   detach/dock afterwards is unchanged.
@@ -216,7 +215,7 @@ Verification: `cargo test -p rv64-emu-gui` 163 passed /
 clean; `cargo fmt --check` clean on all three touched
 crates; clippy on the touched crates shows only
 pre-existing warnings in untouched code. Still owed on
-Joel's box: the Wayland visual check — launch shows one
+The host machine: the Wayland visual check — launch shows one
 window with the Display tab present, a Linux guest's
 Console tab lights up, and a guest picture actually
 appears in the Display pane (Screenshot button is the
@@ -293,7 +292,7 @@ clean on every touched file.
   hart_suspend both kinds; thread tests for
   sleep/wake/poweroff/reboot/checkpoint-sleeping;
   app state-transition tests.
-- Not proven (Joel's box is the verdict): everything
+- Not proven (the host machine is the verdict): everything
   visual; real Linux hvc0, poweroff, suspend (needs
   `CONFIG_SUSPEND` + SBI SUSP + wake sources; power/
   sleep keys need evdev + logind handling — BusyBox
@@ -302,7 +301,7 @@ clean on every touched file.
 
 ## New Machine wizard — stepped create flow (2026-12-12)
 
-Joel's spec, verbatim: "in the create machine dialogs after
+The project spec, verbatim: "in the create machine dialogs after
 name machine should then ask and use a file picker for the
 kernel then next the storage and a file picker or to create
 a disk image then next there should be options to select
@@ -369,11 +368,11 @@ one-screen dialog and became the wizard flow tests;
 counts in the round report (baseline 636 at `eb52da78`).
 Clippy 0 errors, pre-existing warnings only; rustfmt clean
 on touched files. No visual proof claimed — sandbox has no
-display; Joel's on-box run is the verdict.
+display; the on-box run is the verdict.
 
 ## Risky GUI rebuild stage 6 — Performance tab + engine toggle (2026-12-12)
 
-Stage 6 of Joel's staged order: the mockup's Performance
+Stage 6 of the staged project order: the mockup's Performance
 tab and toolbar engine toggle, with every number measured
 and the differential-test proposal handled honestly. Base:
 stage 5 pushed at `bff3e3b8` (remote re-verified before
@@ -456,11 +455,11 @@ status events and reset on switch). `cargo test
 --all-targets` — 0 errors, only pre-existing warnings
 (rv-core/rv-devices, and the GUI large-enum-variant),
 none new. `rustfmt --check` clean on touched files.
-Visual proof is Joel's on-box run.
+Visual proof is the on-box run.
 
 ## Risky GUI rebuild stage 5 — Snapshots tab + checkpoint tree (2026-12-12)
 
-Stage 5 of Joel's staged order: named checkpoints in a
+Stage 5 of the staged project order: named checkpoints in a
 branching tree, exactly the mockup workflow — restore one,
 run, take a new checkpoint, and it branches from the
 restored node. Base: stage 4 pushed at `873bf23a` (remote
@@ -542,11 +541,11 @@ failed** (baseline 603 at `873bf23a`; +18 new).
 `cargo clippy --workspace --all-targets` — 0 errors, only
 pre-existing warnings (rv-core/rv-devices, and the GUI
 large-enum-variant), none new. `rustfmt --check` clean on
-touched files. Visual proof is Joel's on-box run.
+touched files. Visual proof is the on-box run.
 
 ## Risky GUI rebuild stage 4 — Debug tab + monitor line (2026-12-12)
 
-Stage 4 of Joel's staged order: the Debug pane is the
+Stage 4 of the staged project order: the Debug pane is the
 mockup's four synced panes, and the Emulator Log gets its
 typed `(risky)` monitor line. Base: stage 3 pushed at
 `36217dbe` (remote re-verified before starting and again
@@ -660,12 +659,12 @@ passed / 0 failed**. `cargo clippy --workspace
 --all-targets`: 0 errors, warnings exactly the stage-3
 pre-existing set (rv-devices 3 lib + 2 test, rv-core 1,
 GUI large-enum 1), none new. `rustfmt --check` clean on
-touched files. Nothing pushed — Joel's on-box run is the
+touched files. Nothing pushed — the on-box run is the
 visual verdict, and the push waits for his tap.
 
 ## Risky GUI rebuild stage 3 — Hardware as a device tree (2026-12-11)
 
-Stage 3 of Joel's staged order: the Hardware pane is the
+Stage 3 of the staged project order: the Hardware pane is the
 mockup's device tree — Overview, Harts, Memory, Storage,
 Network, Display, Serial, Boot on the left, the selected
 node's editor on the right, curated to risky's actual
@@ -750,12 +749,12 @@ untouched `emu_thread.rs`), none new. `rustfmt --check`
 clean on touched files. GUI-crate-only change
 (`panes/hardware.rs`, `host_ram.rs`, `app.rs` wiring +
 tests); zero rv-devices/core changes. Nothing pushed —
-Joel's on-box run is the visual verdict (tree, editors,
+The on-box run is the visual verdict (tree, editors,
 readouts), and the push waits for his tap.
 
 ## Risky GUI rebuild stage 2 — detachable title-bar tabs (2026-12-11)
 
-Stage 2 of Joel's staged order: the four title-bar panes
+Stage 2 of the staged project order: the four title-bar panes
 (Display, Serial / UART, Emulator Log, Debug) tear off into
 their own windows and dock back, keeping all state. Window
 management only — no pane internals were rewritten; the same
@@ -802,7 +801,7 @@ What landed:
   still a compositor grab with no position feedback.)
 - **Display unified:** one Display pane, two homes. It
   starts detached in its own 1024×768 window, as before
-  stage 2 (Joel's QEMU-style display window is the default);
+  stage 2 (the reference QEMU-style display window is the default);
   its tab is absent while detached and returns on dock.
   The old Show/Hide window button is gone — detach/dock
   replaces it. Detaching an already-detached pane focuses
@@ -844,13 +843,13 @@ errors, pre-existing warnings only (rv-devices 3 lib + 2
 test, rv-core 1, GUI large-enum 1 in untouched
 `emu_thread.rs`), none new. `rustfmt --check` clean on
 touched files. GUI-crate-only change; zero rv-devices/core
-changes. Nothing pushed — Joel's on-box run is the visual
+changes. Nothing pushed — the on-box run is the visual
 verdict (drag feel, tab strip, detached windows), and the
 push waits for his tap.
 
 ## Risky GUI rebuild stage 1 — shell + machine list (2026-12-11)
 
-Joel sent the Risky GUI mockup (interactive HTML + rationale,
+The maintainer sent the Risky GUI mockup (interactive HTML + rationale,
 `risky-gui-mockup.html` in the emulator goal folder) and ordered:
 "build it start stage one do it in order that does much less
 rewriting as possible". Staged order: (1) shell + machine list,
@@ -965,12 +964,11 @@ adapted pick/disk/RAM/Stop/demo tests). `cargo clippy
 --workspace --all-targets`: 0 errors; pre-existing warnings only
 (rv-devices 3 lib + 2 test, rv-core 1, GUI large-enum 1), none
 new. `rustfmt --check` clean on every touched file. Remote head
-re-verified `34a43f11` before starting; nothing pushed — Joel's
-on-box run is the visual verdict, and the push waits for his tap.
+re-verified `34a43f11` before starting; nothing pushed — the on-box run is the visual verdict, and the push waits for his tap.
 
 ## Stop button — halt + clean slate (2026-12-07)
 
-Joel asked: "can we add a stop button to the gui and it stops the
+The maintainer asked: "can we add a stop button to the gui and it stops the
 emulation but also clears all the fields in memory so i can try
 another one?" — yes. **Stop** sits next to Run / Pause / Step /
 Reset and does both halves:
@@ -1021,7 +1019,7 @@ Reset and does both halves:
 `cargo fmt --check` — clean (after one `cargo fmt` reformat
 pass on the new tests). The button itself cannot be clicked in
 the sandbox (no display/compositor) — the on-box check is
-Joel's: load a program, Run it, hit Stop, confirm everything
+On-box check: load a program, Run it, hit Stop, confirm everything
 clears, then load another program fresh.
 
 Push (staged, not pushed): `src/app.rs`, `src/emu_thread.rs`,
@@ -1029,7 +1027,7 @@ Push (staged, not pushed): `src/app.rs`, `src/emu_thread.rs`,
 
 ## Load button → Browse button in every mode (2026-12-07)
 
-Joel clicked Load and nothing visibly happened: Load only stages
+The maintainer clicked Load and nothing visibly happened: Load only stages
 the program (Run starts it) and the only feedback is the small
 note line — and the kernel picker only showed in Linux-kernel
 mode, so in the ELF modes there was no picker at all. Now every
@@ -1072,7 +1070,7 @@ load section has a **Browse...** button instead of Load.
 new). `cargo clippy --all-targets --offline` — 0 warnings.
 `cargo fmt --check` — clean. The dialog itself cannot be clicked
 in the sandbox (no display/compositor) — the on-box check is
-Joel's: Browse in each mode, pick a file, confirm it loads and
+On-box check: Browse in each mode, pick a file, confirm it loads and
 Run starts it.
 
 Push (staged, not pushed): `src/app.rs`, `README.md`,
@@ -1080,7 +1078,7 @@ Push (staged, not pushed): `src/app.rs`, `README.md`,
 
 ## Browse button — kernel file dialog (2026-12-07)
 
-Joel asked for an open-file dialog to pick a kernel instead of
+The maintainer asked for an open-file dialog to pick a kernel instead of
 typing its path.
 
 - Mechanism: libcosmic's **own** file chooser, not a new crate.
@@ -1088,7 +1086,7 @@ typing its path.
   `cosmic::dialog::file_chooser::open::Dialog`; enabling the
   `xdg-portal` feature in `Cargo.toml` turns on its ashpd portal
   backend — the native KDE file dialog on Plasma/Wayland, which is
-  what Joel runs. No `rfd` dependency was added, no second toolkit,
+  what the maintainer runs. No `rfd` dependency was added, no second toolkit,
   still libcosmic only. The `ashpd`/`zbus` deps were already in
   `Cargo.lock`, so the build resolved fully offline.
 - `src/app.rs`: a **Browse...** button next to the kernel path
@@ -1113,7 +1111,7 @@ typing its path.
   neither field nor note.
 - `README.md`: Browse button noted in the intro and the Use
   section (also corrected the stale "GUI has not been run anywhere
-  yet" — Joel confirmed on-box 2026-12-07 that the GUI builds and
+  yet" — the maintainer confirmed on-box 2026-12-07 that the GUI builds and
   runs).
 
 **Verification:** `cargo build --offline` — OK (Finished dev
@@ -1122,7 +1120,7 @@ profile in 8m 22s; the `xdg-portal` feature pulls in ashpd/zbus).
 new). `cargo clippy --all-targets --offline` — 0 warnings.
 `cargo fmt --check` — clean. The dialog itself cannot be clicked
 in the sandbox (no display/compositor) — the on-box click is
-Joel's check: Browse, pick a kernel, confirm it loads.
+The on-box check: Browse, pick a kernel, confirm it loads.
 
 Push: landed on `main`, head `acf51808` ("Add Browse button:
 kernel file dialog via libcosmic xdg-portal chooser"), verified on
@@ -1139,7 +1137,7 @@ GitHub: `Cargo.toml`, `Cargo.lock`, `src/app.rs`, `README.md`,
 - `libcosmic` pinned exactly like Pluto
   (`rev ecc5fe4164e1c9024b932382d24ea41f24147e75`,
   `default-features = false`, features `wgpu`, `tokio`, `wayland`)
-  — **no `"x11"`** (Wayland only, per Joel).
+  — **no `"x11"`** (Wayland only, per project policy).
 - Path deps on the sibling workspace: `rv-core`, `rv-devices`,
   `rv-linux-user` from `../rv64-emu/<crate>`.
 - `assets/hello.elf` copied in from
@@ -1167,7 +1165,7 @@ Verification:
   `init` (as Pluto does in `apply_theme_pref`); `widget::column()`
   takes its children as an argument in this iced rev.
 - GUI NOT run: no display / Wayland compositor in the sandbox.
-  Joel's on-box run is the real visual verification.
+  The on-box run is the real visual verification.
 
 Push: landed on `main`, head `1dca35f473c79a3150312fbd7eb73df94f2dc5a4`
 (verified via `list_commits`; README.md confirmed readable on GitHub).
@@ -1305,7 +1303,7 @@ verified as one unit — the thread, terminal, display, registers,
 and loader share `emu_thread.rs` / `app.rs` and cannot be split
 into per-step snapshots retroactively). **Push NOT landed yet:**
 the snapshot-push attempt 2026-12-04 ~22:05 MST hit
-`approval_expired` — the approval card timed out before Joel
+`approval_expired` — the approval card timed out before approval
 tapped it, so nothing was written and the sync record is
 unchanged (head still `1dca35f4…`). Coordinator retry 2026-12-04
 ~23:00 MST: first attempt died in a service restart mid-flight
@@ -1318,25 +1316,25 @@ attempt also hit `approval_expired`. Exact retry command (head
 still `1dca35f4…`):
 
 ```
-/opt/hatch/bin/github push-files --owner infektedpc --repo rv64-emu-gui --branch main --message "Steps 2-5: emulator thread + Run/Pause/Step/Reset, UART terminal, display, registers + demo hello + file loading" --source-dir /home/hatch/workspace/rv64-emu-gui --paths-file /home/hatch/workspace/rv64-emu-gui-manifest.nul
+/opt/hatch/bin/github push-files --owner infektedpc --repo rv64-emu-gui --branch main --message "Steps 2-5: emulator thread + Run/Pause/Step/Reset, UART terminal, display, registers + demo hello + file loading" --source-dir <workspace>/rv64-emu-gui --paths-file <workspace>/rv64-emu-gui-manifest.nul
 ```
 
 Re-verify the head still matches `1dca35f4…` before retrying;
 on success append the confirmed SHA to
 `~/workspace/rv64-emu-gui.muse-github-snapshot-sync.json` and
-update this entry. The push needs Joel's tap on the approval
+update this entry. The push needs an approval tap on the approval
 card — it expires if not tapped in time, so retry only while
 he is around to tap it.
 
-Next: Joel's on-box run — the real visual verification (window,
+Next: the on-box run — the real visual verification (window,
 terminal, display, registers, demo hello, file loading).
 
 **Push update 2026-12-04 ~16:35 MST:** Steps 2–5 push LANDED after two earlier approval timeouts — head `788536f9` ("Steps 2-5: emulator thread + Run/Pause/Step/Reset, UART terminal, display, registers + demo hello + file loading"), verified on GitHub; sync record updated (2 entries).
 
 ## Fix round — sibling-clone layout (2026-12-04)
 
-Joel hit this on his box: `cargo build --release` failed with
-`failed to read /home/infektedpc/rv64-emu/rv-core/Cargo.toml — No
+The maintainer hit this on his box: `cargo build --release` failed with
+`failed to read /home/<user>/rv64-emu/rv-core/Cargo.toml — No
 such file or directory`, because every crate still assumed the old
 local combined layout where `rv-core`/`rv-devices` lived INSIDE
 `rv64-emu/` — but on GitHub they are separate repos.
@@ -1356,7 +1354,7 @@ local combined layout where `rv-core`/`rv-devices` lived INSIDE
   sibling `rv-devices` copy (2 tests were failing on that path
   alone). The nested `rv64-emu/rv-core` + `rv64-emu/rv-devices`
   copies are now stale duplicates — remove them once the sibling
-  layout is confirmed on Joel's box.
+  layout is confirmed on the host machine.
 - `README.md` now documents the sibling layout with the four
   `git clone` commands.
 
@@ -1377,7 +1375,7 @@ Push: `Cargo.toml`, `README.md`, `ROUNDLOG.md` to
 
 ## Fix round — demo hello as base64 text (2026-12-04)
 
-Joel's fresh clone failed to compile: `couldn't read
+a fresh clone failed to compile: `couldn't read
 src/../assets/hello.elf` — the snapshot-push route is UTF-8 only, so
 the binary never reached GitHub and `include_bytes!` broke the build.
 
@@ -1398,7 +1396,7 @@ the binary never reached GitHub and `include_bytes!` broke the build.
 **Verification:** with `assets/hello.elf` moved away to /tmp,
 `cargo build --offline` passes and `cargo test --offline` passes
 (10 tests, including the headless demo-hello three-lines test) —
-the exact failure Joel hit is gone. Binary restored afterwards
+the exact failure the maintainer hit is gone. Binary restored afterwards
 (md5 re-checked) and tests re-run: 10 passed, 0 failed; `cargo
 clippy --all-targets` 0 warnings; `cargo fmt --check` clean.
 
@@ -1408,7 +1406,7 @@ snapshot-push; the binary `assets/hello.elf` is never pushed.
 
 ## Disk picker (2026-12-07)
 
-Joel asked: "can i choose a disk?" — yes now. Same Browse-button
+The maintainer asked: "can i choose a disk?" — yes now. Same Browse-button
 pattern as the kernel file dialog, unblocked by Round 8's `--disk`
 API (pushed: rv-core `deaa675a`, rv-devices `f07587f6`, rv64-emu
 `f23bae40`).
@@ -1446,7 +1444,7 @@ API (pushed: rv-core `deaa675a`, rv-devices `f07587f6`, rv64-emu
 new). `cargo clippy --all-targets --offline` — 0 warnings.
 `cargo fmt --check` — clean. The dialog itself cannot be clicked
 in the sandbox (no display/compositor) — the on-box check is
-Joel's: Browse, pick a disk image (e.g. RustOS `disk-riscv.img`),
+On-box check: Browse, pick a disk image (e.g. RustOS `disk-riscv.img`),
 Load a kernel, confirm the guest sees the disk.
 
 Push (staged, not pushed): `src/app.rs`, `src/emu_thread.rs`,
@@ -1454,7 +1452,7 @@ Push (staged, not pushed): `src/app.rs`, `src/emu_thread.rs`,
 
 ## Display window (2026-12-07)
 
-Joel asked: "can we make the display part its own window?" — yes
+The maintainer asked: "can we make the display part its own window?" — yes
 now, as a real second window, not a fake. libcosmic at this pin
 does support true multi-window (`Application::view_window`,
 `window::open` / `window::close`, `close_events` — the pattern
@@ -1496,7 +1494,7 @@ from libcosmic's own `examples/multi-window`); it just needs the
 new). `cargo clippy --all-targets --offline` — 0 warnings.
 `cargo fmt --check` — clean (after one `cargo fmt` reformat
 pass on the new tests). The window itself cannot be seen in
-the sandbox (no display/compositor) — the on-box check is Joel's:
+the sandbox (no display/compositor) — the on-box check is On-box check:
 launch the GUI, confirm a second Display window appears, move /
 resize / close it, reopen it with Show display, confirm the
 guest's frames keep updating in it.
@@ -1506,7 +1504,7 @@ Push (staged, not pushed): `Cargo.toml`, `src/app.rs`,
 
 ## Display window background — same as the emulator (2026-12-07)
 
-Joel's screenshot: the separate "RV64 Emulator — Display" window
+The on-box screenshot: the separate "RV64 Emulator — Display" window
 showed his bright-blue desktop wallpaper through it, while the main
 window was dark. Root cause, traced in libcosmic at this pin
 (`ecc5fe4`): the main window gets its dark background from the
@@ -1516,7 +1514,7 @@ wraps the app view in a container painted with
 window bypasses the template — `Cosmic::view` returns
 `app.view_window(id)` directly — and `display_view()` was a bare
 column, so nothing painted a background there. (iced does clear
-every window with the style background color, but on Joel's box
+every window with the style background color, but on the host machine
 that evidently does not make the display window opaque — the
 screenshot proves it; the template container is the difference
 between the two windows, so matching it is the fix.)
@@ -1541,7 +1539,7 @@ between the two windows, so matching it is the fix.)
   border must be default (square, borderless). No headless
   assertion on the rendered window is possible — the element tree
   is opaque to tests and the sandbox has no display — so the
-  visual proof is Joel's on-box check.
+  visual proof is the on-box check.
 
 **Verification:** `cargo test --offline` — **41 passed, 0 failed**
 (40 existing + 1 new). `cargo build --offline` — OK.
@@ -1553,7 +1551,7 @@ multi-hart work in `rv-devices` — `SystemEmulator` grew an
 `extra_cpus` field, pushing the enum variants past the lint
 threshold — and `emu_thread.rs` currently carries that agent's
 uncommitted `.borrow()` changes (3 lines differ from pushed head
-`dc0f75ce`), so it was left alone. On-box check is Joel's:
+`dc0f75ce`), so it was left alone. On-box check is On-box check:
 launch the GUI, confirm the Display window's background is the
 same dark as the main window (no wallpaper showing through),
 with no frame loaded and with a frame running.

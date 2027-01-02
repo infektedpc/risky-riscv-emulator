@@ -7,7 +7,7 @@ license = "GPL-3.0-or-later"
 
 [dependencies]
 # libcosmic pinned exactly like Pluto (rev ecc5fe4), but WITHOUT the "x11"
-# feature: Wayland only, per Joel. Default features off.
+# feature: Wayland only, per project policy. Default features off.
 # "xdg-portal" enables libcosmic's own file chooser (ashpd portal
 # dialogs) for the kernel Browse button; the deps were already in
 # Cargo.lock, so this resolves offline.

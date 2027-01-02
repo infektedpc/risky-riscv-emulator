@@ -91,7 +91,7 @@ impl DisplayPane {
         } = frame;
         // An unchanged frame keeps its handle: minting a fresh
         // one per arrival re-uploads the texture and flashes
-        // the panel background between uploads (Erin,
+        // the panel background between uploads (on-box report,
         // 2026-12-16, undrawn guest flashing black/grey).
         if let Some((w, h, _, held, held_source)) = &self.frame {
             if *w == width && *h == height && *held == rgba && *held_source == source {
@@ -380,7 +380,7 @@ mod tests {
 
     #[test]
     fn identical_frame_keeps_the_same_image_handle() {
-        // Erin, 2026-12-16: Display flashing black/grey with an
+        // On-box report, 2026-12-16: Display flashing black/grey with an
         // undrawn guest. The emu thread re-sent the identical
         // black frame every 200 ms and each set_frame minted a
         // fresh image handle, so the renderer kept re-uploading

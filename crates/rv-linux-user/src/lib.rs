@@ -23,6 +23,11 @@
 //!   cross-compiled static musl binary in tests and the hello-world
 //!   gate.
 
+//!
+//! Front ends: the CLI runs a user-mode guest directly; the
+//! GUI runs one on its emulator thread and shows captured
+//! stdout/stderr in the Serial pane. Both go through
+//! [`UserEmulator`], so exit codes and trap reporting match.
 pub mod elf;
 pub mod emu;
 pub mod stack;

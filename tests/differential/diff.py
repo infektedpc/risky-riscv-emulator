@@ -13,7 +13,7 @@ Exit codes: 0 = match, 3 = mismatch, 2 = QEMU (or rv64-emu) not
 available, 1 = usage/runner error.
 
 QEMU is not installed in this sandbox, so here the runner reports
-QEMU as owed on Joel's box instead of faking a comparison. The QEMU
+QEMU as owed on the host machine instead of faking a comparison. The QEMU
 version to use is QEMU 11.1.0 (the version the Stage 2 research
 cites; see tests/differential/README.md). The risky side still runs,
 so the script also serves as a smoke check of the ELF under risky.
@@ -64,7 +64,7 @@ def main():
     qemu = ns.qemu or shutil.which("qemu-riscv64")
     if qemu is None:
         print("diff.py: qemu-riscv64 not found on PATH.")
-        print("diff.py: QEMU comparison is owed on Joel's box (QEMU 11.1.0;"
+        print("diff.py: QEMU comparison is owed on the host machine (QEMU 11.1.0;"
               " see tests/differential/README.md). Running the risky side only:")
         res = run([emu, ns.elf] + ns.args, ns.timeout)
         if res is None:

@@ -1,6 +1,12 @@
-# risky-riscv-emulator
+# Risky — risky-riscv-emulator
 
-A RISC-V 64 emulator entirely in Rust, for Linux. RV64GC + M/S/U
+A RISC-V 64 emulator entirely in Rust, for Linux.
+
+[![Licence: GPL-3.0-or-later](https://img.shields.io/badge/licence-GPL--3.0--or--later-blue.svg)](LICENSE)
+
+## Overview
+
+RV64GC + M/S/U
 privilege modes + Sv39 + SBI + virtio (block / GPU / input / net /
 rng / sound), UART, CLINT, PLIC. Boots RustOS; Linux 7.4.0-rc6
 reaches early init — an early-boot panic (suspected vector
@@ -14,141 +20,22 @@ One repo, one workspace — this replaces the old four-repo split
 scripts are superseded: there is only one repo to clone and pull
 now.
 
-## Layout
+## Features
 
-| Crate | What it is |
-| --- | --- |
-| `crates/rv-core/` | RV64 CPU core: decoder, CSR file, bus trait, CPU. Pure Rust, zero dependencies. |
-| `crates/rv-devices/` | Memory-mapped devices (UART, CLINT, PLIC, virtio-MMIO) + SBI + DTB builder + system runner. |
-| `crates/rv-linux-user/` | ELF loader + Linux user-mode syscall bridge. |
-| `crates/rv-cli/` | Command-line runner (`rv64-emu` binary). |
-| `crates/rv64-emu-gui/` | libcosmic GUI frontend (Wayland only, no X11). |
-
-`DESIGN.md` is the parallel-harts design doc; `ROUNDLOG.md` is the
-round-by-round build record. Everything is UTF-8 text only — no
-binaries, no generated files (the GUI's demo `hello.elf` is decoded
-at startup from `crates/rv64-emu-gui/assets/hello.elf.b64`).
-
-## Clone
-
-```bash
-git clone https://github.com/infektedpc/risky-riscv-emulator.git
-cd risky-riscv-emulator
-```
-
-## Build
-
-```bash
-cargo build --release
-```
-
-Rust 1.99+. The GUI needs a Wayland session (Plasma Wayland);
-it does not build against X11.
-
-## Run
-
-CLI — boot a kernel (RustOS needs `--kernel`, not bare-metal
-`--system`):
-
-```bash
-./target/release/rv64-emu --kernel --disk disk-riscv.img \
-  --max-instructions 2000000000 rustos-kernel
-```
-
-Threaded (one OS thread per hart; single-threaded stays the
-default):
-
-```bash
-./target/release/rv64-emu --kernel --parallel --smp 4 \
-  --disk disk-riscv.img --max-instructions 2000000000 rustos-kernel
-```
-
-Linux kernel boot (bootargs baked into the DTB at load time):
-
-```bash
-./target/release/rv64-emu --kernel --bootargs "console=ttyS0 root=/dev/vda rw" \
-  --disk riscv_rootfs.img --max-instructions 2000000000 vmlinux
-```
-
-Snapshots / checkpoints: save the full machine state mid-boot
-and resume it later in a fresh process. `--snapshot-at N`
-saves after N retired instructions and stops (exit 0);
-`--snapshot-load` restores instead of booting a kernel. The
-disk image is referenced by path, not embedded — restore with
-the same `--disk` file. The GDB stub is not part of a snapshot:
-restoring with `--gdb-port` re-listens fresh, detached.
-
-```bash
-./target/release/rv64-emu --kernel --disk disk-riscv.img \
-  --max-instructions 2000000000 --snapshot-at 100000000 \
-  --snapshot-save snap.bin rustos-kernel
-./target/release/rv64-emu --snapshot-load snap.bin \
-  --disk disk-riscv.img --max-instructions 1899999999
-```
-
-Snapshots are local test artifacts (never pushed). Format:
-`RV64SNAP` magic + version 7 header, payload, FNV-1a
-checksum; a version mismatch or corrupt file fails loudly
-instead of misloading. Version 1–6 files still decode
-(v4 adds the net/rng virtio slots and the net pending-RX
-list, v5 widens the PLIC and appends PCI, v6 adds the
-net MAC + backend per slot, v7 adds the snd slot and the
-sound state per slot). See `crates/rv-devices/src/snapshot.rs`.
-
-GDB remote stub (Stage 1, plus Stage 3 `X` binary writes,
-plus Stage 7 FP/CSR XML and watchpoints):
-`--gdb-port PORT` listens on 127.0.0.1 for a GDB client; the
-run starts stopped and the client drives continue / step /
-breakpoints. `X` writes memory through Sv39 translation like
-`M`, with GDB's escaped binary payload. `qXfer:features:read`
-serves `target.xml` (which includes `riscv-64bit-cpu.xml`,
-`riscv-64bit-fpu.xml`, and `riscv-64bit-csr.xml`), so a GDB
-client can read the FP registers and 34 CSRs (`p`/`P`/`g`/`G`,
-registers 66..99) as well as the GPRs. `Z2` hardware
-breakpoints stop on pc like `Z0`/`Z1`; `Z3`/`Z4` read/write
-watchpoints are checked on every successful guest data
-access in the translating bus and stop with
-`T05rwatch:`/`T05watch:`. `vCont` supports `c`/`s` (with an
-optional thread, `vCont;s:1`) and `t`; range stepping, non-stop
-mode, reverse execution, and detach-keep-running are not
-implemented. See `crates/rv-devices/src/gdb.rs`.
-
-GUI:
-
-```bash
-cargo run --release -p rv64-emu-gui
-```
-
-Load a kernel with the Browse button (Linux-kernel mode), pick a
-disk, set Speed to `0` + Apply for unpaced, then Run.
-
-## Tests
-
-```bash
-cargo test --workspace
-```
-
-Differential / architectural testing lives in `tests/` (Stage 2):
-
-- `tests/differential/run-riscv-tests.sh` — the riscv-tests
-  suite under `rv64-emu --system --tohost` (210/237 pass; the 27
-  failures are unimplemented extensions + one Sdtrig test — see
-  `tests/differential/README.md` and the Stage 2 ROUNDLOG).
-- `tests/differential/diff.py` — lockstep user-mode comparison
-  vs `qemu-riscv64` (QEMU not installed in this sandbox; the
-  comparison is owed on Joel's box, QEMU 11.1.0).
-- `tests/differential/fetch-toolchain.sh`,
-  `fetch-suites.sh` — provision the xPack GCC 15.2.0-1 toolchain
-  and the suites under `$RISKY_SCRATCH` (not committed).
-- `tests/riscof/` — the RISCOF DUT plugin (written, not run
-  end-to-end; upstream moved to ACT4).
-- `tests/act4/` — the ACT4 DUT files (forward path; UDB config
-  is a draft, Sail not installed here).
-- `crates/rv-linux-user/tests/corpus.rs` — the Rust corpus,
-  including Stage 2 B and Zacas programs (14/14).
-
-`rv64-emu --sig-dump BEGIN,END,FILE` (system mode) dumps a RAM
-range when the run ends — the RISCOF/ACT signature dump.
+- RV64GC plus vector (RVV 1.0), B, hypervisor (H) and the
+  extensions listed under Spec versions; M/S/U privilege modes,
+  Sv39 paging, PMP with Smepmp.
+- Full system machine: RAM, 16550 UART, CLINT, PLIC, virtio-MMIO
+  and virtio-PCI (block, GPU, input, net, RNG, sound, console),
+  SBI firmware handoff and a generated device tree.
+- Linux user-mode runner for static riscv64 ELF programs, with
+  a syscall bridge and differential expectation checks.
+- Optional x86-64 JIT with a lockstep diff mode against the
+  interpreter; the interpreter is always the fallback.
+- Snapshots/checkpoints, a GDB remote stub, and parallel harts
+  (one host thread per hart, opt-in).
+- Two front ends over the same crates: the `rv64-emu` command
+  line and a libcosmic GUI machine manager (Wayland only).
 
 ## Status
 
@@ -308,7 +195,7 @@ range when the run ends — the RISCOF/ACT signature dump.
   stream RELEASE; the device side (queues, control
   requests, stream lifecycle, snapshot) would not change.
   It needs a host audio server at runtime, so it belongs
-  on Joel's box, not in this sandbox — and it must never
+  on the host machine, not in this sandbox — and it must never
   be a default: the sink stays the default so a guest
   that plays audio without a server still boots and runs.
   See `ROUNDLOG.md` Stage 4.
@@ -347,7 +234,140 @@ range when the run ends — the RISCOF/ACT signature dump.
   JIT (Stage 9) is integer-only so far: FP, vector, AMO,
   CSR, traps and MULHSU still run on the interpreter
   (RV64IM + B/Zicond integer ops compile).
+## Installation
 
+```bash
+git clone https://github.com/infektedpc/risky-riscv-emulator.git
+cd risky-riscv-emulator
+```
+
+```bash
+cargo build --release
+```
+
+Rust 1.99+. The GUI needs a Wayland session (Plasma Wayland);
+it does not build against X11.
+## Usage
+
+CLI — boot a kernel (RustOS needs `--kernel`, not bare-metal
+`--system`):
+
+```bash
+./target/release/rv64-emu --kernel --disk disk-riscv.img \
+  --max-instructions 2000000000 rustos-kernel
+```
+
+Threaded (one OS thread per hart; single-threaded stays the
+default):
+
+```bash
+./target/release/rv64-emu --kernel --parallel --smp 4 \
+  --disk disk-riscv.img --max-instructions 2000000000 rustos-kernel
+```
+
+Linux kernel boot (bootargs baked into the DTB at load time):
+
+```bash
+./target/release/rv64-emu --kernel --bootargs "console=ttyS0 root=/dev/vda rw" \
+  --disk riscv_rootfs.img --max-instructions 2000000000 vmlinux
+```
+
+Snapshots / checkpoints: save the full machine state mid-boot
+and resume it later in a fresh process. `--snapshot-at N`
+saves after N retired instructions and stops (exit 0);
+`--snapshot-load` restores instead of booting a kernel. The
+disk image is referenced by path, not embedded — restore with
+the same `--disk` file. The GDB stub is not part of a snapshot:
+restoring with `--gdb-port` re-listens fresh, detached.
+
+```bash
+./target/release/rv64-emu --kernel --disk disk-riscv.img \
+  --max-instructions 2000000000 --snapshot-at 100000000 \
+  --snapshot-save snap.bin rustos-kernel
+./target/release/rv64-emu --snapshot-load snap.bin \
+  --disk disk-riscv.img --max-instructions 1899999999
+```
+
+Snapshots are local test artifacts (never pushed). Format:
+`RV64SNAP` magic + version 7 header, payload, FNV-1a
+checksum; a version mismatch or corrupt file fails loudly
+instead of misloading. Version 1–6 files still decode
+(v4 adds the net/rng virtio slots and the net pending-RX
+list, v5 widens the PLIC and appends PCI, v6 adds the
+net MAC + backend per slot, v7 adds the snd slot and the
+sound state per slot). See `crates/rv-devices/src/snapshot.rs`.
+
+GDB remote stub (Stage 1, plus Stage 3 `X` binary writes,
+plus Stage 7 FP/CSR XML and watchpoints):
+`--gdb-port PORT` listens on 127.0.0.1 for a GDB client; the
+run starts stopped and the client drives continue / step /
+breakpoints. `X` writes memory through Sv39 translation like
+`M`, with GDB's escaped binary payload. `qXfer:features:read`
+serves `target.xml` (which includes `riscv-64bit-cpu.xml`,
+`riscv-64bit-fpu.xml`, and `riscv-64bit-csr.xml`), so a GDB
+client can read the FP registers and 34 CSRs (`p`/`P`/`g`/`G`,
+registers 66..99) as well as the GPRs. `Z2` hardware
+breakpoints stop on pc like `Z0`/`Z1`; `Z3`/`Z4` read/write
+watchpoints are checked on every successful guest data
+access in the translating bus and stop with
+`T05rwatch:`/`T05watch:`. `vCont` supports `c`/`s` (with an
+optional thread, `vCont;s:1`) and `t`; range stepping, non-stop
+mode, reverse execution, and detach-keep-running are not
+implemented. See `crates/rv-devices/src/gdb.rs`.
+
+GUI:
+
+```bash
+cargo run --release -p rv64-emu-gui
+```
+
+Load a kernel with the Browse button (Linux-kernel mode), pick a
+disk, set Speed to `0` + Apply for unpaced, then Run.
+## Configuration
+
+The command line is the configuration surface; `rv64-emu --help`
+is the authoritative option list. The options most runs use:
+
+| Option | Default | Effect |
+| --- | --- | --- |
+| `--kernel` / `--system` | user mode | Boot a Linux kernel or a bare-metal ELF on the full machine |
+| `--disk FILE` | none | Disk image for virtio-blk |
+| `--initrd FILE` | none | Initrd image for `--kernel` |
+| `--smp N` | 1 | Hart count (max 16) |
+| `--ram-mb MB` | 128 | Guest RAM in MiB (16..65536) |
+| `--max-instructions N` | 10000000 | Step budget |
+| `--jit` / `--jit-diff` | off | Native x86-64 blocks, optionally lockstep-checked |
+| `--parallel` | off | One host thread per hart |
+| `--gdb-port PORT` | off | GDB remote stub on 127.0.0.1 |
+| `--snapshot-save/load FILE` | off | Save or restore full machine state |
+
+In the GUI, the same settings live on each machine's Hardware
+pane and persist as JSON under the XDG config directory.
+
+## Architecture
+
+| Crate | What it is |
+| --- | --- |
+| `crates/rv-core/` | RV64 CPU core: decoder, CSR file, bus trait, CPU. Pure Rust, zero dependencies. |
+| `crates/rv-devices/` | Memory-mapped devices (UART, CLINT, PLIC, virtio-MMIO) + SBI + DTB builder + system runner. |
+| `crates/rv-linux-user/` | ELF loader + Linux user-mode syscall bridge. |
+| `crates/rv-cli/` | Command-line runner (`rv64-emu` binary). |
+| `crates/rv64-emu-gui/` | libcosmic GUI frontend (Wayland only, no X11). |
+
+`DESIGN.md` is the parallel-harts design doc; `ROUNDLOG.md` is the
+round-by-round build record. Everything is UTF-8 text only — no
+binaries, no generated files (the GUI's demo `hello.elf` is decoded
+at startup from `crates/rv64-emu-gui/assets/hello.elf.b64`).
+
+How the parts link: the GUI shell and the CLI both drive the
+system runner in `rv-devices` (or the user-mode runner in
+`rv-linux-user`), which owns the `rv-core` CPUs. Guest output
+reaches the GUI as events — UART/console bytes to the Serial
+and Console panes, scanout frames to the Display pane, status
+snapshots to the title bar, status bar, Debug and Performance
+panes — and UI input returns as serial bytes, virtio-input
+events and power keys. The emulator runs on a background
+thread; the UI never blocks on emulation.
 ## Spec versions
 
 `rv64-emu --version` prints this; the single source of truth
@@ -420,3 +440,44 @@ these labels than they say.
   fact. RV64GC itself was retroactively standardised as
   RVA20; RVA23 v1.0 was ratified in October 2024, and the
   privileged manual is now at 1.13.
+## Development
+
+```bash
+cargo test --workspace
+```
+
+Differential / architectural testing lives in `tests/` (Stage 2):
+
+- `tests/differential/run-riscv-tests.sh` — the riscv-tests
+  suite under `rv64-emu --system --tohost` (210/237 pass; the 27
+  failures are unimplemented extensions + one Sdtrig test — see
+  `tests/differential/README.md` and the Stage 2 ROUNDLOG).
+- `tests/differential/diff.py` — lockstep user-mode comparison
+  vs `qemu-riscv64` (QEMU not installed in this sandbox; the
+  comparison is owed on the host machine, QEMU 11.1.0).
+- `tests/differential/fetch-toolchain.sh`,
+  `fetch-suites.sh` — provision the xPack GCC 15.2.0-1 toolchain
+  and the suites under `$RISKY_SCRATCH` (not committed).
+- `tests/riscof/` — the RISCOF DUT plugin (written, not run
+  end-to-end; upstream moved to ACT4).
+- `tests/act4/` — the ACT4 DUT files (forward path; UDB config
+  is a draft, Sail not installed here).
+- `crates/rv-linux-user/tests/corpus.rs` — the Rust corpus,
+  including Stage 2 B and Zacas programs (14/14).
+
+`rv64-emu --sig-dump BEGIN,END,FILE` (system mode) dumps a RAM
+range when the run ends — the RISCOF/ACT signature dump.
+## Documentation
+
+- [`docs/STYLE.md`](docs/STYLE.md) — design, documentation and
+  coding style for this project family.
+- [`DESIGN.md`](DESIGN.md) — parallel-harts design.
+- [`ROUNDLOG.md`](ROUNDLOG.md) — round-by-round build record.
+- Crate guides: [`crates/rv-core/README.md`](crates/rv-core/README.md),
+  [`crates/rv-devices/README.md`](crates/rv-devices/README.md),
+  [`crates/rv-cli/README.md`](crates/rv-cli/README.md),
+  [`crates/rv64-emu-gui/README.md`](crates/rv64-emu-gui/README.md).
+
+## Licence
+
+GPL-3.0-or-later. See [`LICENSE`](LICENSE).

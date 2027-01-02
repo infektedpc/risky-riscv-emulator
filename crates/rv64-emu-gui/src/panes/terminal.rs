@@ -36,7 +36,7 @@ pub struct TerminalConfig {
 
 /// Retained-output bound, in bytes. The old 8,000-char tail
 /// cap scrolled the start of every Linux boot log away
-/// irretrievably (a boot log is tens of KB); Erin asked for
+/// irretrievably (a boot log is tens of KB); the maintainer asked for
 /// the full output. 4 MiB retains any realistic boot plus a
 /// long interactive session (~50k lines) with room to
 /// spare, while still bounding memory and text-widget

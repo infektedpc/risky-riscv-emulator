@@ -48,7 +48,7 @@ available, 1 usage error.
 QEMU is **not installed in this sandbox**, so here the script
 reports QEMU as owed and runs the risky side only (a smoke check:
 a static hello-world ELF runs under risky with exit 42 and the
-expected stdout). The QEMU comparison is owed on Joel's box.
+expected stdout). The QEMU comparison is owed on the host machine.
 
 QEMU version to use: **QEMU 11.1.0** (11 Aug 2026, the version
 the Stage 2 research cites for the RISC-V target). Verify the

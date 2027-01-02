@@ -28,6 +28,15 @@
 //! [`dtb`] builds the Linux device tree, and [`system`] is the
 //! system-mode runner (bare-metal ELF boot + Linux kernel boot).
 
+//!
+//! Front ends: the GUI's emulator thread and the CLI both own
+//! a [`SystemEmulator`] and drive it with run/step calls.
+//! Guest output reaches the UI as events (UART/console bytes
+//! to the Serial/Console panes, scanout frames to the Display
+//! pane, status snapshots to the title/status bars and the
+//! Debug/Performance panes); UI input returns as UART/console
+//! bytes, virtio-input events and power keys. Nothing in this
+//! crate knows about windows or widgets.
 pub mod bus;
 pub mod clint;
 pub mod dtb;
@@ -44,7 +53,7 @@ pub mod virtio;
 pub use bus::{
     HartState, HartSuspend, PowerRequest, PowerSnapshot, SharedBus, SystemSuspend, WakeSource,
 };
-pub use clint::Clint;
+pub use clint::{Clint, CLINT_MAX_HARTS};
 pub use fb::{FbFormat, Framebuffer};
 pub use gdb::{GdbServer, GdbTarget, GDB_REG_COUNT, GDB_REG_FCSR, GDB_REG_PC};
 pub use pci::{

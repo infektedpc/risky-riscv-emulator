@@ -36,7 +36,7 @@
 //! prints a diff (first differing byte/line) and exits 3; a match
 //! exits 0. A guest that traps, hits `EBREAK`, or exhausts its step
 //! budget never satisfies an expectation. This is the harness later
-//! rounds and Joel use to regression-test guest programs; the
+//! rounds and maintainers use to regression-test guest programs; the
 //! corpus in `rv-linux-user/tests/corpus.rs` drives the same checks
 //! in-process. There is no QEMU/oracle comparison anywhere —
 //! expectations are recorded files, not a second emulator.
@@ -237,6 +237,8 @@ struct Args {
     version: bool,
 }
 
+/// Parse an `AA:BB:CC:DD:EE:FF` MAC address for
+/// `--net-mac`; `None` on any malformed input.
 fn parse_mac(s: &str) -> Option<[u8; 6]> {
     let parts: Vec<&str> = s.split(':').collect();
     if parts.len() != 6 {
@@ -252,6 +254,10 @@ fn parse_mac(s: &str) -> Option<[u8; 6]> {
     Some(mac)
 }
 
+/// Parse and validate the command line into [`Args`].
+/// Every flag combination the runners cannot honour is
+/// rejected here with a plain message, before any guest
+/// is loaded.
 fn parse_args(argv: &[String]) -> Result<Args, String> {
     let mut args = Args {
         program: String::new(),
@@ -617,6 +623,8 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     Ok(args)
 }
 
+/// Read a differential-mode expectation file; an unreadable
+/// file is a usage error (exit code), never a guest result.
 fn read_expect(path: &str) -> Result<Vec<u8>, ExitCode> {
     match std::fs::read(path) {
         Ok(b) => Ok(b),
@@ -978,6 +986,10 @@ fn finish_system_run(
 /// faked). The step budget spans the whole sequence.
 type ReloadFn<'a> = &'a dyn Fn(&mut SystemEmulator) -> Result<(), String>;
 
+/// Run a system guest through its power lifecycle:
+/// suspend parks until a wake source fires, reboot
+/// reloads the boot image, shutdown/finish returns.
+/// The step budget spans the whole sequence.
 fn run_with_power(
     emu: &mut SystemEmulator,
     opts: SystemRunOptions,
@@ -1268,6 +1280,9 @@ fn run_system(args: &Args, bytes: &[u8]) -> ExitCode {
     finish_system_run(args, &emu, result)
 }
 
+/// Entry point: parse arguments, dispatch to the user-mode
+/// or system-mode runner, and map the guest outcome onto
+/// this process's exit code.
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let args = match parse_args(&argv) {

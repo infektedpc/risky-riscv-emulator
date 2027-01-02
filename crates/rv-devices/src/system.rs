@@ -196,7 +196,7 @@ fn parse_elf(data: &[u8]) -> Result<(u64, Vec<Segment>), LoadError> {
 /// `e_entry` as a kernel virtual address (`0xffffffff80000000`),
 /// not as absolute physical addresses — loading them verbatim writes
 /// every segment below RAM_BASE and fails with `SegmentOutOfRam`.
-/// (Joel's `readelf -l` on his built vmlinux: p_paddr 0x0, 0xe00000,
+/// (the reference `readelf -l` on the reference vmlinux build: p_paddr 0x0, 0xe00000,
 /// 0x1000000, 0x1200000, 0x1800000, 0x1a00000 — all below RAM_BASE.)
 /// The image loads at `KERNEL_FLAT_LOAD` (RAM_BASE + 0x200000 =
 /// 0x80200000): that is where a flat Image loads, where QEMU's
@@ -1055,11 +1055,13 @@ impl SystemEmulator {
         Self::with_harts(ram_size, 1)
     }
 
-    /// `harts` CPUs sharing one bus/devices (1..=16; values below 1
-    /// clamp to 1). Hart 0 starts; harts 1..N-1 are stopped until
-    /// the guest starts them with SBI HSM hart-start.
+    /// `harts` CPUs sharing one bus/devices (1..=16; values outside
+    /// that range clamp to it, matching the CLI/GUI/snapshot limits
+    /// and the CLINT's 32-bit MSIP mask). Hart 0 starts; harts
+    /// 1..N-1 are stopped until the guest starts them with SBI HSM
+    /// hart-start.
     pub fn with_harts(ram_size: u64, harts: usize) -> Self {
-        let harts = harts.max(1);
+        let harts = harts.clamp(1, 16);
         let shared_bus = SharedBus::with_harts(ram_size, harts);
         let shared = Arc::new(HartShared::new(shared_bus.clone(), harts));
         let mut cpu0 = Cpu::new(Sv39Memory::new(shared_bus.clone()));
@@ -1087,10 +1089,15 @@ impl SystemEmulator {
         }
     }
 
+    /// A system emulator with the default RAM size and one
+    /// hart — the shape the CLI and GUI start from before
+    /// applying machine configuration.
     pub fn with_default_ram() -> Self {
         Self::new(RAM_SIZE_DEFAULT)
     }
 
+    /// A system emulator with the default RAM size and the
+    /// given hart count.
     pub fn with_default_ram_harts(harts: usize) -> Self {
         Self::with_harts(RAM_SIZE_DEFAULT, harts)
     }
@@ -1557,6 +1564,9 @@ impl SystemEmulator {
         self.isa_profile = profile;
     }
 
+    /// Select the virtio-net backend (gateway or loopback);
+    /// the GUI Hardware pane and CLI `--net-backend` both
+    /// land here before the guest boots.
     pub fn set_net_backend(&mut self, backend: crate::virtio::NetBackend) {
         self.shared.bus.set_net_backend(backend);
     }
@@ -2690,6 +2700,8 @@ impl SystemEmulator {
         }
     }
 
+    /// Print one hart's registers to stderr for `--dump-regs`
+    /// and stall diagnostics.
     fn dump_regs_hart(&self, hart: usize) {
         let names = [
             "zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0", "s1", "a0", "a1", "a2", "a3",
@@ -3082,6 +3094,11 @@ impl SystemEmulator {
     }
 }
 
+/// The GDB stub's view of the machine: register/memory
+/// access and stepping for the Debug pane and external
+/// gdb clients. Each method forwards to the hart/bus
+/// state the run loop owns; none of them run the guest
+/// beyond the explicit step methods.
 impl GdbTarget for SystemEmulator {
     fn hart_count(&self) -> usize {
         self.hart_count()
@@ -3156,6 +3173,19 @@ mod tests {
     fn hello_elf_path() -> std::path::PathBuf {
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../../riscv-emulator-android/sample/hello/hello.elf")
+    }
+
+    #[test]
+    fn with_harts_clamps_to_documented_1_to_16() {
+        // The 1..=16 limit was documented here and enforced by the
+        // CLI, GUI and snapshot loader, but the library constructor
+        // only clamped the low end: 17+ (and 32+, past the CLINT's
+        // u32 MSIP mask) built an out-of-spec machine.
+        assert_eq!(SystemEmulator::with_harts(1024 * 1024, 0).hart_count(), 1);
+        assert_eq!(SystemEmulator::with_harts(1024 * 1024, 1).hart_count(), 1);
+        assert_eq!(SystemEmulator::with_harts(1024 * 1024, 16).hart_count(), 16);
+        assert_eq!(SystemEmulator::with_harts(1024 * 1024, 17).hart_count(), 16);
+        assert_eq!(SystemEmulator::with_harts(1024 * 1024, 64).hart_count(), 16);
     }
 
     #[test]
@@ -3630,7 +3660,7 @@ mod tests {
 
     #[test]
     fn load_linux_kernel_relocates_vmlinux_offsets() {
-        // Joel's real vmlinux (`readelf -l`): every PT_LOAD p_paddr
+        // the reference vmlinux (`readelf -l`): every PT_LOAD p_paddr
         // is an offset from the image start (0x0, 0xe00000,
         // 0x1000000, 0x1200000, 0x1800000, 0x1a00000) and e_entry is
         // the kernel virtual address of the image start
@@ -5087,7 +5117,7 @@ mod tests {
         // the handler's CSR ops fall back to the interpreter.
         // This checks the JIT block does not starve the tick
         // while it chews through the counted loop natively —
-        // the on-box `--jit` run stalled at the same pc as
+        // The on-box `--jit` run stalled at the same pc as
         // the interpreter, so the JIT path needs the same
         // proof, not an assumption.
         run_calibrate_converge(true);

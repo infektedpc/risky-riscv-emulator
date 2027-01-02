@@ -7,7 +7,7 @@ Part of the `risky-riscv-emulator` monorepo workspace.
 ## Status
 
 Stages 1–6 of the Risky GUI rebuild (spec: `risky-gui-mockup.html`
-in the emulator goal folder; Joel's order 2026-12-11: "build it
+in the emulator goal folder; the project order 2026-12-11: "build it
 start stage one do it in order that does much less rewriting as
 possible"). The window is a machine manager:
 
@@ -108,7 +108,7 @@ self-contained modules with their own state and message types.
   interpreter — the Performance tab shows the effective
   engine and why it differs from the config, and its
   differential card shows the since-load checked count or
-  the last divergence report. (Erin chose diff-vs-interpreter
+  the last divergence report. (The project chose diff-vs-interpreter
   first on 2026-12-12, changing the mockup's "JIT + diff vs
   QEMU" label; QEMU diff is deferred. CLI parity: `--jit-diff`.)
 - **Performance** shows measured numbers only: throughput MIPS
@@ -175,7 +175,7 @@ cargo clippy --workspace --all-targets
 The sandbox has no display and no Wayland compositor, so the GUI
 cannot be run or screenshotted there. Verification in the sandbox
 is build / test / clippy / fmt plus headless tests driving the app
-and emulator thread. Joel's on-box run is the real visual
+and emulator thread. the on-box run is the real visual
 verification.
 
 ## Layout

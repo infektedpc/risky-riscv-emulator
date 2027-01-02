@@ -10,7 +10,7 @@
 //! instructions over a trailing window.
 //!
 //! The differential-test card is live for JIT + diff
-//! against the interpreter (Erin chose diff-vs-interpreter
+//! against the interpreter (The project chose diff-vs-interpreter
 //! first on 2026-12-12, changing the mockup's "JIT + diff
 //! vs QEMU" label; QEMU diff is deferred). It shows the
 //! since-load count of native instructions checked, or the

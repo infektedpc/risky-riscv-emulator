@@ -138,6 +138,9 @@ pub struct StatusSnapshot {
 }
 
 impl StatusSnapshot {
+    /// The status snapshot the UI shows when no guest is
+    /// loaded (title bar, status bar and panes all render
+    /// their empty state from this).
     pub fn unloaded() -> Self {
         Self {
             loaded: false,
@@ -883,7 +886,7 @@ struct ThreadState {
     /// suppresses an identical re-send: each arrival minted
     /// a fresh image handle in the pane, and re-uploading an
     /// unchanged 1024x768 texture at 5 Hz flashed the panel
-    /// background between uploads (Erin, 2026-12-16).
+    /// background between uploads (on-box report, 2026-12-16).
     last_sent_frame: Option<Frame>,
     /// Stage 4 armed debug stops (the pane owns the lists;
     /// these are the thread's copies, replaced wholesale by
@@ -2952,7 +2955,7 @@ mod tests {
 
     #[test]
     fn unchanged_frame_is_not_resent_every_200ms() {
-        // Erin, 2026-12-16: Display flashing black/grey while
+        // On-box report, 2026-12-16: Display flashing black/grey while
         // RustV's compositor never drew. maybe_frame re-sent
         // the identical black frame at 5 Hz; each arrival
         // minted a fresh image handle in the pane and the
@@ -2987,7 +2990,7 @@ mod tests {
 
     #[test]
     fn guest_gpu_scanout_reaches_display_pane_screenshot() {
-        // Headless end-to-end Display proof (Erin, 2026-12-12:
+        // Headless end-to-end Display proof (on-box report, 2026-12-12:
         // never seen it work): drive the virtio-gpu through
         // its MMIO registers exactly as a guest driver does
         // (legacy transport, queue notify), then assert the

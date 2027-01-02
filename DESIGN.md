@@ -36,9 +36,9 @@
 - Shaped-kernel Linux path: not re-run in this session (no real vmlinux in
   the sandbox); the shaped kernel's loader path is unchanged by this work
   except for the shared-bus API it already used. Real-vmlinux proof to
-  mount_root is still owed on Joel's box.
+  mount_root is still owed on the host machine.
 - No real vmlinux / riscv_rootfs.img in the sandbox (only `linux-pi-repro/vmlinux-shaped`).
-  Real-vmlinux proof to mount_root is owed on Joel's box.
+  Real-vmlinux proof to mount_root is owed on the host machine.
 - Two pre-existing failures from the earlier session's bus rewrite were fixed
   along the way (they blocked the rv-devices gate): CLINT `msip`/`set_msip`
   guarded on `hart < 32` instead of the hart count (out-of-range hart 9 read
@@ -212,9 +212,9 @@ soon as any mip bit is set (a spurious wake just re-enters WFI).
   gate script where applicable; GUI tests run headless in the sandbox).
 - RustOS round-11 kernel boots to `rustos> ` via CLI, smp1 (single-threaded
   path) and smp4 (threaded path). GUI proof needs a display — headless GUI
-  tests + Joel's on-box check.
+  tests + the on-box check.
 - Linux path: shaped kernel runs at least as far as before; real vmlinux to
-  mount_root is owed on Joel's box (no vmlinux/rootfs in the sandbox).
+  mount_root is owed on the host machine (no vmlinux/rootfs in the sandbox).
 - instr/sec BEFORE vs AFTER, same workload, release builds, this machine.
   Note: this VM has 4 vCPUs but the cell is 1.5 shared CPUs — sandbox numbers
   understate a 4-core box; say so.
